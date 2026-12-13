@@ -6,11 +6,7 @@ import ch.fmartin.symphony.trello.workflow.WorkflowDefinition;
 import ch.fmartin.symphony.trello.workflow.WorkflowException;
 import ch.fmartin.symphony.trello.workflow.WorkflowFrontMatterYaml;
 import ch.fmartin.symphony.trello.workflow.WorkflowLoader;
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
 import com.google.common.base.Splitter;
-import java.io.StringReader;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.file.Path;
@@ -25,24 +21,29 @@ import java.util.Set;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
-import org.yaml.snakeyaml.LoaderOptions;
-import org.yaml.snakeyaml.composer.Composer;
-import org.yaml.snakeyaml.error.YAMLException;
-import org.yaml.snakeyaml.events.Event;
-import org.yaml.snakeyaml.events.ImplicitTuple;
-import org.yaml.snakeyaml.events.ScalarEvent;
-import org.yaml.snakeyaml.nodes.MappingNode;
-import org.yaml.snakeyaml.nodes.Node;
-import org.yaml.snakeyaml.nodes.NodeTuple;
-import org.yaml.snakeyaml.nodes.ScalarNode;
-import org.yaml.snakeyaml.nodes.SequenceNode;
-import org.yaml.snakeyaml.nodes.Tag;
-import org.yaml.snakeyaml.parser.Parser;
-import org.yaml.snakeyaml.parser.ParserImpl;
-import org.yaml.snakeyaml.reader.StreamReader;
-import org.yaml.snakeyaml.resolver.Resolver;
-import org.yaml.snakeyaml.scanner.ScannerImpl;
-import org.yaml.snakeyaml.tokens.Token;
+import org.snakeyaml.engine.v2.api.LoadSettings;
+import org.snakeyaml.engine.v2.composer.Composer;
+import org.snakeyaml.engine.v2.events.CollectionEndEvent;
+import org.snakeyaml.engine.v2.events.CollectionStartEvent;
+import org.snakeyaml.engine.v2.events.Event;
+import org.snakeyaml.engine.v2.events.ImplicitTuple;
+import org.snakeyaml.engine.v2.events.ScalarEvent;
+import org.snakeyaml.engine.v2.exceptions.YamlEngineException;
+import org.snakeyaml.engine.v2.nodes.MappingNode;
+import org.snakeyaml.engine.v2.nodes.Node;
+import org.snakeyaml.engine.v2.nodes.NodeTuple;
+import org.snakeyaml.engine.v2.nodes.ScalarNode;
+import org.snakeyaml.engine.v2.nodes.SequenceNode;
+import org.snakeyaml.engine.v2.nodes.Tag;
+import org.snakeyaml.engine.v2.parser.ParserImpl;
+import org.snakeyaml.engine.v2.scanner.ScannerImpl;
+import org.snakeyaml.engine.v2.scanner.StreamReader;
+import org.snakeyaml.engine.v2.schema.CoreSchema;
+import org.snakeyaml.engine.v2.tokens.Token;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.SerializationFeature;
+import tools.jackson.databind.json.JsonMapper;
 
 /// Domain properties of [WorkflowLoader] shared by the standalone `WorkflowLoaderFuzzer` and the
 /// JUnit `WorkflowLoaderFuzzTest`. It throws [AssertionError] instead of using AssertJ because the
@@ -51,353 +52,371 @@ public final class WorkflowLoaderInvariants {
     public static final int MAX_MARKDOWN_BYTES = 8 * 1024;
 
     // Resolves against user.dir without touching the filesystem.
-<span class="fc" id="L54">    private static final Path WORKFLOW_PATH =</span>
-<span class="fc" id="L55">            Path.of(&quot;WORKFLOW.md&quot;).toAbsolutePath().normalize();</span>
+<span class="fc" id="L55">    private static final Path WORKFLOW_PATH =</span>
+<span class="fc" id="L56">            Path.of(&quot;WORKFLOW.md&quot;).toAbsolutePath().normalize();</span>
     private static final String UNREADABLE_CODE = &quot;missing_workflow_file&quot;;
     private static final String PARSE_ERROR_CODE = &quot;workflow_parse_error&quot;;
-<span class="fc" id="L58">    private static final Set&lt;String&gt; FAILURE_CODES =</span>
-<span class="fc" id="L59">            Set.of(UNREADABLE_CODE, PARSE_ERROR_CODE, &quot;workflow_front_matter_not_a_map&quot;);</span>
+<span class="fc" id="L59">    private static final Set&lt;String&gt; FAILURE_CODES =</span>
+<span class="fc" id="L60">            Set.of(UNREADABLE_CODE, PARSE_ERROR_CODE, &quot;workflow_front_matter_not_a_map&quot;);</span>
     private static final String FRONT_MATTER_DELIMITER = &quot;---&quot;;
     private static final String EMPTY_FRONT_MATTER = &quot;---\n{}\n---\n&quot;;
-<span class="fc" id="L62">    private static final Pattern ANY_UNICODE_LINE_BREAK = Pattern.compile(&quot;\\R&quot;);</span>
+<span class="fc" id="L63">    private static final Pattern ANY_UNICODE_LINE_BREAK = Pattern.compile(&quot;\\R&quot;);</span>
     // The line ends that separate front matter lines; other Unicode breaks stay inside a line.
-<span class="fc" id="L64">    private static final Pattern WORKFLOW_LINE_END = Pattern.compile(&quot;\r\n|\r|\n&quot;);</span>
-<span class="fc" id="L65">    private static final Splitter WORKFLOW_LINES = Splitter.on(WORKFLOW_LINE_END);</span>
+<span class="fc" id="L65">    private static final Pattern WORKFLOW_LINE_END = Pattern.compile(&quot;\r\n|\r|\n&quot;);</span>
+    private static final LoadSettings YAML_SETTINGS =
+<span class="fc" id="L67">            LoadSettings.builder().setSchema(new CoreSchema()).build();</span>
+<span class="fc" id="L68">    private static final Splitter WORKFLOW_LINES = Splitter.on(WORKFLOW_LINE_END);</span>
     // An explicit empty key, &quot;?,&quot; in a flow sequence, becomes {&quot;&quot;: null}: three nodes for two bytes. The
     // factor leaves headroom for denser forms. Aliases may add at most the alias limit on top, so
     // nested aliases that grow exponentially still fail the bound.
     private static final int MAX_NODES_PER_INPUT_BYTE = 4;
-<span class="fc" id="L70">    private static final ObjectMapper CANONICAL_JSON =</span>
-<span class="fc" id="L71">            new ObjectMapper().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);</span>
+<span class="fc" id="L73">    private static final ObjectMapper CANONICAL_JSON = JsonMapper.builder()</span>
+<span class="fc" id="L74">            .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)</span>
+<span class="fc" id="L75">            .build();</span>
 
     private WorkflowLoaderInvariants() {}
 
     public static LoadResult parse(WorkflowLoader loader, byte[] markdown) {
-<span class="fc" id="L76">        return LoadResult.of(() -&gt; loader.parse(WORKFLOW_PATH, markdown));</span>
+<span class="fc" id="L80">        return LoadResult.of(() -&gt; loader.parse(WORKFLOW_PATH, markdown));</span>
     }
 
     public static void assertWorkflowLoaderProperties(WorkflowLoader loader, byte[] markdown, LoadResult result) {
-<span class="fc" id="L80">        check(</span>
-<span class="fc" id="L81">                result.canonical().equals(parse(loader, markdown).canonical()),</span>
-                &quot;parsing the same bytes twice gave a different result&quot;);
-<span class="fc" id="L83">        Optional&lt;String&gt; text = strictUtf8(markdown);</span>
 <span class="fc" id="L84">        check(</span>
-<span class="pc bpc" id="L85" title="1 of 2 branches missed.">                text.isEmpty() == UNREADABLE_CODE.equals(result.failureCode()),</span>
+<span class="fc" id="L85">                result.canonical().equals(parse(loader, markdown).canonical()),</span>
+                &quot;parsing the same bytes twice gave a different result&quot;);
+<span class="fc" id="L87">        Optional&lt;String&gt; text = strictUtf8(markdown);</span>
+<span class="fc" id="L88">        check(</span>
+<span class="pc bpc" id="L89" title="1 of 2 branches missed.">                text.isEmpty() == UNREADABLE_CODE.equals(result.failureCode()),</span>
                 &quot;invalid UTF-8 and only invalid UTF-8 is rejected as unreadable&quot;);
-<span class="fc" id="L87">        text.ifPresent(decoded -&gt; assertFrontMatterRules(decoded, result));</span>
-<span class="fc bfc" id="L88" title="All 2 branches covered.">        if (result.failure() != null) {</span>
-<span class="fc" id="L89">            assertExplicitRejection(result.failure());</span>
+<span class="fc" id="L91">        text.ifPresent(decoded -&gt; assertFrontMatterRules(decoded, result));</span>
+<span class="fc bfc" id="L92" title="All 2 branches covered.">        if (result.failure() != null) {</span>
+<span class="fc" id="L93">            assertExplicitRejection(result.failure());</span>
         }
-<span class="fc bfc" id="L91" title="All 2 branches covered.">        if (result.definition() != null) {</span>
-<span class="fc" id="L92">            assertAcceptedDefinition(loader, markdown, result.definition());</span>
+<span class="fc bfc" id="L95" title="All 2 branches covered.">        if (result.definition() != null) {</span>
+<span class="fc" id="L96">            assertAcceptedDefinition(loader, markdown, result.definition());</span>
         }
-<span class="fc" id="L94">    }</span>
+<span class="fc" id="L98">    }</span>
 
     private static void assertFrontMatterRules(String text, LoadResult result) {
-<span class="fc" id="L97">        List&lt;String&gt; lines = WORKFLOW_LINES.splitToList(text);</span>
-<span class="fc bfc" id="L98" title="All 2 branches covered.">        if (!isFrontMatterDelimiter(lines.getFirst())) {</span>
-<span class="fc" id="L99">            WorkflowDefinition definition = result.definition();</span>
-<span class="pc bpc" id="L100" title="1 of 2 branches missed.">            if (definition == null) {</span>
-<span class="nc" id="L101">                throw violation(&quot;markdown without front matter is accepted&quot;);</span>
+<span class="fc" id="L101">        List&lt;String&gt; lines = WORKFLOW_LINES.splitToList(text);</span>
+<span class="fc bfc" id="L102" title="All 2 branches covered.">        if (!isFrontMatterDelimiter(lines.getFirst())) {</span>
+<span class="fc" id="L103">            WorkflowDefinition definition = result.definition();</span>
+<span class="pc bpc" id="L104" title="1 of 2 branches missed.">            if (definition == null) {</span>
+<span class="nc" id="L105">                throw violation(&quot;markdown without front matter is accepted&quot;);</span>
             }
-<span class="fc" id="L103">            check(definition.config().isEmpty(), &quot;markdown without front matter has an empty config&quot;);</span>
-<span class="fc" id="L104">            check(</span>
+<span class="fc" id="L107">            check(definition.config().isEmpty(), &quot;markdown without front matter has an empty config&quot;);</span>
+<span class="fc" id="L108">            check(</span>
                     definition
-<span class="fc" id="L106">                            .promptTemplate()</span>
-<span class="fc" id="L107">                            .equals(WORKFLOW_LINE_END</span>
-<span class="fc" id="L108">                                    .matcher(text)</span>
-<span class="fc" id="L109">                                    .replaceAll(System.lineSeparator())</span>
-<span class="fc" id="L110">                                    .trim()),</span>
+<span class="fc" id="L110">                            .promptTemplate()</span>
+<span class="fc" id="L111">                            .equals(WORKFLOW_LINE_END</span>
+<span class="fc" id="L112">                                    .matcher(text)</span>
+<span class="fc" id="L113">                                    .replaceAll(System.lineSeparator())</span>
+<span class="fc" id="L114">                                    .trim()),</span>
                     &quot;markdown without front matter becomes the whole trimmed prompt&quot;);
-<span class="fc" id="L112">        } else {</span>
-<span class="fc" id="L113">            OptionalInt closing = closingDelimiter(lines);</span>
-<span class="fc bfc" id="L114" title="All 2 branches covered.">            if (closing.isEmpty()) {</span>
-<span class="fc" id="L115">                check(</span>
-<span class="fc" id="L116">                        PARSE_ERROR_CODE.equals(result.failureCode()),</span>
+<span class="fc" id="L116">        } else {</span>
+<span class="fc" id="L117">            OptionalInt closing = closingDelimiter(lines);</span>
+<span class="fc bfc" id="L118" title="All 2 branches covered.">            if (closing.isEmpty()) {</span>
+<span class="fc" id="L119">                check(</span>
+<span class="fc" id="L120">                        PARSE_ERROR_CODE.equals(result.failureCode()),</span>
                         &quot;front matter without a closing delimiter is a parse error&quot;);
             } else {
-<span class="fc" id="L119">                String frontMatter = String.join(&quot;\n&quot;, lines.subList(1, closing.getAsInt()));</span>
-<span class="fc" id="L120">                assertYamlRules(frontMatter, result);</span>
-<span class="fc" id="L121">                WorkflowConfigInvariants.assertStartupReadAgrees(frontMatter, result);</span>
+<span class="fc" id="L123">                String frontMatter = String.join(&quot;\n&quot;, lines.subList(1, closing.getAsInt()));</span>
+<span class="fc" id="L124">                assertYamlRules(frontMatter, result);</span>
+<span class="fc" id="L125">                WorkflowConfigInvariants.assertStartupReadAgrees(frontMatter, result);</span>
             }
         }
-<span class="fc" id="L124">    }</span>
+<span class="fc" id="L128">    }</span>
 
     private static OptionalInt closingDelimiter(List&lt;String&gt; lines) {
-<span class="fc bfc" id="L127" title="All 2 branches covered.">        for (int i = 1; i &lt; lines.size(); i++) {</span>
-<span class="fc bfc" id="L128" title="All 2 branches covered.">            if (isFrontMatterDelimiter(lines.get(i))) {</span>
-<span class="fc" id="L129">                return OptionalInt.of(i);</span>
+<span class="fc bfc" id="L131" title="All 2 branches covered.">        for (int i = 1; i &lt; lines.size(); i++) {</span>
+<span class="fc bfc" id="L132" title="All 2 branches covered.">            if (isFrontMatterDelimiter(lines.get(i))) {</span>
+<span class="fc" id="L133">                return OptionalInt.of(i);</span>
             }
         }
-<span class="fc" id="L132">        return OptionalInt.empty();</span>
+<span class="fc" id="L136">        return OptionalInt.empty();</span>
     }
 
-    /// Checks the YAML rules of `SPEC.md` section 5.2 against SnakeYAML's composer, a YAML reader
-    /// independent of the loader. It resolves aliases into shared nodes, keeps merge keys as keys
-    /// tagged `!!merge`, and keeps repeated keys, so each rule is visible in its node graph.
+    /// The Engine composer resolves aliases into shared nodes independently of Jackson's
+    /// event replay. Keep every mapping entry so duplicate keys and merge keys remain visible.
     private static void assertYamlRules(String frontMatter, LoadResult result) {
-<span class="fc bfc" id="L139" title="All 2 branches covered.">        if (hasTrailingDocumentContent(frontMatter)) {</span>
-<span class="pc bpc" id="L140" title="1 of 2 branches missed.">            check(result.definition() == null, &quot;front matter with several documents is rejected&quot;);</span>
-<span class="fc" id="L141">            return;</span>
+<span class="fc bfc" id="L142" title="All 4 branches covered.">        if (frontMatter.startsWith(&quot;\t&quot;) || frontMatter.contains(&quot;\n\t&quot;)) {</span>
+<span class="fc" id="L143">            check(PARSE_ERROR_CODE.equals(result.failureCode()), &quot;a leading tab is a parse error&quot;);</span>
+<span class="fc" id="L144">            return;</span>
+        }
+<span class="fc bfc" id="L146" title="All 2 branches covered.">        if (hasTrailingDocumentContent(frontMatter)) {</span>
+<span class="pc bpc" id="L147" title="1 of 2 branches missed.">            check(result.definition() == null, &quot;front matter with several documents is rejected&quot;);</span>
+<span class="fc" id="L148">            return;</span>
         }
         Node root;
         try {
-<span class="fc" id="L145">            root = compose(frontMatter);</span>
-<span class="fc" id="L146">        } catch (RuntimeException notComposable) {</span>
+<span class="fc" id="L152">            root = compose(frontMatter);</span>
+<span class="fc" id="L153">        } catch (RuntimeException notComposable) {</span>
             // Invalid YAML or one of SnakeYAML's own limits: no node oracle.
-<span class="fc" id="L148">            return;</span>
-<span class="fc" id="L149">        }</span>
-<span class="fc" id="L150">        WorkflowDefinition definition = result.definition();</span>
-<span class="fc bfc" id="L151" title="All 2 branches covered.">        if (root == null) {</span>
-<span class="pc bpc" id="L152" title="1 of 2 branches missed.">            check(</span>
-<span class="pc bpc" id="L153" title="1 of 2 branches missed.">                    definition != null &amp;&amp; definition.config().isEmpty(),</span>
-                    &quot;front matter without content is an empty config&quot;);
 <span class="fc" id="L155">            return;</span>
+<span class="fc" id="L156">        }</span>
+<span class="fc" id="L157">        WorkflowDefinition definition = result.definition();</span>
+<span class="fc bfc" id="L158" title="All 2 branches covered.">        if (root == null) {</span>
+<span class="pc bpc" id="L159" title="1 of 2 branches missed.">            check(</span>
+<span class="pc bpc" id="L160" title="1 of 2 branches missed.">                    definition != null &amp;&amp; definition.config().isEmpty(),</span>
+                    &quot;front matter without content is an empty config&quot;);
+<span class="fc" id="L162">            return;</span>
         }
-<span class="fc bfc" id="L157" title="All 2 branches covered.">        if (hasMergeOrRepeatedKey(root)) {</span>
-<span class="pc bpc" id="L158" title="1 of 2 branches missed.">            check(definition == null, &quot;front matter with a merge key or a repeated key is rejected&quot;);</span>
-<span class="fc" id="L159">            return;</span>
+<span class="fc bfc" id="L164" title="All 2 branches covered.">        if (hasMergeOrRepeatedKey(root)) {</span>
+<span class="pc bpc" id="L165" title="1 of 2 branches missed.">            check(definition == null, &quot;front matter with a merge key or a repeated key is rejected&quot;);</span>
+<span class="fc" id="L166">            return;</span>
         }
-<span class="fc bfc" id="L161" title="All 4 branches covered.">        if (definition != null &amp;&amp; root instanceof MappingNode) {</span>
-<span class="fc" id="L162">            check(</span>
-<span class="fc" id="L163">                    hasShape(root, definition.config()),</span>
+<span class="fc bfc" id="L168" title="All 4 branches covered.">        if (definition != null &amp;&amp; root instanceof MappingNode) {</span>
+<span class="fc" id="L169">            check(</span>
+<span class="fc" id="L170">                    hasShape(root, definition.config()),</span>
                     &quot;an accepted config has the structure of the YAML with every alias resolved&quot;);
         }
-<span class="fc" id="L166">    }</span>
+<span class="fc" id="L173">    }</span>
 
     /// Detects a second document or invalid content after the first document ends, independently of
     /// the production reader. The differential corpus excludes these deliberately changed inputs.
     public static boolean hasTrailingDocumentContent(String frontMatter) {
-<span class="fc" id="L171">        boolean documentStarted = false;</span>
-<span class="fc" id="L172">        boolean documentEnded = false;</span>
+<span class="fc" id="L178">        boolean documentStarted = false;</span>
+<span class="fc" id="L179">        boolean documentEnded = false;</span>
         try {
-<span class="fc" id="L174">            var scanner = new ScannerImpl(new StreamReader(frontMatter), new LoaderOptions());</span>
-<span class="fc bfc" id="L175" title="All 2 branches covered.">            while (!scanner.checkToken(Token.ID.StreamEnd)) {</span>
-<span class="fc" id="L176">                Token.ID token = scanner.getToken().getTokenId();</span>
-<span class="fc bfc" id="L177" title="All 8 branches covered.">                if (documentEnded</span>
+<span class="fc" id="L181">            var scanner = new ScannerImpl(YAML_SETTINGS, new StreamReader(YAML_SETTINGS, frontMatter));</span>
+<span class="fc bfc" id="L182" title="All 2 branches covered.">            while (!scanner.checkToken(Token.ID.StreamEnd)) {</span>
+<span class="fc" id="L183">                Token.ID token = scanner.next().getTokenId();</span>
+<span class="fc bfc" id="L184" title="All 8 branches covered.">                if (documentEnded</span>
                         || documentStarted &amp;&amp; (token == Token.ID.DocumentStart || token == Token.ID.Directive)) {
-<span class="fc" id="L179">                    return true;</span>
+<span class="fc" id="L186">                    return true;</span>
                 }
-<span class="fc bfc" id="L181" title="All 2 branches covered.">                if (token == Token.ID.DocumentEnd) {</span>
-<span class="fc" id="L182">                    documentEnded = true;</span>
-<span class="fc bfc" id="L183" title="All 4 branches covered.">                } else if (token != Token.ID.StreamStart &amp;&amp; token != Token.ID.Directive) {</span>
-<span class="fc" id="L184">                    documentStarted = true;</span>
+<span class="fc bfc" id="L188" title="All 2 branches covered.">                if (token == Token.ID.DocumentEnd) {</span>
+<span class="fc" id="L189">                    documentEnded = true;</span>
+<span class="fc bfc" id="L190" title="All 4 branches covered.">                } else if (token != Token.ID.StreamStart &amp;&amp; token != Token.ID.Directive) {</span>
+<span class="fc" id="L191">                    documentStarted = true;</span>
                 }
-<span class="fc" id="L186">            }</span>
-<span class="fc" id="L187">        } catch (YAMLException | IllegalArgumentException invalidYaml) {</span>
+<span class="fc" id="L193">            }</span>
+<span class="fc" id="L194">        } catch (YamlEngineException | IllegalArgumentException invalidYaml) {</span>
             // SnakeYAML uses IllegalArgumentException for truncated or invalid Unicode escapes too.
-<span class="fc" id="L189">            return documentEnded;</span>
-<span class="fc" id="L190">        }</span>
-<span class="fc" id="L191">        return false;</span>
+<span class="fc" id="L196">            return documentEnded;</span>
+<span class="fc" id="L197">        }</span>
+<span class="fc" id="L198">        return false;</span>
     }
 
-    /// Composes front matter with SnakeYAML, reading a scalar with the non-specific tag `!` as a
-    /// string the way YAML and the loader read it. SnakeYAML's composer resolves `! &lt;&lt;` like a plain
-    /// `&lt;&lt;`, which would make the oracle see a merge key where the loader correctly sees the string
-    /// key &quot;&lt;&lt;&quot;.
+    /// Uses the workflow reader's YAML dialect while keeping composition independent of Jackson.
     public static @Nullable Node compose(String frontMatter) {
-<span class="fc" id="L199">        var options = new LoaderOptions();</span>
-<span class="fc" id="L200">        Parser parser = new NonSpecificScalarsAsStrings(</span>
-                new ParserImpl(new StreamReader(new StringReader(frontMatter)), options));
-<span class="fc" id="L202">        return new Composer(parser, new Resolver(), options).getSingleNode();</span>
+<span class="fc" id="L203">        return new UnmergedComposer(frontMatter).getSingleNode().orElse(null);</span>
     }
 
     /// Whether a node that SnakeYAML's composer built holds a merge key or a key repeated in one map,
     /// the two keys that `SPEC.md` section 5.2 rejects.
     public static boolean hasMergeOrRepeatedKey(Node root) {
-<span class="fc" id="L208">        return hasMergeOrRepeatedKey(root, Collections.newSetFromMap(new IdentityHashMap&lt;&gt;()));</span>
+<span class="fc" id="L209">        return hasMergeOrRepeatedKey(root, Collections.newSetFromMap(new IdentityHashMap&lt;&gt;()));</span>
     }
 
     // Aliases make the graph share nodes and may make it cyclic, so each node is visited once.
     private static boolean hasMergeOrRepeatedKey(Node node, Set&lt;Node&gt; visited) {
-<span class="fc bfc" id="L213" title="All 2 branches covered.">        if (!visited.add(node)) {</span>
-<span class="fc" id="L214">            return false;</span>
+<span class="fc bfc" id="L214" title="All 2 branches covered.">        if (!visited.add(node)) {</span>
+<span class="fc" id="L215">            return false;</span>
         }
-<span class="fc bfc" id="L216" title="All 2 branches covered.">        if (node instanceof SequenceNode sequence) {</span>
-<span class="fc bfc" id="L217" title="All 2 branches covered.">            for (Node element : sequence.getValue()) {</span>
-<span class="fc bfc" id="L218" title="All 2 branches covered.">                if (hasMergeOrRepeatedKey(element, visited)) {</span>
-<span class="fc" id="L219">                    return true;</span>
+<span class="fc bfc" id="L217" title="All 2 branches covered.">        if (node instanceof SequenceNode sequence) {</span>
+<span class="fc bfc" id="L218" title="All 2 branches covered.">            for (Node element : sequence.getValue()) {</span>
+<span class="fc bfc" id="L219" title="All 2 branches covered.">                if (hasMergeOrRepeatedKey(element, visited)) {</span>
+<span class="fc" id="L220">                    return true;</span>
                 }
-<span class="fc" id="L221">            }</span>
-<span class="fc bfc" id="L222" title="All 2 branches covered.">        } else if (node instanceof MappingNode mapping) {</span>
-<span class="fc" id="L223">            Set&lt;String&gt; keys = new HashSet&lt;&gt;();</span>
-<span class="fc bfc" id="L224" title="All 2 branches covered.">            for (NodeTuple entry : mapping.getValue()) {</span>
-<span class="fc bfc" id="L225" title="All 2 branches covered.">                if (entry.getKeyNode() instanceof ScalarNode key</span>
-<span class="fc bfc" id="L226" title="All 4 branches covered.">                        &amp;&amp; (Tag.MERGE.equals(key.getTag()) || !keys.add(key.getValue()))) {</span>
-<span class="fc" id="L227">                    return true;</span>
+<span class="fc" id="L222">            }</span>
+<span class="fc bfc" id="L223" title="All 2 branches covered.">        } else if (node instanceof MappingNode mapping) {</span>
+<span class="fc" id="L224">            Set&lt;String&gt; keys = new HashSet&lt;&gt;();</span>
+<span class="fc bfc" id="L225" title="All 2 branches covered.">            for (NodeTuple entry : mapping.getValue()) {</span>
+<span class="pc bpc" id="L226" title="1 of 2 branches missed.">                if (entry.getKeyNode() instanceof ScalarNode key</span>
+<span class="fc bfc" id="L227" title="All 4 branches covered.">                        &amp;&amp; (Tag.MERGE.equals(key.getTag()) || !keys.add(key.getValue()))) {</span>
+<span class="fc" id="L228">                    return true;</span>
                 }
-<span class="fc bfc" id="L229" title="All 2 branches covered.">                if (hasMergeOrRepeatedKey(entry.getKeyNode(), visited)</span>
-<span class="fc bfc" id="L230" title="All 2 branches covered.">                        || hasMergeOrRepeatedKey(entry.getValueNode(), visited)) {</span>
-<span class="fc" id="L231">                    return true;</span>
+<span class="pc bpc" id="L230" title="1 of 2 branches missed.">                if (hasMergeOrRepeatedKey(entry.getKeyNode(), visited)</span>
+<span class="fc bfc" id="L231" title="All 2 branches covered.">                        || hasMergeOrRepeatedKey(entry.getValueNode(), visited)) {</span>
+<span class="fc" id="L232">                    return true;</span>
                 }
-<span class="fc" id="L233">            }</span>
+<span class="fc" id="L234">            }</span>
         }
-<span class="fc" id="L235">        return false;</span>
+<span class="fc" id="L236">        return false;</span>
     }
 
     // Compares maps, lists and their keys; scalar values may differ in type between the readers.
     private static boolean hasShape(Node node, @Nullable Object value) {
-<span class="fc bfc" id="L240" title="All 3 branches covered.">        return switch (node) {</span>
-<span class="pc bpc" id="L241" title="2 of 4 branches missed.">            case MappingNode mapping -&gt; value instanceof Map&lt;?, ?&gt; map &amp;&amp; hasMappingShape(mapping, map);</span>
-<span class="pc bpc" id="L242" title="2 of 4 branches missed.">            case SequenceNode sequence -&gt; value instanceof List&lt;?&gt; list &amp;&amp; hasSequenceShape(sequence, list);</span>
-<span class="pc bpc" id="L243" title="2 of 4 branches missed.">            default -&gt; !(value instanceof Map&lt;?, ?&gt;) &amp;&amp; !(value instanceof List&lt;?&gt;);</span>
+<span class="fc bfc" id="L241" title="All 3 branches covered.">        return switch (node) {</span>
+<span class="pc bpc" id="L242" title="2 of 4 branches missed.">            case MappingNode mapping -&gt; value instanceof Map&lt;?, ?&gt; map &amp;&amp; hasMappingShape(mapping, map);</span>
+<span class="pc bpc" id="L243" title="2 of 4 branches missed.">            case SequenceNode sequence -&gt; value instanceof List&lt;?&gt; list &amp;&amp; hasSequenceShape(sequence, list);</span>
+<span class="pc bpc" id="L244" title="2 of 4 branches missed.">            default -&gt; !(value instanceof Map&lt;?, ?&gt;) &amp;&amp; !(value instanceof List&lt;?&gt;);</span>
         };
     }
 
     private static boolean hasMappingShape(MappingNode mapping, Map&lt;?, ?&gt; map) {
-<span class="pc bpc" id="L248" title="1 of 2 branches missed.">        if (mapping.getValue().size() != map.size()) {</span>
-<span class="nc" id="L249">            return false;</span>
+<span class="pc bpc" id="L249" title="1 of 2 branches missed.">        if (mapping.getValue().size() != map.size()) {</span>
+<span class="nc" id="L250">            return false;</span>
         }
-<span class="fc bfc" id="L251" title="All 2 branches covered.">        for (NodeTuple entry : mapping.getValue()) {</span>
-<span class="pc bpc" id="L252" title="1 of 2 branches missed.">            if (!(entry.getKeyNode() instanceof ScalarNode key)</span>
-<span class="pc bpc" id="L253" title="1 of 2 branches missed.">                    || !map.containsKey(key.getValue())</span>
-<span class="pc bpc" id="L254" title="1 of 2 branches missed.">                    || !hasShape(entry.getValueNode(), map.get(key.getValue()))) {</span>
-<span class="nc" id="L255">                return false;</span>
+<span class="fc bfc" id="L252" title="All 2 branches covered.">        for (NodeTuple entry : mapping.getValue()) {</span>
+<span class="pc bpc" id="L253" title="1 of 2 branches missed.">            if (!(entry.getKeyNode() instanceof ScalarNode key)</span>
+<span class="pc bpc" id="L254" title="1 of 2 branches missed.">                    || !map.containsKey(key.getValue())</span>
+<span class="pc bpc" id="L255" title="1 of 2 branches missed.">                    || !hasShape(entry.getValueNode(), map.get(key.getValue()))) {</span>
+<span class="nc" id="L256">                return false;</span>
             }
-<span class="fc" id="L257">        }</span>
-<span class="fc" id="L258">        return true;</span>
+<span class="fc" id="L258">        }</span>
+<span class="fc" id="L259">        return true;</span>
     }
 
     private static boolean hasSequenceShape(SequenceNode sequence, List&lt;?&gt; list) {
-<span class="fc" id="L262">        List&lt;Node&gt; elements = sequence.getValue();</span>
-<span class="pc bpc" id="L263" title="1 of 2 branches missed.">        if (elements.size() != list.size()) {</span>
-<span class="nc" id="L264">            return false;</span>
+<span class="fc" id="L263">        List&lt;Node&gt; elements = sequence.getValue();</span>
+<span class="pc bpc" id="L264" title="1 of 2 branches missed.">        if (elements.size() != list.size()) {</span>
+<span class="nc" id="L265">            return false;</span>
         }
-<span class="fc bfc" id="L266" title="All 2 branches covered.">        for (int i = 0; i &lt; elements.size(); i++) {</span>
-<span class="pc bpc" id="L267" title="1 of 2 branches missed.">            if (!hasShape(elements.get(i), list.get(i))) {</span>
-<span class="nc" id="L268">                return false;</span>
+<span class="fc bfc" id="L267" title="All 2 branches covered.">        for (int i = 0; i &lt; elements.size(); i++) {</span>
+<span class="pc bpc" id="L268" title="1 of 2 branches missed.">            if (!hasShape(elements.get(i), list.get(i))) {</span>
+<span class="nc" id="L269">                return false;</span>
             }
         }
-<span class="fc" id="L271">        return true;</span>
+<span class="fc" id="L272">        return true;</span>
     }
 
     private static boolean isFrontMatterDelimiter(String line) {
-<span class="fc" id="L275">        return FRONT_MATTER_DELIMITER.equals(line.trim());</span>
+<span class="fc" id="L276">        return FRONT_MATTER_DELIMITER.equals(line.trim());</span>
     }
 
     private static void assertExplicitRejection(WorkflowException failure) {
-<span class="fc" id="L279">        check(FAILURE_CODES.contains(failure.code()), &quot;failure code is one of the specified workflow errors&quot;);</span>
-<span class="fc" id="L280">        check(</span>
-<span class="pc bpc" id="L281" title="1 of 2 branches missed.">                failure.getMessage() != null</span>
-<span class="pc bpc" id="L282" title="1 of 2 branches missed.">                        &amp;&amp; !ANY_UNICODE_LINE_BREAK.matcher(failure.getMessage()).find(),</span>
+<span class="fc" id="L280">        check(FAILURE_CODES.contains(failure.code()), &quot;failure code is one of the specified workflow errors&quot;);</span>
+<span class="fc" id="L281">        check(</span>
+<span class="pc bpc" id="L282" title="1 of 2 branches missed.">                failure.getMessage() != null</span>
+<span class="pc bpc" id="L283" title="1 of 2 branches missed.">                        &amp;&amp; !ANY_UNICODE_LINE_BREAK.matcher(failure.getMessage()).find(),</span>
                 &quot;failure message is one line&quot;);
-<span class="fc" id="L284">    }</span>
+<span class="fc" id="L285">    }</span>
 
     private static void assertAcceptedDefinition(
             WorkflowLoader loader, byte[] markdown, WorkflowDefinition definition) {
-<span class="fc" id="L288">        check(WORKFLOW_PATH.equals(definition.path()), &quot;definition keeps the normalized workflow path&quot;);</span>
-<span class="fc" id="L289">        String prompt = definition.promptTemplate();</span>
-<span class="fc" id="L290">        check(prompt.equals(prompt.trim()), &quot;prompt template is trimmed&quot;);</span>
+<span class="fc" id="L289">        check(WORKFLOW_PATH.equals(definition.path()), &quot;definition keeps the normalized workflow path&quot;);</span>
+<span class="fc" id="L290">        String prompt = definition.promptTemplate();</span>
+<span class="fc" id="L291">        check(prompt.equals(prompt.trim()), &quot;prompt template is trimmed&quot;);</span>
         // Aliases copy anchored nodes, but never more than the alias limit, so a few kilobytes of
         // nested aliases cannot turn into an exponential config.
-<span class="fc" id="L293">        long nodesBelowRoot = nodeCount(definition.config()) - 1;</span>
-<span class="pc bpc" id="L294" title="1 of 2 branches missed.">        check(</span>
+<span class="fc" id="L294">        long nodesBelowRoot = nodeCount(definition.config()) - 1;</span>
+<span class="pc bpc" id="L295" title="1 of 2 branches missed.">        check(</span>
                 nodesBelowRoot
                         &lt;= (long) MAX_NODES_PER_INPUT_BYTE * markdown.length
                                 + WorkflowFrontMatterYaml.MAX_ALIAS_EXPANDED_NODES,
                 &quot;config size stays linear in the input size plus the alias limit&quot;);
 
-<span class="fc" id="L300">        WorkflowDefinition reparsed = loader.parse(WORKFLOW_PATH, (EMPTY_FRONT_MATTER + prompt).getBytes(UTF_8));</span>
-<span class="fc" id="L301">        check(reparsed.config().isEmpty(), &quot;re-wrapped prompt adds no config&quot;);</span>
-<span class="fc" id="L302">        check(reparsed.promptTemplate().equals(prompt), &quot;prompt survives a parse after re-wrapping&quot;);</span>
-<span class="fc" id="L303">    }</span>
+<span class="fc" id="L301">        WorkflowDefinition reparsed = loader.parse(WORKFLOW_PATH, (EMPTY_FRONT_MATTER + prompt).getBytes(UTF_8));</span>
+<span class="fc" id="L302">        check(reparsed.config().isEmpty(), &quot;re-wrapped prompt adds no config&quot;);</span>
+<span class="fc" id="L303">        check(reparsed.promptTemplate().equals(prompt), &quot;prompt survives a parse after re-wrapping&quot;);</span>
+<span class="fc" id="L304">    }</span>
 
     private static Optional&lt;String&gt; strictUtf8(byte[] markdown) {
         try {
-<span class="fc" id="L307">            return Optional.of(</span>
-<span class="fc" id="L308">                    UTF_8.newDecoder().decode(ByteBuffer.wrap(markdown)).toString());</span>
-<span class="fc" id="L309">        } catch (CharacterCodingException invalid) {</span>
-<span class="fc" id="L310">            return Optional.empty();</span>
+<span class="fc" id="L308">            return Optional.of(</span>
+<span class="fc" id="L309">                    UTF_8.newDecoder().decode(ByteBuffer.wrap(markdown)).toString());</span>
+<span class="fc" id="L310">        } catch (CharacterCodingException invalid) {</span>
+<span class="fc" id="L311">            return Optional.empty();</span>
         }
     }
 
     private static long nodeCount(@Nullable Object value) {
-<span class="fc" id="L315">        long count = 1;</span>
-<span class="fc bfc" id="L316" title="All 3 branches covered.">        switch (value) {</span>
-<span class="fc" id="L317">            case Map&lt;?, ?&gt; map -&gt; {</span>
-<span class="fc bfc" id="L318" title="All 2 branches covered.">                for (Map.Entry&lt;?, ?&gt; entry : map.entrySet()) {</span>
-<span class="fc" id="L319">                    count += nodeCount(entry.getKey()) + nodeCount(entry.getValue());</span>
-<span class="fc" id="L320">                }</span>
-<span class="fc" id="L321">            }</span>
-<span class="fc" id="L322">            case List&lt;?&gt; list -&gt; {</span>
-<span class="fc bfc" id="L323" title="All 2 branches covered.">                for (Object element : list) {</span>
-<span class="fc" id="L324">                    count += nodeCount(element);</span>
-<span class="fc" id="L325">                }</span>
-<span class="fc" id="L326">            }</span>
+<span class="fc" id="L316">        long count = 1;</span>
+<span class="fc bfc" id="L317" title="All 3 branches covered.">        switch (value) {</span>
+<span class="fc" id="L318">            case Map&lt;?, ?&gt; map -&gt; {</span>
+<span class="fc bfc" id="L319" title="All 2 branches covered.">                for (Map.Entry&lt;?, ?&gt; entry : map.entrySet()) {</span>
+<span class="fc" id="L320">                    count += nodeCount(entry.getKey()) + nodeCount(entry.getValue());</span>
+<span class="fc" id="L321">                }</span>
+<span class="fc" id="L322">            }</span>
+<span class="fc" id="L323">            case List&lt;?&gt; list -&gt; {</span>
+<span class="fc bfc" id="L324" title="All 2 branches covered.">                for (Object element : list) {</span>
+<span class="fc" id="L325">                    count += nodeCount(element);</span>
+<span class="fc" id="L326">                }</span>
+<span class="fc" id="L327">            }</span>
             case null, default -&gt; {}
         }
-<span class="fc" id="L329">        return count;</span>
+<span class="fc" id="L330">        return count;</span>
     }
 
     private static void check(boolean property, String description) {
-<span class="pc bpc" id="L333" title="1 of 2 branches missed.">        if (!property) {</span>
-<span class="nc" id="L334">            throw violation(description);</span>
+<span class="pc bpc" id="L334" title="1 of 2 branches missed.">        if (!property) {</span>
+<span class="nc" id="L335">            throw violation(description);</span>
         }
-<span class="fc" id="L336">    }</span>
+<span class="fc" id="L337">    }</span>
 
     private static AssertionError violation(String description) {
-<span class="nc" id="L339">        return new AssertionError(&quot;workflow loader property violated: &quot; + description);</span>
+<span class="nc" id="L340">        return new AssertionError(&quot;workflow loader property violated: &quot; + description);</span>
     }
 
-<span class="fc" id="L342">    public record LoadResult(@Nullable WorkflowDefinition definition, @Nullable WorkflowException failure) {</span>
+<span class="fc" id="L343">    public record LoadResult(</span>
+            @Nullable WorkflowDefinition definition,
+            @Nullable WorkflowException failure) {
         public static LoadResult of(Supplier&lt;WorkflowDefinition&gt; load) {
             try {
-<span class="fc" id="L345">                return new LoadResult(load.get(), null);</span>
-<span class="fc" id="L346">            } catch (WorkflowException failure) {</span>
-<span class="fc" id="L347">                return new LoadResult(null, failure);</span>
+<span class="fc" id="L348">                return new LoadResult(load.get(), null);</span>
+<span class="fc" id="L349">            } catch (WorkflowException failure) {</span>
+<span class="fc" id="L350">                return new LoadResult(null, failure);</span>
             }
         }
 
         @Nullable
         String failureCode() {
-<span class="fc bfc" id="L353" title="All 2 branches covered.">            return failure == null ? null : failure.code();</span>
+<span class="fc bfc" id="L356" title="All 2 branches covered.">            return failure == null ? null : failure.code();</span>
         }
 
         /// Describes the result by value. Config values can hold `byte[]` from YAML `!!binary`, so
         /// [Map#equals] would compare arrays by identity; key-sorted JSON compares their content.
         public String canonical() {
-<span class="fc bfc" id="L359" title="All 2 branches covered.">            if (definition == null) {</span>
-<span class="pc bpc" id="L360" title="1 of 2 branches missed.">                return failure == null ? &quot;no result&quot; : &quot;failure &quot; + failure.code() + &quot;: &quot; + failure.getMessage();</span>
+<span class="fc bfc" id="L362" title="All 2 branches covered.">            if (definition == null) {</span>
+<span class="pc bpc" id="L363" title="1 of 2 branches missed.">                return failure == null ? &quot;no result&quot; : &quot;failure &quot; + failure.code() + &quot;: &quot; + failure.getMessage();</span>
             }
             try {
-<span class="fc" id="L363">                return &quot;definition &quot; + definition.path() + &quot; &quot; + CANONICAL_JSON.writeValueAsString(definition.config())</span>
-<span class="fc" id="L364">                        + &quot; &quot; + definition.promptTemplate();</span>
-<span class="nc" id="L365">            } catch (JsonProcessingException e) {</span>
-<span class="nc" id="L366">                throw new AssertionError(&quot;workflow config cannot be compared&quot;, e);</span>
+<span class="fc" id="L366">                return &quot;definition &quot; + definition.path() + &quot; &quot; + CANONICAL_JSON.writeValueAsString(definition.config())</span>
+<span class="fc" id="L367">                        + &quot; &quot; + definition.promptTemplate();</span>
+<span class="nc" id="L368">            } catch (JacksonException e) {</span>
+<span class="nc" id="L369">                throw new AssertionError(&quot;workflow config cannot be compared&quot;, e);</span>
             }
         }
     }
 
-<span class="fc" id="L371">    private record NonSpecificScalarsAsStrings(Parser parser) implements Parser {</span>
-        private static final String NON_SPECIFIC_TAG = &quot;!&quot;;
+    private static final class UnmergedComposer extends Composer {
+        UnmergedComposer(String source) {
+<span class="fc" id="L376">            super(YAML_SETTINGS, new OracleParser(source));</span>
+<span class="fc" id="L377">        }</span>
 
         @Override
-        public boolean checkEvent(Event.ID choice) {
-<span class="fc" id="L376">            return parser.checkEvent(choice);</span>
-        }
+        protected void composeMappingChildren(List&lt;NodeTuple&gt; children, MappingNode mapping) {
+<span class="fc" id="L381">            super.composeMappingChildren(children, mapping);</span>
+            // Engine normally flattens merges at the end of a mapping. Keep their tagged keys.
+<span class="fc" id="L383">            mapping.setHasMergeTag(false);</span>
+<span class="fc" id="L384">        }</span>
+    }
+
+    private static final class OracleParser extends ParserImpl {
+        // The composer descends recursively. Keep the previous composer's depth limit.
+        private static final int MAX_DEPTH = 50;
+        private int depth;
+
+        OracleParser(String source) {
+<span class="fc" id="L393">            super(YAML_SETTINGS, new StreamReader(YAML_SETTINGS, source));</span>
+<span class="fc" id="L394">        }</span>
 
         @Override
-        public Event peekEvent() {
-<span class="fc" id="L381">            return asString(parser.peekEvent());</span>
-        }
-
-        @Override
-        public Event getEvent() {
-<span class="fc" id="L386">            return asString(parser.getEvent());</span>
-        }
-
-        private static Event asString(Event event) {
-<span class="fc bfc" id="L390" title="All 4 branches covered.">            if (event instanceof ScalarEvent scalar &amp;&amp; NON_SPECIFIC_TAG.equals(scalar.getTag())) {</span>
-<span class="fc" id="L391">                return new ScalarEvent(</span>
-<span class="fc" id="L392">                        scalar.getAnchor(),</span>
-<span class="fc" id="L393">                        Tag.STR.getValue(),</span>
-                        new ImplicitTuple(false, false),
-<span class="fc" id="L395">                        scalar.getValue(),</span>
-<span class="fc" id="L396">                        scalar.getStartMark(),</span>
-<span class="fc" id="L397">                        scalar.getEndMark(),</span>
-<span class="fc" id="L398">                        scalar.getScalarStyle());</span>
+        public Event next() {
+<span class="fc" id="L398">            Event event = super.next();</span>
+<span class="fc bfc" id="L399" title="All 2 branches covered.">            if (event instanceof CollectionStartEvent) {</span>
+<span class="fc" id="L400">                depth++;</span>
+<span class="fc bfc" id="L401" title="All 2 branches covered.">                if (depth &gt; MAX_DEPTH) {</span>
+<span class="fc" id="L402">                    throw new YamlEngineException(&quot;YAML exceeds the fuzz composer's depth limit&quot;);</span>
+                }
+<span class="fc bfc" id="L404" title="All 2 branches covered.">            } else if (event instanceof CollectionEndEvent) {</span>
+<span class="fc" id="L405">                depth--;</span>
             }
-<span class="fc" id="L400">            return event;</span>
+            // An explicit ! on &lt;&lt; makes it a string key, even under the merge-aware core schema.
+<span class="fc bfc" id="L408" title="All 2 branches covered.">            if (event instanceof ScalarEvent scalar</span>
+<span class="fc bfc" id="L409" title="All 2 branches covered.">                    &amp;&amp; scalar.getTag().filter(&quot;!&quot;::equals).isPresent()) {</span>
+<span class="fc" id="L410">                return new ScalarEvent(</span>
+<span class="fc" id="L411">                        scalar.getAnchor(),</span>
+<span class="fc" id="L412">                        Optional.of(Tag.STR.getValue()),</span>
+                        new ImplicitTuple(false, false),
+<span class="fc" id="L414">                        scalar.getValue(),</span>
+<span class="fc" id="L415">                        scalar.getScalarStyle(),</span>
+<span class="fc" id="L416">                        scalar.getStartMark(),</span>
+<span class="fc" id="L417">                        scalar.getEndMark());</span>
+            }
+<span class="fc" id="L419">            return event;</span>
         }
     }
 }

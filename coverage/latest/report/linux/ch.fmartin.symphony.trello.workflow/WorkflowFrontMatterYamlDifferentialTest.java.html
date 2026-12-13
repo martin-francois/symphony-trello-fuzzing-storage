@@ -6,11 +6,7 @@ import static ch.fmartin.symphony.trello.TextCharacterMatchers.UNICODE_PARAGRAPH
 import static org.assertj.core.api.Assertions.assertThat;
 
 import ch.fmartin.symphony.trello.fuzz.WorkflowLoaderInvariants;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import java.io.IOException;
-import java.io.StringReader;
 import java.io.UncheckedIOException;
 import java.nio.charset.CharacterCodingException;
 import java.nio.file.FileVisitResult;
@@ -33,20 +29,24 @@ import org.junit.jupiter.api.Named;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.yaml.snakeyaml.Yaml;
-import org.yaml.snakeyaml.error.YAMLException;
-import org.yaml.snakeyaml.events.AliasEvent;
-import org.yaml.snakeyaml.events.Event;
-import org.yaml.snakeyaml.nodes.Node;
+import org.snakeyaml.engine.v2.api.LoadSettings;
+import org.snakeyaml.engine.v2.api.lowlevel.Parse;
+import org.snakeyaml.engine.v2.events.AliasEvent;
+import org.snakeyaml.engine.v2.events.Event;
+import org.snakeyaml.engine.v2.exceptions.YamlEngineException;
+import org.snakeyaml.engine.v2.nodes.Node;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.dataformat.yaml.YAMLMapper;
 
-/// Loads a corpus of front matter through Jackson's plain YAML reader, which the workflow loader used
-/// before the `SPEC.md` section 5.2 rules, and through [WorkflowFrontMatterYaml], and checks both give
+/// Loads a corpus through Jackson's plain YAML reader with equivalent spellings for legacy scalars
+/// and through [WorkflowFrontMatterYaml] with the original source. Both readers must give
 /// the same values with the same Java types, or both fail. The corpus is every front matter in the
 /// repository's workflow files, fuzz seeds and Java text blocks, plus hand-made YAML scalars and
 /// structures. Inputs that the section 5.2 rules decide differently live in
 /// [WorkflowFrontMatterYamlRulesTest] instead.
 <span class="nc" id="L48">final class WorkflowFrontMatterYamlDifferentialTest {</span>
-<span class="nc" id="L49">    private static final ObjectMapper JACKSON_PLAIN = new ObjectMapper(new YAMLFactory());</span>
+<span class="nc" id="L49">    private static final ObjectMapper JACKSON_PLAIN = new YAMLMapper();</span>
 <span class="nc" id="L50">    private static final TypeReference&lt;LinkedHashMap&lt;String, Object&gt;&gt; MAP_TYPE = new TypeReference&lt;&gt;() {};</span>
 <span class="nc" id="L51">    private static final Path REPOSITORY_ROOT = Path.of(&quot;&quot;);</span>
 <span class="nc" id="L52">    private static final List&lt;Path&gt; FRONT_MATTER_FILE_DIRECTORIES =</span>
@@ -263,229 +263,273 @@ import org.yaml.snakeyaml.nodes.Node;
             &quot;a: [?, ?]\n&quot;,
             &quot;1: a\n2.5: b\ntrue: c\n~: d\nnull: e\n0x10: f\n&quot;);
 
+<span class="nc" id="L266">    private static final Map&lt;String, String&gt; JACKSON_3_EQUIVALENTS = jackson3Equivalents();</span>
+
     @MethodSource({&quot;repositoryFrontMatters&quot;, &quot;handMadeFrontMatters&quot;})
     @ParameterizedTest
     void frontMatterOutsideTheRulesLoadsAsBefore(String frontMatter) {
         // given
-<span class="nc" id="L270">        String before = jacksonPlain(frontMatter);</span>
+<span class="nc" id="L272">        String before = jacksonPlain(JACKSON_3_EQUIVALENTS.getOrDefault(frontMatter, frontMatter));</span>
 
         // when
-<span class="nc" id="L273">        String after = frontMatterReader(frontMatter);</span>
+<span class="nc" id="L275">        String after = frontMatterReader(frontMatter);</span>
 
         // then
-<span class="nc" id="L276">        assertThat(after).isEqualTo(before);</span>
-<span class="nc" id="L277">    }</span>
+<span class="nc" id="L278">        assertThat(after).isEqualTo(before);</span>
+<span class="nc" id="L279">    }</span>
 
     @Test
     void corpusCoversTheRepositoryWorkflowsAndFixtures() {
         // given
-<span class="nc" id="L282">        List&lt;String&gt; harvested = repositoryFrontMatterTexts();</span>
+<span class="nc" id="L284">        List&lt;String&gt; harvested = repositoryFrontMatterTexts();</span>
 
         // when
-<span class="nc" id="L285">        List&lt;String&gt; compared = comparable(harvested);</span>
+<span class="nc" id="L287">        List&lt;String&gt; compared = comparable(harvested);</span>
 
         // then
-<span class="nc" id="L288">        assertThat(harvested)</span>
-<span class="nc" id="L289">                .as(&quot;the harvest finds the example workflow, the fuzz seeds and the text blocks&quot;)</span>
-<span class="nc" id="L290">                .hasSizeGreaterThan(MIN_REPOSITORY_FRONT_MATTERS)</span>
-<span class="nc" id="L291">                .contains(frontMatter(read(Path.of(&quot;WORKFLOW.example.md&quot;))).orElseThrow());</span>
-<span class="nc" id="L292">        assertThat(compared)</span>
-<span class="nc" id="L293">                .as(&quot;front matter that loads without a section 5.2 rule is compared&quot;)</span>
-<span class="nc bnc" id="L294" title="All 2 branches missed.">                .filteredOn(yaml -&gt; !jacksonPlain(yaml).startsWith(&quot;failure&quot;))</span>
-<span class="nc" id="L295">                .hasSizeGreaterThan(MIN_REPOSITORY_FRONT_MATTERS);</span>
-<span class="nc" id="L296">    }</span>
+<span class="nc" id="L290">        assertThat(harvested)</span>
+<span class="nc" id="L291">                .as(&quot;the harvest finds the example workflow, the fuzz seeds and the text blocks&quot;)</span>
+<span class="nc" id="L292">                .hasSizeGreaterThan(MIN_REPOSITORY_FRONT_MATTERS)</span>
+<span class="nc" id="L293">                .contains(frontMatter(read(Path.of(&quot;WORKFLOW.example.md&quot;))).orElseThrow());</span>
+<span class="nc" id="L294">        assertThat(compared)</span>
+<span class="nc" id="L295">                .as(&quot;front matter that loads without a section 5.2 rule is compared&quot;)</span>
+<span class="nc bnc" id="L296" title="All 2 branches missed.">                .filteredOn(yaml -&gt; !jacksonPlain(yaml).startsWith(&quot;failure&quot;))</span>
+<span class="nc" id="L297">                .hasSizeGreaterThan(MIN_REPOSITORY_FRONT_MATTERS);</span>
+<span class="nc" id="L298">    }</span>
 
     private static List&lt;Named&lt;String&gt;&gt; repositoryFrontMatters() {
-<span class="nc" id="L299">        return named(comparable(repositoryFrontMatterTexts()));</span>
+<span class="nc" id="L301">        return named(comparable(repositoryFrontMatterTexts()));</span>
     }
 
     private static List&lt;String&gt; repositoryFrontMatterTexts() {
-<span class="nc" id="L303">        List&lt;String&gt; found = new ArrayList&lt;&gt;();</span>
-<span class="nc" id="L304">        frontMatter(read(Path.of(&quot;WORKFLOW.example.md&quot;))).ifPresent(found::add);</span>
-<span class="nc bnc" id="L305" title="All 2 branches missed.">        for (Path directory : FRONT_MATTER_FILE_DIRECTORIES) {</span>
-<span class="nc bnc" id="L306" title="All 2 branches missed.">            for (Path file : files(directory, &quot;&quot;)) {</span>
-<span class="nc" id="L307">                readUtf8(file)</span>
-<span class="nc" id="L308">                        .flatMap(WorkflowFrontMatterYamlDifferentialTest::frontMatter)</span>
-<span class="nc" id="L309">                        .ifPresent(found::add);</span>
-<span class="nc" id="L310">            }</span>
-<span class="nc" id="L311">        }</span>
-<span class="nc bnc" id="L312" title="All 2 branches missed.">        for (Path directory : JAVA_SOURCE_DIRECTORIES) {</span>
-<span class="nc bnc" id="L313" title="All 2 branches missed.">            for (Path file : files(directory, &quot;.java&quot;)) {</span>
-<span class="nc" id="L314">                Matcher block = TEXT_BLOCK.matcher(read(file));</span>
-<span class="nc bnc" id="L315" title="All 2 branches missed.">                while (block.find()) {</span>
-<span class="nc" id="L316">                    textBlockValue(block.group(1))</span>
-<span class="nc" id="L317">                            .flatMap(WorkflowFrontMatterYamlDifferentialTest::frontMatter)</span>
-<span class="nc" id="L318">                            .ifPresent(found::add);</span>
+<span class="nc" id="L305">        List&lt;String&gt; found = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L306">        frontMatter(read(Path.of(&quot;WORKFLOW.example.md&quot;))).ifPresent(found::add);</span>
+<span class="nc bnc" id="L307" title="All 2 branches missed.">        for (Path directory : FRONT_MATTER_FILE_DIRECTORIES) {</span>
+<span class="nc bnc" id="L308" title="All 2 branches missed.">            for (Path file : files(directory, &quot;&quot;)) {</span>
+<span class="nc" id="L309">                readUtf8(file)</span>
+<span class="nc" id="L310">                        .flatMap(WorkflowFrontMatterYamlDifferentialTest::frontMatter)</span>
+<span class="nc" id="L311">                        .ifPresent(found::add);</span>
+<span class="nc" id="L312">            }</span>
+<span class="nc" id="L313">        }</span>
+<span class="nc bnc" id="L314" title="All 2 branches missed.">        for (Path directory : JAVA_SOURCE_DIRECTORIES) {</span>
+<span class="nc bnc" id="L315" title="All 2 branches missed.">            for (Path file : files(directory, &quot;.java&quot;)) {</span>
+<span class="nc" id="L316">                Matcher block = TEXT_BLOCK.matcher(read(file));</span>
+<span class="nc bnc" id="L317" title="All 2 branches missed.">                while (block.find()) {</span>
+<span class="nc" id="L318">                    textBlockValue(block.group(1))</span>
+<span class="nc" id="L319">                            .flatMap(WorkflowFrontMatterYamlDifferentialTest::frontMatter)</span>
+<span class="nc" id="L320">                            .ifPresent(found::add);</span>
                 }
-<span class="nc" id="L320">            }</span>
-<span class="nc" id="L321">        }</span>
-<span class="nc" id="L322">        return found;</span>
+<span class="nc" id="L322">            }</span>
+<span class="nc" id="L323">        }</span>
+<span class="nc" id="L324">        return found;</span>
     }
 
     private static List&lt;Named&lt;String&gt;&gt; handMadeFrontMatters() {
-<span class="nc" id="L326">        List&lt;String&gt; corpus = new ArrayList&lt;&gt;(STRUCTURES);</span>
-<span class="nc bnc" id="L327" title="All 2 branches missed.">        for (String scalar : SCALARS) {</span>
-<span class="nc" id="L328">            corpus.add(&quot;v: &quot; + scalar + &quot;\n&quot;);</span>
-<span class="nc" id="L329">            corpus.add(scalar + &quot;: v\n&quot;);</span>
-<span class="nc" id="L330">            corpus.add(&quot;l: [&quot; + scalar + &quot;]\n&quot;);</span>
-<span class="nc" id="L331">            corpus.add(&quot;l:\n  - &quot; + scalar + &quot;\n&quot;);</span>
-<span class="nc" id="L332">            corpus.add(&quot;m: {k: &quot; + scalar + &quot;}\n&quot;);</span>
-<span class="nc" id="L333">        }</span>
-<span class="nc" id="L334">        return named(comparable(corpus));</span>
+<span class="nc" id="L328">        List&lt;String&gt; corpus = new ArrayList&lt;&gt;(STRUCTURES);</span>
+<span class="nc bnc" id="L329" title="All 2 branches missed.">        for (String scalar : SCALARS) {</span>
+<span class="nc" id="L330">            corpus.add(scalar + &quot;: v\n&quot;);</span>
+<span class="nc" id="L331">            corpus.addAll(scalarExamples(scalar));</span>
+<span class="nc" id="L332">        }</span>
+<span class="nc" id="L333">        return named(comparable(corpus));</span>
+    }
+
+    private static List&lt;String&gt; scalarExamples(String value) {
+<span class="nc" id="L337">        return List.of(</span>
+                &quot;v: &quot; + value + &quot;\n&quot;, &quot;l: [&quot; + value + &quot;]\n&quot;, &quot;l:\n  - &quot; + value + &quot;\n&quot;, &quot;m: {k: &quot; + value + &quot;}\n&quot;);
+    }
+
+    // Preserve the values and Java types recorded with Jackson 2. Jackson 3's JSON schema
+    // treats these spellings as strings, so feed its plain reader the equivalent value.
+    private static Map&lt;String, String&gt; jackson3Equivalents() {
+<span class="nc" id="L344">        Map&lt;String, String&gt; equivalents = new LinkedHashMap&lt;&gt;();</span>
+<span class="nc bnc" id="L345" title="All 2 branches missed.">        for (String scalar : SCALARS) {</span>
+<span class="nc bnc" id="L346" title="All 20 branches missed.">            String json = switch (scalar) {</span>
+<span class="nc" id="L347">                case &quot;True&quot;, &quot;TRUE&quot;, &quot;yes&quot;, &quot;Yes&quot;, &quot;YES&quot;, &quot;on&quot;, &quot;On&quot;, &quot;ON&quot;, &quot;!!bool yes&quot;, &quot;!!bool 'on'&quot; -&gt; &quot;true&quot;;</span>
+<span class="nc" id="L348">                case &quot;False&quot;, &quot;FALSE&quot;, &quot;no&quot;, &quot;No&quot;, &quot;NO&quot;, &quot;off&quot;, &quot;Off&quot;, &quot;OFF&quot; -&gt; &quot;false&quot;;</span>
+<span class="nc" id="L349">                case &quot;NULL&quot;, &quot;Null&quot;, &quot;~&quot; -&gt; &quot;null&quot;;</span>
+<span class="nc" id="L350">                case &quot;+1&quot;, &quot;1_&quot; -&gt; &quot;1&quot;;</span>
+<span class="nc" id="L351">                case &quot;017&quot; -&gt; &quot;15&quot;;</span>
+<span class="nc" id="L352">                case &quot;0x1F&quot; -&gt; &quot;31&quot;;</span>
+<span class="nc" id="L353">                case &quot;0xff_ff&quot; -&gt; &quot;65535&quot;;</span>
+<span class="nc" id="L354">                case &quot;0b101&quot;, &quot;! 5&quot; -&gt; &quot;5&quot;;</span>
+<span class="nc" id="L355">                case &quot;-0b101&quot; -&gt; &quot;-5&quot;;</span>
+<span class="nc" id="L356">                case &quot;0b1_0&quot; -&gt; &quot;2&quot;;</span>
+<span class="nc" id="L357">                case &quot;1_000&quot; -&gt; &quot;1000&quot;;</span>
+<span class="nc" id="L358">                case &quot;1__0&quot; -&gt; &quot;10&quot;;</span>
+<span class="nc" id="L359">                case &quot;0x8000000000000000&quot; -&gt; &quot;9223372036854775808&quot;;</span>
+<span class="nc" id="L360">                case &quot;+1.5&quot; -&gt; &quot;1.5&quot;;</span>
+<span class="nc" id="L361">                case &quot;.5&quot; -&gt; &quot;0.5&quot;;</span>
+<span class="nc" id="L362">                case &quot;-.5&quot; -&gt; &quot;-0.5&quot;;</span>
+<span class="nc" id="L363">                case &quot;1_000.5&quot; -&gt; &quot;1000.5&quot;;</span>
+<span class="nc" id="L364">                case &quot;685.230_15e+03&quot; -&gt; &quot;685230.15&quot;;</span>
+<span class="nc" id="L365">                case &quot;190:20:30.15&quot;, &quot;-.Inf&quot;, &quot;.NaN&quot; -&gt; &quot;!!float &quot; + scalar;</span>
+<span class="nc" id="L366">                default -&gt; scalar;</span>
+            };
+<span class="nc bnc" id="L368" title="All 2 branches missed.">            if (!scalar.equals(json)) {</span>
+<span class="nc" id="L369">                List&lt;String&gt; examples = scalarExamples(scalar);</span>
+<span class="nc" id="L370">                List&lt;String&gt; expected = scalarExamples(json);</span>
+<span class="nc bnc" id="L371" title="All 2 branches missed.">                for (int i = 0; i &lt; examples.size(); i++) {</span>
+<span class="nc" id="L372">                    equivalents.put(examples.get(i), expected.get(i));</span>
+                }
+            }
+<span class="nc" id="L375">        }</span>
+        // Inside a flow sequence the comma separates two integers.
+<span class="nc" id="L377">        equivalents.put(&quot;l: [1,000]\n&quot;, &quot;l: [1,0]\n&quot;);</span>
+<span class="nc" id="L378">        return Map.copyOf(equivalents);</span>
     }
 
     private static List&lt;String&gt; comparable(List&lt;String&gt; corpus) {
         // Keeps the first occurrence in corpus order, so parameterized case numbers stay stable.
-<span class="nc" id="L339">        Set&lt;String&gt; unique = new LinkedHashSet&lt;&gt;(corpus);</span>
-<span class="nc" id="L340">        List&lt;String&gt; comparable = new ArrayList&lt;&gt;();</span>
-<span class="nc bnc" id="L341" title="All 2 branches missed.">        for (String yaml : unique) {</span>
-<span class="nc bnc" id="L342" title="All 2 branches missed.">            if (outsideTheDecidedRules(yaml)) {</span>
-<span class="nc" id="L343">                comparable.add(yaml);</span>
+<span class="nc" id="L383">        Set&lt;String&gt; unique = new LinkedHashSet&lt;&gt;(corpus);</span>
+<span class="nc" id="L384">        List&lt;String&gt; comparable = new ArrayList&lt;&gt;();</span>
+<span class="nc bnc" id="L385" title="All 2 branches missed.">        for (String yaml : unique) {</span>
+<span class="nc bnc" id="L386" title="All 2 branches missed.">            if (outsideTheDecidedRules(yaml)) {</span>
+<span class="nc" id="L387">                comparable.add(yaml);</span>
             }
-<span class="nc" id="L345">        }</span>
-<span class="nc" id="L346">        return comparable;</span>
+<span class="nc" id="L389">        }</span>
+<span class="nc" id="L390">        return comparable;</span>
     }
 
     private static List&lt;Named&lt;String&gt;&gt; named(List&lt;String&gt; corpus) {
-<span class="nc" id="L350">        List&lt;Named&lt;String&gt;&gt; cases = new ArrayList&lt;&gt;();</span>
-<span class="nc bnc" id="L351" title="All 2 branches missed.">        for (String yaml : corpus) {</span>
-<span class="nc" id="L352">            cases.add(Named.of(abbreviate(yaml), yaml));</span>
-<span class="nc" id="L353">        }</span>
-<span class="nc" id="L354">        return cases;</span>
+<span class="nc" id="L394">        List&lt;Named&lt;String&gt;&gt; cases = new ArrayList&lt;&gt;();</span>
+<span class="nc bnc" id="L395" title="All 2 branches missed.">        for (String yaml : corpus) {</span>
+<span class="nc" id="L396">            cases.add(Named.of(abbreviate(yaml), yaml));</span>
+<span class="nc" id="L397">        }</span>
+<span class="nc" id="L398">        return cases;</span>
     }
 
     // Inputs that use a section 5.2 rule (aliases, merge keys, repeated keys, multiple documents or no content) load
     // differently on purpose; WorkflowFrontMatterYamlRulesTest owns them. SnakeYAML's own parser and
     // composer find them, independently of the code under test.
     private static boolean outsideTheDecidedRules(String yaml) {
-<span class="nc bnc" id="L361" title="All 2 branches missed.">        if (WorkflowLoaderInvariants.hasTrailingDocumentContent(yaml)) {</span>
-<span class="nc" id="L362">            return false;</span>
+<span class="nc bnc" id="L405" title="All 2 branches missed.">        if (WorkflowLoaderInvariants.hasTrailingDocumentContent(yaml)) {</span>
+<span class="nc" id="L406">            return false;</span>
         }
-<span class="nc" id="L364">        var snakeYaml = new Yaml();</span>
+<span class="nc" id="L408">        var snakeYaml = new Parse(LoadSettings.builder().build());</span>
         try {
-<span class="nc bnc" id="L366" title="All 2 branches missed.">            for (Event event : snakeYaml.parse(new StringReader(yaml))) {</span>
-<span class="nc bnc" id="L367" title="All 2 branches missed.">                if (event instanceof AliasEvent) {</span>
-<span class="nc" id="L368">                    return false;</span>
+<span class="nc bnc" id="L410" title="All 2 branches missed.">            for (Event event : snakeYaml.parseString(yaml)) {</span>
+<span class="nc bnc" id="L411" title="All 2 branches missed.">                if (event instanceof AliasEvent) {</span>
+<span class="nc" id="L412">                    return false;</span>
                 }
-<span class="nc" id="L370">            }</span>
-<span class="nc" id="L371">            Node root = WorkflowLoaderInvariants.compose(yaml);</span>
-<span class="nc bnc" id="L372" title="All 4 branches missed.">            return root != null &amp;&amp; !WorkflowLoaderInvariants.hasMergeOrRepeatedKey(root);</span>
-<span class="nc" id="L373">        } catch (YAMLException | IllegalArgumentException notOneValidDocument) {</span>
+<span class="nc" id="L414">            }</span>
+<span class="nc" id="L415">            Node root = WorkflowLoaderInvariants.compose(yaml);</span>
+<span class="nc bnc" id="L416" title="All 4 branches missed.">            return root != null &amp;&amp; !WorkflowLoaderInvariants.hasMergeOrRepeatedKey(root);</span>
+<span class="nc" id="L417">        } catch (YamlEngineException | IllegalArgumentException notOneValidDocument) {</span>
             // Malformed escapes stay in the corpus so both readers must agree on their rejection.
-<span class="nc" id="L375">            return true;</span>
+<span class="nc" id="L419">            return true;</span>
         }
     }
 
     private static String jacksonPlain(String yaml) {
         try {
-<span class="nc" id="L381">            return typed(JACKSON_PLAIN.readValue(yaml, MAP_TYPE));</span>
-<span class="nc" id="L382">        } catch (IOException | RuntimeException e) {</span>
-<span class="nc" id="L383">            return failure(e);</span>
+<span class="nc" id="L425">            return typed(JACKSON_PLAIN.readValue(yaml, MAP_TYPE));</span>
+<span class="nc" id="L426">        } catch (RuntimeException e) {</span>
+<span class="nc" id="L427">            return failure(e);</span>
         }
     }
 
     private static String frontMatterReader(String yaml) {
         try {
-<span class="nc" id="L389">            return typed(WorkflowFrontMatterYaml.readMap(yaml));</span>
-<span class="nc" id="L390">        } catch (IOException | RuntimeException e) {</span>
-<span class="nc" id="L391">            return failure(e);</span>
+<span class="nc" id="L433">            return typed(WorkflowFrontMatterYaml.readMap(yaml));</span>
+<span class="nc" id="L434">        } catch (RuntimeException e) {</span>
+<span class="nc" id="L435">            return failure(e);</span>
         }
     }
 
     // Both readers may word a failure differently; only the fact that YAML failed must match, except
     // for the rule violations, which the corpus filter keeps out of the comparison.
     private static String failure(Exception e) {
-<span class="nc bnc" id="L398" title="All 2 branches missed.">        if (e instanceof WorkflowFrontMatterYaml.RuleViolation) {</span>
-<span class="nc" id="L399">            return &quot;failure &quot; + e.getClass().getSimpleName() + &quot; &quot; + e.getMessage();</span>
+<span class="nc bnc" id="L442" title="All 2 branches missed.">        if (e instanceof WorkflowFrontMatterYaml.RuleViolation) {</span>
+<span class="nc" id="L443">            return &quot;failure &quot; + e.getClass().getSimpleName() + &quot; &quot; + e.getMessage();</span>
         }
-<span class="nc" id="L401">        String message = String.valueOf(e.getMessage());</span>
-<span class="nc bnc" id="L402" title="All 2 branches missed.">        return message.contains(&quot;No content to map due to end-of-input&quot;)</span>
-<span class="nc" id="L403">                ? &quot;failure No content to map due to end-of-input&quot;</span>
-<span class="nc" id="L404">                : &quot;failure&quot;;</span>
+<span class="nc" id="L445">        String message = String.valueOf(e.getMessage());</span>
+<span class="nc bnc" id="L446" title="All 2 branches missed.">        return message.contains(&quot;No content to map due to end-of-input&quot;)</span>
+<span class="nc" id="L447">                ? &quot;failure No content to map due to end-of-input&quot;</span>
+<span class="nc" id="L448">                : &quot;failure&quot;;</span>
     }
 
     /// Spells out a value with the Java type of every node, so `1` and `&quot;1&quot;` or `1` and `1L` differ.
     private static String typed(@Nullable Object value) {
-<span class="nc bnc" id="L409" title="All 5 branches missed.">        return switch (value) {</span>
-<span class="nc" id="L410">            case null -&gt; &quot;null&quot;;</span>
-<span class="nc" id="L411">            case Map&lt;?, ?&gt; map -&gt; {</span>
-<span class="nc" id="L412">                List&lt;String&gt; entries = new ArrayList&lt;&gt;();</span>
-<span class="nc" id="L413">                map.forEach((key, entry) -&gt; entries.add(typed(key) + &quot;=&quot; + typed(entry)));</span>
-<span class="nc" id="L414">                yield &quot;{&quot; + String.join(&quot;, &quot;, entries) + &quot;}&quot;;</span>
+<span class="nc bnc" id="L453" title="All 5 branches missed.">        return switch (value) {</span>
+<span class="nc" id="L454">            case null -&gt; &quot;null&quot;;</span>
+<span class="nc" id="L455">            case Map&lt;?, ?&gt; map -&gt; {</span>
+<span class="nc" id="L456">                List&lt;String&gt; entries = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L457">                map.forEach((key, entry) -&gt; entries.add(typed(key) + &quot;=&quot; + typed(entry)));</span>
+<span class="nc" id="L458">                yield &quot;{&quot; + String.join(&quot;, &quot;, entries) + &quot;}&quot;;</span>
             }
-<span class="nc" id="L416">            case List&lt;?&gt; list -&gt; {</span>
-<span class="nc" id="L417">                List&lt;String&gt; elements = new ArrayList&lt;&gt;();</span>
-<span class="nc" id="L418">                list.forEach(element -&gt; elements.add(typed(element)));</span>
-<span class="nc" id="L419">                yield &quot;[&quot; + String.join(&quot;, &quot;, elements) + &quot;]&quot;;</span>
+<span class="nc" id="L460">            case List&lt;?&gt; list -&gt; {</span>
+<span class="nc" id="L461">                List&lt;String&gt; elements = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L462">                list.forEach(element -&gt; elements.add(typed(element)));</span>
+<span class="nc" id="L463">                yield &quot;[&quot; + String.join(&quot;, &quot;, elements) + &quot;]&quot;;</span>
             }
-<span class="nc" id="L421">            case byte[] bytes -&gt; &quot;byte[]&quot; + Arrays.toString(bytes);</span>
-<span class="nc" id="L422">            default -&gt; value.getClass().getSimpleName() + &quot;:&quot; + value;</span>
+<span class="nc" id="L465">            case byte[] bytes -&gt; &quot;byte[]&quot; + Arrays.toString(bytes);</span>
+<span class="nc" id="L466">            default -&gt; value.getClass().getSimpleName() + &quot;:&quot; + value;</span>
         };
     }
 
     // Splits like WorkflowLoader: the first line is ---, and the front matter ends at the next ---.
     private static Optional&lt;String&gt; frontMatter(String markdown) {
-<span class="nc" id="L428">        List&lt;String&gt; lines = Arrays.asList(markdown.split(&quot;\\r\\n|\\r|\\n&quot;));</span>
-<span class="nc bnc" id="L429" title="All 4 branches missed.">        if (lines.isEmpty() || !DELIMITER.equals(lines.getFirst().trim())) {</span>
-<span class="nc" id="L430">            return Optional.empty();</span>
+<span class="nc" id="L472">        List&lt;String&gt; lines = Arrays.asList(markdown.split(&quot;\\r\\n|\\r|\\n&quot;));</span>
+<span class="nc bnc" id="L473" title="All 4 branches missed.">        if (lines.isEmpty() || !DELIMITER.equals(lines.getFirst().trim())) {</span>
+<span class="nc" id="L474">            return Optional.empty();</span>
         }
-<span class="nc bnc" id="L432" title="All 2 branches missed.">        for (int i = 1; i &lt; lines.size(); i++) {</span>
-<span class="nc bnc" id="L433" title="All 2 branches missed.">            if (DELIMITER.equals(lines.get(i).trim())) {</span>
-<span class="nc" id="L434">                return Optional.of(String.join(&quot;\n&quot;, lines.subList(1, i)));</span>
+<span class="nc bnc" id="L476" title="All 2 branches missed.">        for (int i = 1; i &lt; lines.size(); i++) {</span>
+<span class="nc bnc" id="L477" title="All 2 branches missed.">            if (DELIMITER.equals(lines.get(i).trim())) {</span>
+<span class="nc" id="L478">                return Optional.of(String.join(&quot;\n&quot;, lines.subList(1, i)));</span>
             }
         }
-<span class="nc" id="L437">        return Optional.empty();</span>
+<span class="nc" id="L481">        return Optional.empty();</span>
     }
 
     private static Optional&lt;String&gt; textBlockValue(String rawContent) {
         try {
-<span class="nc" id="L442">            return Optional.of(rawContent.stripIndent().translateEscapes());</span>
-<span class="nc" id="L443">        } catch (IllegalArgumentException invalidEscape) {</span>
+<span class="nc" id="L486">            return Optional.of(rawContent.stripIndent().translateEscapes());</span>
+<span class="nc" id="L487">        } catch (IllegalArgumentException invalidEscape) {</span>
             // A text block with a Java format escape the JDK cannot translate is no workflow fixture.
-<span class="nc" id="L445">            return Optional.empty();</span>
+<span class="nc" id="L489">            return Optional.empty();</span>
         }
     }
 
     private static List&lt;Path&gt; files(Path directory, String suffix) {
-<span class="nc" id="L450">        List&lt;Path&gt; files = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L494">        List&lt;Path&gt; files = new ArrayList&lt;&gt;();</span>
         try {
-<span class="nc" id="L452">            Files.walkFileTree(REPOSITORY_ROOT.resolve(directory), new SimpleFileVisitor&lt;&gt;() {</span>
+<span class="nc" id="L496">            Files.walkFileTree(REPOSITORY_ROOT.resolve(directory), new SimpleFileVisitor&lt;&gt;() {</span>
                 @Override
                 public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
-<span class="nc bnc" id="L455" title="All 4 branches missed.">                    if (attributes.isRegularFile() &amp;&amp; file.toString().endsWith(suffix)) {</span>
-<span class="nc" id="L456">                        files.add(file);</span>
+<span class="nc bnc" id="L499" title="All 4 branches missed.">                    if (attributes.isRegularFile() &amp;&amp; file.toString().endsWith(suffix)) {</span>
+<span class="nc" id="L500">                        files.add(file);</span>
                     }
-<span class="nc" id="L458">                    return FileVisitResult.CONTINUE;</span>
+<span class="nc" id="L502">                    return FileVisitResult.CONTINUE;</span>
                 }
             });
-<span class="nc" id="L461">        } catch (IOException e) {</span>
-<span class="nc" id="L462">            throw new UncheckedIOException(e);</span>
-<span class="nc" id="L463">        }</span>
-<span class="nc" id="L464">        files.sort(null);</span>
-<span class="nc" id="L465">        return files;</span>
+<span class="nc" id="L505">        } catch (IOException e) {</span>
+<span class="nc" id="L506">            throw new UncheckedIOException(e);</span>
+<span class="nc" id="L507">        }</span>
+<span class="nc" id="L508">        files.sort(null);</span>
+<span class="nc" id="L509">        return files;</span>
     }
 
     private static String read(Path file) {
         try {
-<span class="nc" id="L470">            return Files.readString(file);</span>
-<span class="nc" id="L471">        } catch (IOException e) {</span>
-<span class="nc" id="L472">            throw new UncheckedIOException(e);</span>
+<span class="nc" id="L514">            return Files.readString(file);</span>
+<span class="nc" id="L515">        } catch (IOException e) {</span>
+<span class="nc" id="L516">            throw new UncheckedIOException(e);</span>
         }
     }
 
     private static Optional&lt;String&gt; readUtf8(Path file) {
         try {
-<span class="nc" id="L478">            return Optional.of(Files.readString(file));</span>
-<span class="nc" id="L479">        } catch (CharacterCodingException binarySeed) {</span>
-<span class="nc" id="L480">            return Optional.empty();</span>
-<span class="nc" id="L481">        } catch (IOException e) {</span>
-<span class="nc" id="L482">            throw new UncheckedIOException(e);</span>
+<span class="nc" id="L522">            return Optional.of(Files.readString(file));</span>
+<span class="nc" id="L523">        } catch (CharacterCodingException binarySeed) {</span>
+<span class="nc" id="L524">            return Optional.empty();</span>
+<span class="nc" id="L525">        } catch (IOException e) {</span>
+<span class="nc" id="L526">            throw new UncheckedIOException(e);</span>
         }
     }
 
     private static String abbreviate(String yaml) {
-<span class="nc" id="L487">        String oneLine = yaml.replace(&quot;\n&quot;, &quot;\\n&quot;);</span>
-<span class="nc bnc" id="L488" title="All 2 branches missed.">        return oneLine.length() &lt;= MAX_CASE_NAME_LENGTH ? oneLine : oneLine.substring(0, MAX_CASE_NAME_LENGTH) + &quot;...&quot;;</span>
+<span class="nc" id="L531">        String oneLine = yaml.replace(&quot;\n&quot;, &quot;\\n&quot;);</span>
+<span class="nc bnc" id="L532" title="All 2 branches missed.">        return oneLine.length() &lt;= MAX_CASE_NAME_LENGTH ? oneLine : oneLine.substring(0, MAX_CASE_NAME_LENGTH) + &quot;...&quot;;</span>
     }
 }
 </pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

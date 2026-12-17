@@ -1031,7 +1031,7 @@ final class InstallerScriptFixture {
                   }
                   setup_local_value_option() {
                     case &quot;$1&quot; in
-                      --key|--token|--board-name|--board|--workspace-id|--active|--terminal|--in-progress|--blocked|--workflow|--workspace-root|--config-dir|--manifest|--server-port|--max-agents|--codex-model|--codex-reasoning-effort|--env|--add-path|--endpoint)
+                      --key|--token|--board-name|--board|--workspace-id|--active|--terminal|--in-progress|--blocked|--workflow|--workspace-root|--config-dir|--state-home|--manifest|--server-port|--max-agents|--codex-model|--codex-reasoning-effort|--env|--add-path|--endpoint)
                         return 0
                         ;;
                       *)
@@ -1083,6 +1083,9 @@ final class InstallerScriptFixture {
                           if [[ -n &quot;$workspace_root&quot; ]] &amp;&amp; ! has_option --workspace-root &quot;${raw_cli_args[@]}&quot;; then
                             defaults+=(&quot;--workspace-root&quot; &quot;$workspace_root&quot;)
                           fi
+                          if [[ -n &quot;$state_home&quot; ]] &amp;&amp; ! has_option --state-home &quot;${raw_cli_args[@]}&quot;; then
+                            defaults+=(&quot;--state-home&quot; &quot;$state_home&quot;)
+                          fi
                         else
                           if [[ &quot;$workspace_from_user_environment&quot; == true ]]; then
                             if ! has_option --workspace-root &quot;${raw_cli_args[@]}&quot;; then
@@ -1091,6 +1094,15 @@ final class InstallerScriptFixture {
                           else
                             if ! has_option --workspace-root &quot;${raw_cli_args[@]}&quot;; then
                               defaults+=(&quot;--workspace-root&quot; &quot;$(/usr/bin/readlink -m &quot;$explicit_config&quot;)/workspaces&quot;)
+                            fi
+                          fi
+                          if [[ &quot;$state_from_user_environment&quot; == true ]]; then
+                            if ! has_option --state-home &quot;${raw_cli_args[@]}&quot;; then
+                              defaults+=(&quot;--state-home&quot; &quot;$state_home&quot;)
+                            fi
+                          else
+                            if ! has_option --state-home &quot;${raw_cli_args[@]}&quot;; then
+                              defaults+=(&quot;--state-home&quot; &quot;$(dirname &quot;$(/usr/bin/readlink -m &quot;$explicit_config&quot;)&quot;)/state&quot;)
                             fi
                           fi
                         fi
@@ -1237,12 +1249,12 @@ final class InstallerScriptFixture {
 		                      fi
 		                      bash -c '
                         app_home=&quot;$1&quot;
-                        workflow=&quot;$2&quot;
-                        env_file=&quot;$3&quot;
+                        workflow=&quot;$5&quot;
+                        env_file=&quot;$2&quot;
                         @FAKE_WORKER_TERM_HANDLER@
                         echo &quot;jar-start pid=$$ cwd=$PWD args=-jar quarkus-run.jar $workflow dotenv=$env_file&quot; &gt;&gt; &quot;${SYMPHONY_FAKE_LOG:?}&quot;
                         while true; do sleep 1; done
-                      ' symphony-worker &quot;$app_home&quot; &quot;$workflow&quot; &quot;$env_file&quot; &quot;-Dsymphony.trello.managed.app_home=$app_home&quot; &quot;$app_home/target/quarkus-app/quarkus-run.jar&quot; &gt;&quot;$log_file&quot; 2&gt;&quot;$log_file.err&quot; &amp;
+                      ' symphony-worker &quot;$app_home&quot; &quot;$env_file&quot; &quot;-Dsymphony.trello.managed.app_home=$app_home&quot; &quot;$app_home/target/quarkus-app/quarkus-run.jar&quot; &quot;$workflow&quot; &gt;&quot;$log_file&quot; 2&gt;&quot;$log_file.err&quot; &amp;
 	                      worker_pid=&quot;$!&quot;
 	                      # The real start returns only after the worker passes its health check. Waiting for
 	                      # jar-start means a stop that follows can never reach the worker before its TERM trap.
@@ -1270,7 +1282,13 @@ final class InstallerScriptFixture {
 	                      exit 0
 	                      ;;
 	                    stop)
-	                      if [[ -f &quot;$pid_file&quot; ]]; then
+	                      candidate_pid_files=(&quot;$pid_file&quot;)
+                      if [[ -z &quot;$workflow&quot; ]]; then
+                        candidate_pid_files=(&quot;$state_home/&quot;*.pid)
+                      fi
+                      for pid_file in &quot;${candidate_pid_files[@]}&quot;; do
+                      if [[ -f &quot;$pid_file&quot; ]]; then
+                        display_name=&quot;$(basename &quot;$pid_file&quot; .abcdef123456.pid)&quot;
 	                        worker_pid=&quot;$(cat &quot;$pid_file&quot;)&quot;
 	                        # Same TERM grace and KILL fallback as LocalWorkerManager, so &quot;Stopped&quot; always
 	                        # means the worker is gone and no late TERM-handler output can land after it.
@@ -1291,7 +1309,8 @@ final class InstallerScriptFixture {
 	                        fi
 	                        rm -f &quot;$pid_file&quot;
 	                      fi
-	                      echo &quot;Stopped $display_name&quot;
+	                      done
+                      echo &quot;Stopped $display_name&quot;
 	                      exit 0
 	                      ;;
 	                    logs)
@@ -1315,6 +1334,7 @@ final class InstallerScriptFixture {
                 fi
 	                if [[ &quot;${effective_cli_args[0]:-}&quot; == &quot;setup-local&quot; ]]; then
                   config_dir=&quot;.&quot;
+                  state_home=&quot;.&quot;
                   cli_args=(&quot;${effective_cli_args[@]}&quot;)
                   for ((index = 1; index &lt; ${#cli_args[@]}; index++)); do
                     if [[ &quot;${cli_args[$index]}&quot; == &quot;--config-dir&quot; &amp;&amp; $((index + 1)) -lt ${#cli_args[@]} ]]; then
@@ -1322,6 +1342,11 @@ final class InstallerScriptFixture {
                       index=$((index + 1))
                     elif [[ &quot;${cli_args[$index]}&quot; == &quot;--config-dir=&quot;* ]]; then
                       config_dir=&quot;${cli_args[$index]#--config-dir=}&quot;
+                    elif [[ &quot;${cli_args[$index]}&quot; == &quot;--state-home&quot; &amp;&amp; $((index + 1)) -lt ${#cli_args[@]} ]]; then
+                      state_home=&quot;${cli_args[$((index + 1))]}&quot;
+                      index=$((index + 1))
+                    elif [[ &quot;${cli_args[$index]}&quot; == &quot;--state-home=&quot;* ]]; then
+                      state_home=&quot;${cli_args[$index]#--state-home=}&quot;
                     else
                       :
                     fi
@@ -1367,7 +1392,7 @@ final class InstallerScriptFixture {
                   printf -- '---\\ntracker:\\n  kind: trello\\n---\\n# %s\\n' &quot;$board&quot; &gt; &quot;$workflow&quot;
                   printf '{&quot;boards&quot;:[{&quot;boardId&quot;:&quot;board-1&quot;,&quot;boardName&quot;:&quot;%s&quot;,&quot;workflowPath&quot;:&quot;%s&quot;,&quot;envPath&quot;:&quot;%s/.env&quot;}]}\\n' &quot;$board&quot; &quot;$workflow&quot; &quot;$config_dir&quot; &gt; &quot;$config_dir/connected-boards.json&quot;
 	                  echo &quot;setup-local key=$key token=$token board=$board&quot; &gt;&gt; &quot;${SYMPHONY_FAKE_LOG:?}&quot;
-	                  env -u SYMPHONY_TRELLO_INSTALLER_COMPLETION &quot;${SYMPHONY_TRELLO_COMMAND:?}&quot; start --env &quot;$config_dir/.env&quot; --workflow &quot;$workflow&quot;
+	                  env -u SYMPHONY_TRELLO_INSTALLER_COMPLETION &quot;${SYMPHONY_TRELLO_COMMAND:?}&quot; start --config-dir &quot;$config_dir&quot; --state-home &quot;$state_home&quot; --env &quot;$config_dir/.env&quot; --workflow &quot;$workflow&quot;
                   if [[ &quot;${SYMPHONY_TRELLO_INSTALLER_COMPLETION:-}&quot; != &quot;defer&quot; ]]; then
                     echo &quot;You're good to go - your Trello board is now a queue for Codex work.&quot;
                   fi
@@ -1381,9 +1406,9 @@ final class InstallerScriptFixture {
                 fi
                 echo &quot;java $*&quot; &gt;&gt; &quot;${SYMPHONY_FAKE_LOG:?}&quot;
                 exit 0
-<span class="nc" id="L1384">                &quot;&quot;&quot;.transform(script -&gt; withPlaceholders(</span>
+<span class="nc" id="L1409">                &quot;&quot;&quot;.transform(script -&gt; withPlaceholders(</span>
                 script,
-<span class="nc" id="L1386">                Map.of(</span>
+<span class="nc" id="L1411">                Map.of(</span>
                         &quot;@FAKE_APP_VERSION@&quot;,
                         FAKE_APP_VERSION,
                         &quot;@TRELLO_KEY_PROMPT@&quot;,
@@ -1397,25 +1422,25 @@ final class InstallerScriptFixture {
                         &quot;@FAKE_WORKER_TERM_HANDLER@&quot;,
                         FAKE_WORKER_TERM_HANDLER,
                         &quot;@FAKE_WORKER_READY_SECONDS@&quot;,
-<span class="nc" id="L1400">                        Integer.toString(FAKE_WORKER_READY_SECONDS),</span>
+<span class="nc" id="L1425">                        Integer.toString(FAKE_WORKER_READY_SECONDS),</span>
                         &quot;@WORKER_STOP_GRACE_SECONDS@&quot;,
-<span class="nc" id="L1402">                        Long.toString(LocalWorkerManager.WORKER_STOP_GRACE.toSeconds()),</span>
+<span class="nc" id="L1427">                        Long.toString(LocalWorkerManager.WORKER_STOP_GRACE.toSeconds()),</span>
                         &quot;@WORKER_KILL_WAIT_SECONDS@&quot;,
-<span class="nc" id="L1404">                        Long.toString(LocalWorkerManager.WORKER_KILL_WAIT.toSeconds())))));</span>
-<span class="nc" id="L1405">        writeExecutable(fakeBin.resolve(&quot;javac&quot;), &quot;&quot;&quot;</span>
+<span class="nc" id="L1429">                        Long.toString(LocalWorkerManager.WORKER_KILL_WAIT.toSeconds())))));</span>
+<span class="nc" id="L1430">        writeExecutable(fakeBin.resolve(&quot;javac&quot;), &quot;&quot;&quot;</span>
                 #!/usr/bin/env bash
                 set -euo pipefail
                 echo 'javac 25.0.1'
                 &quot;&quot;&quot;);
-<span class="nc" id="L1410">        return fakeBin;</span>
+<span class="nc" id="L1435">        return fakeBin;</span>
     }
 
     static Path createPowerShellSourceRepository(Path temporaryDirectory) throws Exception {
-<span class="nc bnc" id="L1414" title="All 2 branches missed.">        if (isWindows()) {</span>
-<span class="nc" id="L1415">            return createWindowsSourceRepository(temporaryDirectory);</span>
+<span class="nc bnc" id="L1439" title="All 2 branches missed.">        if (isWindows()) {</span>
+<span class="nc" id="L1440">            return createWindowsSourceRepository(temporaryDirectory);</span>
         }
-<span class="nc" id="L1417">        Path repository = createSourceRepository(temporaryDirectory);</span>
-<span class="nc" id="L1418">        writeExecutable(repository.resolve(&quot;mvnw.cmd&quot;), &quot;&quot;&quot;</span>
+<span class="nc" id="L1442">        Path repository = createSourceRepository(temporaryDirectory);</span>
+<span class="nc" id="L1443">        writeExecutable(repository.resolve(&quot;mvnw.cmd&quot;), &quot;&quot;&quot;</span>
                 #!/usr/bin/env bash
                 set -euo pipefail
                 echo &quot;mvnw.cmd $*&quot; &gt;&gt; &quot;${SYMPHONY_FAKE_LOG:?}&quot;
@@ -1424,17 +1449,17 @@ final class InstallerScriptFixture {
                 mkdir -p &quot;$app_home/target/quarkus-app/app&quot; &quot;$app_home/target/quarkus-app/lib/main&quot; &quot;$app_home/target/quarkus-app/quarkus&quot;
                 : &gt; &quot;$app_home/target/quarkus-app/quarkus-run.jar&quot;
                 &quot;&quot;&quot;);
-<span class="nc" id="L1427">        run(Map.of(), &quot;git&quot;, &quot;-C&quot;, repository.toString(), &quot;add&quot;, &quot;mvnw.cmd&quot;).assertSuccess();</span>
-<span class="nc" id="L1428">        run(Map.of(), &quot;git&quot;, &quot;-C&quot;, repository.toString(), &quot;commit&quot;, &quot;-m&quot;, &quot;Add PowerShell test wrapper&quot;)</span>
-<span class="nc" id="L1429">                .assertSuccess();</span>
-<span class="nc" id="L1430">        return repository;</span>
+<span class="nc" id="L1452">        run(Map.of(), &quot;git&quot;, &quot;-C&quot;, repository.toString(), &quot;add&quot;, &quot;mvnw.cmd&quot;).assertSuccess();</span>
+<span class="nc" id="L1453">        run(Map.of(), &quot;git&quot;, &quot;-C&quot;, repository.toString(), &quot;commit&quot;, &quot;-m&quot;, &quot;Add PowerShell test wrapper&quot;)</span>
+<span class="nc" id="L1454">                .assertSuccess();</span>
+<span class="nc" id="L1455">        return repository;</span>
     }
 
     static Path createPowerShellFakeToolchain(Path temporaryDirectory) throws IOException {
-<span class="nc bnc" id="L1434" title="All 2 branches missed.">        if (isWindows()) {</span>
-<span class="nc" id="L1435">            return createFakeWindowsToolchain(temporaryDirectory);</span>
+<span class="nc bnc" id="L1459" title="All 2 branches missed.">        if (isWindows()) {</span>
+<span class="nc" id="L1460">            return createFakeWindowsToolchain(temporaryDirectory);</span>
         }
-<span class="nc" id="L1437">        return createFakeToolchain(temporaryDirectory);</span>
+<span class="nc" id="L1462">        return createFakeToolchain(temporaryDirectory);</span>
     }
 
     /// Writes the release assets this platform's installer downloads: the archive with a placeholder
@@ -1442,55 +1467,55 @@ final class InstallerScriptFixture {
     /// GitHub CLI. PowerShell installs the zip and the POSIX installer the tar.gz archive.
     static Path createReleaseAssets(Path temporaryDirectory, String version, boolean withSignatureBundle)
             throws Exception {
-<span class="nc" id="L1445">        String rootName = &quot;symphony-trello-&quot; + version;</span>
-<span class="nc" id="L1446">        Path staging = temporaryDirectory.resolve(&quot;release-staging-&quot; + version);</span>
-<span class="nc" id="L1447">        Path assets = temporaryDirectory.resolve(&quot;release-assets-&quot; + version);</span>
-<span class="nc" id="L1448">        Path quarkusApp = staging.resolve(rootName).resolve(&quot;target/quarkus-app&quot;);</span>
-<span class="nc" id="L1449">        Files.createDirectories(quarkusApp);</span>
-<span class="nc" id="L1450">        Files.createDirectories(assets);</span>
-<span class="nc" id="L1451">        Files.writeString(quarkusApp.resolve(&quot;quarkus-run.jar&quot;), &quot;placeholder app\n&quot;);</span>
-<span class="nc" id="L1452">        writeCodexSkill(staging.resolve(rootName));</span>
+<span class="nc" id="L1470">        String rootName = &quot;symphony-trello-&quot; + version;</span>
+<span class="nc" id="L1471">        Path staging = temporaryDirectory.resolve(&quot;release-staging-&quot; + version);</span>
+<span class="nc" id="L1472">        Path assets = temporaryDirectory.resolve(&quot;release-assets-&quot; + version);</span>
+<span class="nc" id="L1473">        Path quarkusApp = staging.resolve(rootName).resolve(&quot;target/quarkus-app&quot;);</span>
+<span class="nc" id="L1474">        Files.createDirectories(quarkusApp);</span>
+<span class="nc" id="L1475">        Files.createDirectories(assets);</span>
+<span class="nc" id="L1476">        Files.writeString(quarkusApp.resolve(&quot;quarkus-run.jar&quot;), &quot;placeholder app\n&quot;);</span>
+<span class="nc" id="L1477">        writeCodexSkill(staging.resolve(rootName));</span>
         Path archive;
-<span class="nc bnc" id="L1454" title="All 2 branches missed.">        if (isWindows()) {</span>
-<span class="nc" id="L1455">            archive = assets.resolve(rootName + &quot;.zip&quot;);</span>
-<span class="nc" id="L1456">            try (var zip = new ZipOutputStream(Files.newOutputStream(archive))) {</span>
-<span class="nc" id="L1457">                zip.putNextEntry(new ZipEntry(rootName + &quot;/target/quarkus-app/quarkus-run.jar&quot;));</span>
-<span class="nc" id="L1458">                zip.write(Files.readAllBytes(quarkusApp.resolve(&quot;quarkus-run.jar&quot;)));</span>
-<span class="nc" id="L1459">                zip.closeEntry();</span>
-<span class="nc" id="L1460">                zip.putNextEntry(new ZipEntry(rootName + &quot;/&quot; + CODEX_SKILL_PATH));</span>
-<span class="nc" id="L1461">                zip.write(CODEX_SKILL_CONTENT.getBytes(StandardCharsets.UTF_8));</span>
-<span class="nc" id="L1462">                zip.closeEntry();</span>
+<span class="nc bnc" id="L1479" title="All 2 branches missed.">        if (isWindows()) {</span>
+<span class="nc" id="L1480">            archive = assets.resolve(rootName + &quot;.zip&quot;);</span>
+<span class="nc" id="L1481">            try (var zip = new ZipOutputStream(Files.newOutputStream(archive))) {</span>
+<span class="nc" id="L1482">                zip.putNextEntry(new ZipEntry(rootName + &quot;/target/quarkus-app/quarkus-run.jar&quot;));</span>
+<span class="nc" id="L1483">                zip.write(Files.readAllBytes(quarkusApp.resolve(&quot;quarkus-run.jar&quot;)));</span>
+<span class="nc" id="L1484">                zip.closeEntry();</span>
+<span class="nc" id="L1485">                zip.putNextEntry(new ZipEntry(rootName + &quot;/&quot; + CODEX_SKILL_PATH));</span>
+<span class="nc" id="L1486">                zip.write(CODEX_SKILL_CONTENT.getBytes(StandardCharsets.UTF_8));</span>
+<span class="nc" id="L1487">                zip.closeEntry();</span>
             }
         } else {
-<span class="nc" id="L1465">            archive = assets.resolve(rootName + &quot;.tar.gz&quot;);</span>
-<span class="nc" id="L1466">            run(Map.of(), &quot;tar&quot;, &quot;-czf&quot;, archive.toString(), &quot;-C&quot;, staging.toString(), rootName)</span>
-<span class="nc" id="L1467">                    .assertSuccess();</span>
+<span class="nc" id="L1490">            archive = assets.resolve(rootName + &quot;.tar.gz&quot;);</span>
+<span class="nc" id="L1491">            run(Map.of(), &quot;tar&quot;, &quot;-czf&quot;, archive.toString(), &quot;-C&quot;, staging.toString(), rootName)</span>
+<span class="nc" id="L1492">                    .assertSuccess();</span>
         }
-<span class="nc" id="L1469">        Files.writeString(assets.resolve(&quot;checksums.txt&quot;), sha3Hex(archive) + &quot;  &quot; + archive.getFileName() + &quot;\n&quot;);</span>
-<span class="nc bnc" id="L1470" title="All 2 branches missed.">        if (withSignatureBundle) {</span>
-<span class="nc" id="L1471">            Files.writeString(assets.resolve(rootName + &quot;.intoto.jsonl&quot;), &quot;{\&quot;placeholder\&quot;:\&quot;bundle\&quot;}\n&quot;);</span>
+<span class="nc" id="L1494">        Files.writeString(assets.resolve(&quot;checksums.txt&quot;), sha3Hex(archive) + &quot;  &quot; + archive.getFileName() + &quot;\n&quot;);</span>
+<span class="nc bnc" id="L1495" title="All 2 branches missed.">        if (withSignatureBundle) {</span>
+<span class="nc" id="L1496">            Files.writeString(assets.resolve(rootName + &quot;.intoto.jsonl&quot;), &quot;{\&quot;placeholder\&quot;:\&quot;bundle\&quot;}\n&quot;);</span>
         }
-<span class="nc" id="L1473">        return assets;</span>
+<span class="nc" id="L1498">        return assets;</span>
     }
 
     private static String sha3Hex(Path file) throws Exception {
-<span class="nc" id="L1477">        return HexFormat.of().formatHex(MessageDigest.getInstance(&quot;SHA3-256&quot;).digest(Files.readAllBytes(file)));</span>
+<span class="nc" id="L1502">        return HexFormat.of().formatHex(MessageDigest.getInstance(&quot;SHA3-256&quot;).digest(Files.readAllBytes(file)));</span>
     }
 
     /// Serves release assets over HTTP because PowerShell 7 cannot download `file:` URLs.
     static HttpServer serveReleaseAssets(Path assets) throws IOException {
-<span class="nc" id="L1482">        HttpServer server = SimpleFileServer.createFileServer(</span>
-<span class="nc" id="L1483">                new InetSocketAddress(InetAddress.getLoopbackAddress(), 0),</span>
-<span class="nc" id="L1484">                assets.toAbsolutePath(),</span>
+<span class="nc" id="L1507">        HttpServer server = SimpleFileServer.createFileServer(</span>
+<span class="nc" id="L1508">                new InetSocketAddress(InetAddress.getLoopbackAddress(), 0),</span>
+<span class="nc" id="L1509">                assets.toAbsolutePath(),</span>
                 SimpleFileServer.OutputLevel.NONE);
-<span class="nc" id="L1486">        server.start();</span>
-<span class="nc" id="L1487">        return server;</span>
+<span class="nc" id="L1511">        server.start();</span>
+<span class="nc" id="L1512">        return server;</span>
     }
 
     static String releaseAssetsUrl(HttpServer server) throws URISyntaxException {
-<span class="nc" id="L1491">        InetSocketAddress address = server.getAddress();</span>
-<span class="nc" id="L1492">        return new URI(&quot;http&quot;, null, address.getAddress().getHostAddress(), address.getPort(), null, null, null)</span>
-<span class="nc" id="L1493">                .toString();</span>
+<span class="nc" id="L1516">        InetSocketAddress address = server.getAddress();</span>
+<span class="nc" id="L1517">        return new URI(&quot;http&quot;, null, address.getAddress().getHostAddress(), address.getPort(), null, null, null)</span>
+<span class="nc" id="L1518">                .toString();</span>
     }
 
     /// Writes a GitHub CLI double for release signature checks. `SYMPHONY_FAKE_GH_ATTESTATION`
@@ -1498,13 +1523,13 @@ final class InstallerScriptFixture {
     /// has the command but lacks current trust support. Calls go to `SYMPHONY_FAKE_LOG` with the `GH_HOST` they
     // saw.
     static Path createFakeGitHubCli(Path temporaryDirectory) throws IOException {
-<span class="nc" id="L1501">        Path fakeBin = temporaryDirectory.resolve(&quot;fake-gh-bin&quot;);</span>
-<span class="nc" id="L1502">        Files.createDirectories(fakeBin);</span>
-<span class="nc bnc" id="L1503" title="All 2 branches missed.">        if (isWindows()) {</span>
-<span class="nc" id="L1504">            writeFakeWindowsGitHubCli(fakeBin);</span>
-<span class="nc" id="L1505">            return fakeBin;</span>
+<span class="nc" id="L1526">        Path fakeBin = temporaryDirectory.resolve(&quot;fake-gh-bin&quot;);</span>
+<span class="nc" id="L1527">        Files.createDirectories(fakeBin);</span>
+<span class="nc bnc" id="L1528" title="All 2 branches missed.">        if (isWindows()) {</span>
+<span class="nc" id="L1529">            writeFakeWindowsGitHubCli(fakeBin);</span>
+<span class="nc" id="L1530">            return fakeBin;</span>
         }
-<span class="nc" id="L1507">        writeExecutable(fakeBin.resolve(&quot;gh&quot;), &quot;&quot;&quot;</span>
+<span class="nc" id="L1532">        writeExecutable(fakeBin.resolve(&quot;gh&quot;), &quot;&quot;&quot;</span>
                 #!/usr/bin/env bash
                 set -euo pipefail
                 echo &quot;gh GH_HOST=${GH_HOST:-} $*&quot; &gt;&gt; &quot;${SYMPHONY_FAKE_LOG:?}&quot;
@@ -1529,16 +1554,16 @@ final class InstallerScriptFixture {
                 echo 'Error: verifying with issuer &quot;sigstore.dev&quot;' &gt;&amp;2
                 exit 1
                 &quot;&quot;&quot;);
-<span class="nc" id="L1532">        return fakeBin;</span>
+<span class="nc" id="L1557">        return fakeBin;</span>
     }
 
     private static void writeFakeWindowsGitHubCli(Path fakeBin) throws IOException {
-<span class="nc" id="L1536">        Files.writeString(fakeBin.resolve(&quot;gh.cmd&quot;), &quot;&quot;&quot;</span>
+<span class="nc" id="L1561">        Files.writeString(fakeBin.resolve(&quot;gh.cmd&quot;), &quot;&quot;&quot;</span>
                 @echo off
                 pwsh -NoProfile -File &quot;%~dp0fake-gh.ps1&quot; %*
                 exit /b %ERRORLEVEL%
                 &quot;&quot;&quot;);
-<span class="nc" id="L1541">        Files.writeString(fakeBin.resolve(&quot;fake-gh.ps1&quot;), &quot;&quot;&quot;</span>
+<span class="nc" id="L1566">        Files.writeString(fakeBin.resolve(&quot;fake-gh.ps1&quot;), &quot;&quot;&quot;</span>
                 Add-Content -Path $env:SYMPHONY_FAKE_LOG -Value (&quot;gh GH_HOST=$env:GH_HOST &quot; + ($args -join &quot; &quot;))
                 $mode = if ($env:SYMPHONY_FAKE_GH_ATTESTATION) { $env:SYMPHONY_FAKE_GH_ATTESTATION } else { &quot;verified&quot; }
                 if ($args.Count -gt 0 -and $args[0] -eq &quot;--version&quot;) {
@@ -1559,26 +1584,26 @@ final class InstallerScriptFixture {
                 [Console]::Error.WriteLine('Error: verifying with issuer &quot;sigstore.dev&quot;')
                 exit 1
                 &quot;&quot;&quot;);
-<span class="nc" id="L1562">    }</span>
+<span class="nc" id="L1587">    }</span>
 
     static Path createFakeWindowsToolchain(Path temporaryDirectory) throws IOException {
-<span class="nc" id="L1565">        Path fakeBin = temporaryDirectory.resolve(&quot;fake-windows-bin&quot;);</span>
-<span class="nc" id="L1566">        Files.createDirectories(fakeBin);</span>
-<span class="nc" id="L1567">        Files.writeString(fakeBin.resolve(&quot;java.cmd&quot;), &quot;&quot;&quot;</span>
+<span class="nc" id="L1590">        Path fakeBin = temporaryDirectory.resolve(&quot;fake-windows-bin&quot;);</span>
+<span class="nc" id="L1591">        Files.createDirectories(fakeBin);</span>
+<span class="nc" id="L1592">        Files.writeString(fakeBin.resolve(&quot;java.cmd&quot;), &quot;&quot;&quot;</span>
                 @echo off
                 pwsh -NoProfile -File &quot;%SYMPHONY_FAKE_JAVA%&quot; %*
                 &quot;&quot;&quot;);
-<span class="nc" id="L1571">        Files.writeString(fakeBin.resolve(&quot;javac.cmd&quot;), &quot;&quot;&quot;</span>
+<span class="nc" id="L1596">        Files.writeString(fakeBin.resolve(&quot;javac.cmd&quot;), &quot;&quot;&quot;</span>
                 @echo off
                 echo javac 25.0.1
                 &quot;&quot;&quot;);
-<span class="nc" id="L1575">        Files.writeString(fakeBin.resolve(&quot;codex.cmd&quot;), &quot;&quot;&quot;</span>
+<span class="nc" id="L1600">        Files.writeString(fakeBin.resolve(&quot;codex.cmd&quot;), &quot;&quot;&quot;</span>
                 @echo off
                 if &quot;%1&quot;==&quot;login&quot; if &quot;%2&quot;==&quot;status&quot; exit /b 0
                 echo codex %* &gt;&gt; &quot;%SYMPHONY_FAKE_LOG%&quot;
                 exit /b 0
                 &quot;&quot;&quot;);
-<span class="nc" id="L1581">        Files.writeString(fakeBin.resolve(&quot;fake-java.ps1&quot;), &quot;&quot;&quot;</span>
+<span class="nc" id="L1606">        Files.writeString(fakeBin.resolve(&quot;fake-java.ps1&quot;), &quot;&quot;&quot;</span>
                 if ($args.Count -gt 0 -and $args[0] -eq &quot;-version&quot;) {
                   [Console]::Error.WriteLine('openjdk version &quot;25.0.1&quot; 2026-04-21')
                   exit 0
@@ -1650,16 +1675,23 @@ final class InstallerScriptFixture {
 	                    $mainIndex = [Array]::IndexOf($args, &quot;ch.fmartin.symphony.trello.setup.TrelloBoardSetupMain&quot;)
 	                    $cliArgs = $args[($mainIndex + 1)..($args.Count - 1)]
 	                    $command = $cliArgs[0]
-	                    $stateHome = &quot;.&quot;
-	                    $workflow = &quot;WORKFLOW.md&quot;
-	                    for ($i = 1; $i -lt $cliArgs.Count; $i++) {
+                    $stateHome = if ($env:SYMPHONY_TRELLO_STATE_HOME) { $env:SYMPHONY_TRELLO_STATE_HOME } else { &quot;.&quot; }
+                    $workflow = &quot;&quot;
+                    for ($i = 1; $i -lt $cliArgs.Count; $i++) {
 	                      switch ($cliArgs[$i]) {
 	                        &quot;--state-home&quot; { $i++; $stateHome = $cliArgs[$i] }
 	                        &quot;--workflow&quot; { $i++; $workflow = $cliArgs[$i] }
 	                      }
 	                    }
 	                    New-Item -ItemType Directory -Force -Path $stateHome | Out-Null
-	                    $displayName = Split-Path -Leaf $workflow
+                    if ($command -eq &quot;start&quot; -and $cliArgs -contains &quot;--all&quot;) {
+                      $manifestPath = Join-Path $env:SYMPHONY_TRELLO_CONFIG_DIR &quot;connected-boards.json&quot;
+                      if (Test-Path -LiteralPath $manifestPath) {
+                        $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $manifestPath | ConvertFrom-Json
+                        $workflow = $manifest.boards[0].workflowPath
+                      }
+                    }
+	                    $displayName = if ($workflow) { Split-Path -Leaf $workflow } else { &quot;WORKFLOW.md&quot; }
 	                    $stateName = &quot;$displayName.abcdef123456&quot;
 	                    $pidFile = Join-Path $stateHome &quot;$stateName.pid&quot;
 	                    $logFile = Join-Path $stateHome &quot;$stateName.log&quot;
@@ -1674,7 +1706,11 @@ final class InstallerScriptFixture {
 	                      exit 0
 	                    }
 	                    if ($command -eq &quot;stop&quot;) {
-	                      Remove-Item -Force -ErrorAction SilentlyContinue $pidFile
+	                      if ($workflow) {
+                        Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue
+                      } else {
+                        Get-ChildItem -LiteralPath $stateHome -Filter &quot;*.pid&quot; -File | Remove-Item -Force
+                      }
 	                      Write-Output &quot;Stopped $displayName&quot;
 	                      exit 0
 	                    }
@@ -1686,31 +1722,31 @@ final class InstallerScriptFixture {
 	                }
                 &quot;java $($args -join ' ')&quot; | Add-Content -Path $env:SYMPHONY_FAKE_LOG
                 exit 0
-<span class="nc" id="L1689">                &quot;&quot;&quot;.replace(&quot;@FAKE_APP_VERSION@&quot;, FAKE_APP_VERSION));</span>
-<span class="nc" id="L1690">        return fakeBin;</span>
+<span class="nc" id="L1725">                &quot;&quot;&quot;.replace(&quot;@FAKE_APP_VERSION@&quot;, FAKE_APP_VERSION));</span>
+<span class="nc" id="L1726">        return fakeBin;</span>
     }
 
     static String migrationHelp(boolean supported) throws IOException {
-<span class="nc" id="L1694">        var output = new StringWriter();</span>
-<span class="nc" id="L1695">        try (var input = new BufferedReader(new StringReader(&quot;&quot;))) {</span>
-<span class="nc" id="L1696">            var main = new TrelloBoardSetupMain(</span>
-<span class="nc" id="L1697">                    mock(TrelloBoardSetupService.class),</span>
-<span class="nc" id="L1698">                    mock(LocalWorkerManager.class),</span>
-<span class="nc" id="L1699">                    mock(BoardCardCommands.class),</span>
+<span class="nc" id="L1730">        var output = new StringWriter();</span>
+<span class="nc" id="L1731">        try (var input = new BufferedReader(new StringReader(&quot;&quot;))) {</span>
+<span class="nc" id="L1732">            var main = new TrelloBoardSetupMain(</span>
+<span class="nc" id="L1733">                    mock(TrelloBoardSetupService.class),</span>
+<span class="nc" id="L1734">                    mock(LocalWorkerManager.class),</span>
+<span class="nc" id="L1735">                    mock(BoardCardCommands.class),</span>
                     input,
                     System.out,
                     System.err);
-<span class="nc" id="L1703">            var command = new CommandLine(main).setOut(new PrintWriter(output)).setErr(new PrintWriter(output));</span>
-<span class="nc bnc" id="L1704" title="All 2 branches missed.">            if (!supported) {</span>
-<span class="nc" id="L1705">                command.getCommandSpec().removeSubcommand(&quot;migrate-workflows&quot;);</span>
+<span class="nc" id="L1739">            var command = new CommandLine(main).setOut(new PrintWriter(output)).setErr(new PrintWriter(output));</span>
+<span class="nc bnc" id="L1740" title="All 2 branches missed.">            if (!supported) {</span>
+<span class="nc" id="L1741">                command.getCommandSpec().removeSubcommand(&quot;migrate-workflows&quot;);</span>
             }
-<span class="nc" id="L1707">            assertThat(command.execute(&quot;migrate-workflows&quot;, &quot;--help&quot;)).isZero();</span>
+<span class="nc" id="L1743">            assertThat(command.execute(&quot;migrate-workflows&quot;, &quot;--help&quot;)).isZero();</span>
         }
-<span class="nc" id="L1709">        return output.toString();</span>
+<span class="nc" id="L1745">        return output.toString();</span>
     }
 
     static List&lt;String[]&gt; installedPicocliHelpCommands() {
-<span class="nc" id="L1713">        return List.of(</span>
+<span class="nc" id="L1749">        return List.of(</span>
                 new String[] {&quot;--help&quot;},
                 new String[] {&quot;--version&quot;},
                 new String[] {&quot;setup-local&quot;, &quot;--help&quot;},
@@ -1738,88 +1774,88 @@ final class InstallerScriptFixture {
     }
 
     static String[] commandWithPrefix(String executable, String[] arguments) {
-<span class="nc" id="L1741">        String[] command = new String[arguments.length + 1];</span>
-<span class="nc" id="L1742">        command[0] = executable;</span>
-<span class="nc" id="L1743">        System.arraycopy(arguments, 0, command, 1, arguments.length);</span>
-<span class="nc" id="L1744">        return command;</span>
+<span class="nc" id="L1777">        String[] command = new String[arguments.length + 1];</span>
+<span class="nc" id="L1778">        command[0] = executable;</span>
+<span class="nc" id="L1779">        System.arraycopy(arguments, 0, command, 1, arguments.length);</span>
+<span class="nc" id="L1780">        return command;</span>
     }
 
     static String[] powerShellFileCommand(String script, String[] arguments) {
-<span class="nc" id="L1748">        String[] command = new String[arguments.length + 4];</span>
-<span class="nc" id="L1749">        command[0] = &quot;pwsh&quot;;</span>
-<span class="nc" id="L1750">        command[1] = &quot;-NoProfile&quot;;</span>
-<span class="nc" id="L1751">        command[2] = &quot;-File&quot;;</span>
-<span class="nc" id="L1752">        command[3] = script;</span>
-<span class="nc" id="L1753">        System.arraycopy(arguments, 0, command, 4, arguments.length);</span>
-<span class="nc" id="L1754">        return command;</span>
+<span class="nc" id="L1784">        String[] command = new String[arguments.length + 4];</span>
+<span class="nc" id="L1785">        command[0] = &quot;pwsh&quot;;</span>
+<span class="nc" id="L1786">        command[1] = &quot;-NoProfile&quot;;</span>
+<span class="nc" id="L1787">        command[2] = &quot;-File&quot;;</span>
+<span class="nc" id="L1788">        command[3] = script;</span>
+<span class="nc" id="L1789">        System.arraycopy(arguments, 0, command, 4, arguments.length);</span>
+<span class="nc" id="L1790">        return command;</span>
     }
 
     static String[] commandPromptCommand(String executable, String[] arguments) {
-<span class="nc" id="L1758">        String commandLine = Stream.concat(Stream.of(executable), Stream.of(arguments))</span>
-<span class="nc" id="L1759">                .map(InstallerScriptFixture::commandPromptLiteral)</span>
-<span class="nc" id="L1760">                .collect(Collectors.joining(&quot; &quot;));</span>
-<span class="nc" id="L1761">        return new String[] {&quot;cmd.exe&quot;, &quot;/d&quot;, &quot;/s&quot;, &quot;/c&quot;, &quot;\&quot;&quot; + commandLine + &quot;\&quot;&quot;};</span>
+<span class="nc" id="L1794">        String commandLine = Stream.concat(Stream.of(executable), Stream.of(arguments))</span>
+<span class="nc" id="L1795">                .map(InstallerScriptFixture::commandPromptLiteral)</span>
+<span class="nc" id="L1796">                .collect(Collectors.joining(&quot; &quot;));</span>
+<span class="nc" id="L1797">        return new String[] {&quot;cmd.exe&quot;, &quot;/d&quot;, &quot;/s&quot;, &quot;/c&quot;, &quot;\&quot;&quot; + commandLine + &quot;\&quot;&quot;};</span>
     }
 
     private static String commandPromptLiteral(String value) {
-<span class="nc" id="L1765">        return &quot;\&quot;&quot; + value.replace(&quot;\&quot;&quot;, &quot;\&quot;\&quot;&quot;) + &quot;\&quot;&quot;;</span>
+<span class="nc" id="L1801">        return &quot;\&quot;&quot; + value.replace(&quot;\&quot;&quot;, &quot;\&quot;\&quot;&quot;) + &quot;\&quot;&quot;;</span>
     }
 
     /// A child process whose standard output and standard error were captured separately.
-<span class="nc" id="L1769">    record ProcessResult(int exitCode, String stdout, String stderr) implements CapturedStreams {</span>
+<span class="nc" id="L1805">    record ProcessResult(int exitCode, String stdout, String stderr) implements CapturedStreams {</span>
         /// Standard output followed by standard error, for fragment assertions that do not depend
         /// on stream placement. Use [#stdout()] and [#stderr()] when the stream matters.
         String output() {
-<span class="nc" id="L1773">            return stdout + stderr;</span>
+<span class="nc" id="L1809">            return stdout + stderr;</span>
         }
 
         void assertSuccess() {
-<span class="nc" id="L1777">            assertThat(exitCode).as(output()).isZero();</span>
-<span class="nc" id="L1778">        }</span>
+<span class="nc" id="L1813">            assertThat(exitCode).as(output()).isZero();</span>
+<span class="nc" id="L1814">        }</span>
     }
 
     /// A pseudo-terminal session. The terminal merges standard output, standard error, and the
     /// echo of typed input into one transcript, so this result has no stream split.
-<span class="nc" id="L1783">    record PseudoTerminalResult(int exitCode, String transcript) {</span>
+<span class="nc" id="L1819">    record PseudoTerminalResult(int exitCode, String transcript) {</span>
         private static PseudoTerminalResult from(ProcessResult session) {
             // `script` writes the terminal session to its own stdout; its stderr only carries
             // diagnostics from `script` itself, kept so a harness failure stays visible.
-<span class="nc" id="L1787">            return new PseudoTerminalResult(session.exitCode(), session.stdout() + session.stderr());</span>
+<span class="nc" id="L1823">            return new PseudoTerminalResult(session.exitCode(), session.stdout() + session.stderr());</span>
         }
 
         void assertSuccess() {
-<span class="nc" id="L1791">            assertThat(exitCode).as(transcript).isZero();</span>
-<span class="nc" id="L1792">        }</span>
+<span class="nc" id="L1827">            assertThat(exitCode).as(transcript).isZero();</span>
+<span class="nc" id="L1828">        }</span>
     }
 
     /// One answer typed into a pseudo-terminal after `prompt` appeared.
-<span class="nc" id="L1796">    record TerminalAnswer(String prompt, String response, boolean pressEnter) {</span>
+<span class="nc" id="L1832">    record TerminalAnswer(String prompt, String response, boolean pressEnter) {</span>
         TerminalAnswer(String prompt, String response) {
-<span class="nc" id="L1798">            this(prompt, response, true);</span>
-<span class="nc" id="L1799">        }</span>
+<span class="nc" id="L1834">            this(prompt, response, true);</span>
+<span class="nc" id="L1835">        }</span>
     }
 
     /// Whether a child process starts from the test JVM's environment or from an empty one. Use
     /// [#CLEARED] when output must not depend on the developer's or runner's variables, such as
     /// locale, terminal type, color settings, shell, or credentials.
-<span class="nc" id="L1805">    enum HostEnvironment {</span>
-<span class="nc" id="L1806">        INHERITED,</span>
-<span class="nc" id="L1807">        CLEARED;</span>
+<span class="nc" id="L1841">    enum HostEnvironment {</span>
+<span class="nc" id="L1842">        INHERITED,</span>
+<span class="nc" id="L1843">        CLEARED;</span>
 
         void applyTo(ProcessBuilder processBuilder) {
-<span class="nc bnc" id="L1810" title="All 2 branches missed.">            if (this == CLEARED) {</span>
-<span class="nc" id="L1811">                processBuilder.environment().clear();</span>
+<span class="nc bnc" id="L1846" title="All 2 branches missed.">            if (this == CLEARED) {</span>
+<span class="nc" id="L1847">                processBuilder.environment().clear();</span>
             }
-<span class="nc" id="L1813">        }</span>
+<span class="nc" id="L1849">        }</span>
     }
 
-<span class="nc" id="L1816">    private record AppliedTestEnvironment(List&lt;Path&gt; cleanupRoots) implements AutoCloseable {</span>
+<span class="nc" id="L1852">    private record AppliedTestEnvironment(List&lt;Path&gt; cleanupRoots) implements AutoCloseable {</span>
         @Override
         public void close() throws IOException {
-<span class="nc bnc" id="L1819" title="All 2 branches missed.">            for (Path cleanupRoot : cleanupRoots) {</span>
-<span class="nc" id="L1820">                deleteRecursively(cleanupRoot);</span>
-<span class="nc" id="L1821">            }</span>
-<span class="nc" id="L1822">        }</span>
+<span class="nc bnc" id="L1855" title="All 2 branches missed.">            for (Path cleanupRoot : cleanupRoots) {</span>
+<span class="nc" id="L1856">                deleteRecursively(cleanupRoot);</span>
+<span class="nc" id="L1857">            }</span>
+<span class="nc" id="L1858">        }</span>
     }
 }
 </pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

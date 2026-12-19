@@ -1,0 +1,217 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>SecurityOverrideExpiryTest.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello</a> &gt; <span class="el_source">SecurityOverrideExpiryTest.java</span></div><h1>SecurityOverrideExpiryTest.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import ch.fmartin.symphony.trello.testsupport.MavenPoms;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import javax.xml.parsers.ParserConfigurationException;
+import javax.xml.xpath.XPathExpressionException;
+import javax.xml.xpath.XPathFactory;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.w3c.dom.Document;
+import org.xml.sax.SAXException;
+
+/// A security override imports a patched dependency BOM ahead of the Quarkus BOM while the Quarkus BOM
+/// still manages a vulnerable release. The override has to go once a Quarkus upgrade manages a release
+/// outside every vulnerable range, and this test fails on that upgrade so nobody has to remember to look.
+<span class="nc" id="L24">final class SecurityOverrideExpiryTest {</span>
+<span class="nc" id="L25">    private static final Path POM = Path.of(&quot;pom.xml&quot;);</span>
+    private static final String LOCAL_REPOSITORY_PROPERTY = &quot;symphony.maven.local-repository&quot;;
+    private static final String MANAGED_DEPENDENCIES = &quot;/project/dependencyManagement/dependencies/dependency&quot;;
+    private static final String IMPORTED_BOMS = MANAGED_DEPENDENCIES + &quot;[scope='import']&quot;;
+<span class="nc" id="L29">    private static final Pattern PROPERTY_REFERENCE = Pattern.compile(&quot;^\\$\\{([^}]+)}$&quot;);</span>
+    // Ranges compare plain releases only, so a qualifier such as -rc.1 fails instead of passing as the release.
+<span class="nc" id="L31">    private static final Pattern PLAIN_RELEASE = Pattern.compile(&quot;^\\d+(?:\\.\\d+)*$&quot;);</span>
+
+    /// Versions from `introduced` (inclusive) up to `fixed` (exclusive) are vulnerable. The ranges of an entry
+    /// cover every advisory for the guarded artifact, so the override cannot drop to a release that an older
+    /// advisory affects. An advisory whose range a listed range contains in full may be left out.
+<span class="nc" id="L36">    record VulnerableRange(String advisory, String introduced, String fixed) {</span>
+        boolean contains(String version) {
+<span class="nc" id="L38">            int[] release = releaseNumbers(version);</span>
+<span class="nc bnc" id="L39" title="All 2 branches missed.">            return Arrays.compare(release, releaseNumbers(introduced)) &gt;= 0</span>
+<span class="nc bnc" id="L40" title="All 2 branches missed.">                    &amp;&amp; Arrays.compare(release, releaseNumbers(fixed)) &lt; 0;</span>
+        }
+    }
+
+    /// An imported override BOM carries the release number of the artifact it guards, so its version stands
+    /// for that artifact's version.
+<span class="nc" id="L46">    record SecurityOverride(</span>
+            String bomGroupId,
+            String bomArtifactId,
+            String groupId,
+            String artifactId,
+            String trackingIssue,
+            List&lt;VulnerableRange&gt; vulnerableRanges) {
+        String bom() {
+<span class="nc" id="L54">            return bomGroupId + &quot;:&quot; + bomArtifactId;</span>
+        }
+
+        @Override
+        public String toString() {
+<span class="nc" id="L59">            return bom() + &quot; for &quot; + groupId + &quot;:&quot; + artifactId;</span>
+        }
+    }
+
+<span class="nc" id="L63">    record ImportedBom(String coordinates, String version) {}</span>
+
+    static List&lt;SecurityOverride&gt; securityOverrides() {
+<span class="nc" id="L66">        return List.of(</span>
+                new SecurityOverride(
+                        &quot;io.opentelemetry&quot;,
+                        &quot;opentelemetry-bom&quot;,
+                        &quot;io.opentelemetry&quot;,
+                        &quot;opentelemetry-api&quot;,
+                        &quot;#1519&quot;,
+<span class="nc" id="L73">                        List.of(</span>
+                                new VulnerableRange(&quot;GHSA-rcgg-9c38-7xpx&quot;, &quot;0&quot;, &quot;1.62.0&quot;),
+                                new VulnerableRange(&quot;GHSA-ccrj-gw8r-854m&quot;, &quot;0&quot;, &quot;1.67.0&quot;),
+                                new VulnerableRange(&quot;GHSA-rhhp-9w3f-775x&quot;, &quot;1.64.0&quot;, &quot;1.69.0&quot;))),
+                // The December 2026 ranges contain those of every earlier Jackson 3 advisory.
+<span class="nc" id="L78">                jacksonOverride(</span>
+                        &quot;jackson-core&quot;,
+                        new VulnerableRange(&quot;GHSA-qfgh-52x5-cx93&quot;, &quot;3.0.0&quot;, &quot;3.1.10&quot;),
+                        new VulnerableRange(&quot;GHSA-qfgh-52x5-cx93&quot;, &quot;3.2.0&quot;, &quot;3.3.1&quot;)),
+<span class="nc" id="L82">                jacksonOverride(</span>
+                        &quot;jackson-databind&quot;,
+                        new VulnerableRange(&quot;GHSA-6rrf-47c2-6jh9&quot;, &quot;3.0.0&quot;, &quot;3.1.10&quot;),
+                        new VulnerableRange(&quot;GHSA-6rrf-47c2-6jh9&quot;, &quot;3.2.0&quot;, &quot;3.3.1&quot;),
+                        new VulnerableRange(&quot;GHSA-wvjw-39xc-4jxc&quot;, &quot;3.0.0&quot;, &quot;3.1.10&quot;),
+                        new VulnerableRange(&quot;GHSA-wvjw-39xc-4jxc&quot;, &quot;3.2.0&quot;, &quot;3.3.1&quot;)));
+    }
+
+    private static SecurityOverride jacksonOverride(String artifactId, VulnerableRange... vulnerableRanges) {
+<span class="nc" id="L91">        return new SecurityOverride(</span>
+<span class="nc" id="L92">                &quot;tools.jackson&quot;, &quot;jackson-bom&quot;, &quot;tools.jackson.core&quot;, artifactId, &quot;#1520&quot;, List.of(vulnerableRanges));</span>
+    }
+
+    @MethodSource(&quot;securityOverrides&quot;)
+    @ParameterizedTest
+    void keepsTheOverrideOnlyWhileTheQuarkusBomManagesAVulnerableRelease(SecurityOverride override)
+            throws IOException, ParserConfigurationException, SAXException, XPathExpressionException {
+        // given
+<span class="nc" id="L100">        Document project = MavenPoms.parse(POM);</span>
+<span class="nc" id="L101">        Document quarkusBom = MavenPoms.parse(quarkusBomPath(project));</span>
+
+        // when
+<span class="nc" id="L104">        String quarkusVersion = managedVersion(quarkusBom, override.groupId(), override.artifactId());</span>
+
+        // then
+<span class="nc" id="L107">        assertThat(override.vulnerableRanges())</span>
+<span class="nc" id="L108">                .as(</span>
+                        &quot;Quarkus BOM manages %s:%s %s, outside every vulnerable range: delete the %s import and its&quot;
+                                + &quot; version property from pom.xml, remove this entry, and close %s&quot;,
+<span class="nc" id="L111">                        override.groupId(),</span>
+<span class="nc" id="L112">                        override.artifactId(),</span>
+                        quarkusVersion,
+<span class="nc" id="L114">                        override.bom(),</span>
+<span class="nc" id="L115">                        override.trackingIssue())</span>
+<span class="nc" id="L116">                .anyMatch(range -&gt; range.contains(quarkusVersion));</span>
+<span class="nc" id="L117">    }</span>
+
+    @MethodSource(&quot;securityOverrides&quot;)
+    @ParameterizedTest
+    void importsAPatchedReleaseAheadOfTheQuarkusBom(SecurityOverride override)
+            throws IOException, ParserConfigurationException, SAXException, XPathExpressionException {
+        // given
+<span class="nc" id="L124">        Document project = MavenPoms.parse(POM);</span>
+<span class="nc" id="L125">        String quarkusBom = property(project, &quot;quarkus.platform.group-id&quot;) + &quot;:&quot;</span>
+<span class="nc" id="L126">                + property(project, &quot;quarkus.platform.artifact-id&quot;);</span>
+
+        // when
+<span class="nc" id="L129">        List&lt;ImportedBom&gt; imports = importedBoms(project);</span>
+
+        // then
+<span class="nc" id="L132">        assertThat(imports)</span>
+<span class="nc" id="L133">                .extracting(ImportedBom::coordinates)</span>
+<span class="nc" id="L134">                .as(</span>
+                        &quot;Maven keeps the first import that manages an artifact, so %s must precede the Quarkus BOM&quot;,
+<span class="nc" id="L136">                        override.bom())</span>
+<span class="nc" id="L137">                .containsSubsequence(override.bom(), quarkusBom);</span>
+<span class="nc" id="L138">        ImportedBom overrideImport = assertThat(imports)</span>
+<span class="nc" id="L139">                .as(&quot;pom.xml imports %s once&quot;, override.bom())</span>
+<span class="nc" id="L140">                .filteredOn(imported -&gt; imported.coordinates().equals(override.bom()))</span>
+<span class="nc" id="L141">                .singleElement()</span>
+<span class="nc" id="L142">                .actual();</span>
+<span class="nc" id="L143">        assertThat(override.vulnerableRanges())</span>
+<span class="nc" id="L144">                .as(&quot;%s must import a release outside every vulnerable range&quot;, override)</span>
+<span class="nc" id="L145">                .noneMatch(range -&gt; range.contains(overrideImport.version()));</span>
+<span class="nc" id="L146">    }</span>
+
+    private static int[] releaseNumbers(String version) {
+<span class="nc" id="L149">        assertThat(version)</span>
+<span class="nc" id="L150">                .as(&quot;the version ranges compare plain releases; compare %s with the advisory by hand&quot;, version)</span>
+<span class="nc" id="L151">                .matches(PLAIN_RELEASE);</span>
+<span class="nc" id="L152">        String[] parts = version.split(&quot;\\.&quot;, -1);</span>
+<span class="nc" id="L153">        int[] numbers = new int[parts.length];</span>
+<span class="nc bnc" id="L154" title="All 2 branches missed.">        for (int index = 0; index &lt; parts.length; index++) {</span>
+<span class="nc" id="L155">            numbers[index] = Integer.parseInt(parts[index]);</span>
+        }
+<span class="nc" id="L157">        return numbers;</span>
+    }
+
+    private static List&lt;ImportedBom&gt; importedBoms(Document project) throws XPathExpressionException {
+<span class="nc" id="L161">        List&lt;ImportedBom&gt; imports = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L162">        int count = Integer.parseInt(evaluate(project, &quot;count(&quot; + IMPORTED_BOMS + &quot;)&quot;));</span>
+<span class="nc bnc" id="L163" title="All 2 branches missed.">        for (int position = 1; position &lt;= count; position++) {</span>
+<span class="nc" id="L164">            String dependency = &quot;(&quot; + IMPORTED_BOMS + &quot;)[&quot; + position + &quot;]&quot;;</span>
+<span class="nc" id="L165">            imports.add(new ImportedBom(</span>
+<span class="nc" id="L166">                    resolve(project, evaluate(project, dependency + &quot;/groupId&quot;)) + &quot;:&quot;</span>
+<span class="nc" id="L167">                            + resolve(project, evaluate(project, dependency + &quot;/artifactId&quot;)),</span>
+<span class="nc" id="L168">                    resolve(project, evaluate(project, dependency + &quot;/version&quot;))));</span>
+        }
+<span class="nc" id="L170">        return List.copyOf(imports);</span>
+    }
+
+    private static Path quarkusBomPath(Document project) throws XPathExpressionException {
+<span class="nc" id="L174">        String groupId = property(project, &quot;quarkus.platform.group-id&quot;);</span>
+<span class="nc" id="L175">        String artifactId = property(project, &quot;quarkus.platform.artifact-id&quot;);</span>
+<span class="nc" id="L176">        String version = property(project, &quot;quarkus.platform.version&quot;);</span>
+<span class="nc" id="L177">        String localRepository = System.getProperty(LOCAL_REPOSITORY_PROPERTY, &quot;&quot;);</span>
+<span class="nc" id="L178">        assertThat(localRepository)</span>
+<span class="nc" id="L179">                .as(&quot;the Surefire system property %s names Maven's local repository&quot;, LOCAL_REPOSITORY_PROPERTY)</span>
+<span class="nc" id="L180">                .isNotBlank();</span>
+<span class="nc" id="L181">        return Path.of(localRepository)</span>
+<span class="nc" id="L182">                .resolve(groupId.replace('.', '/'))</span>
+<span class="nc" id="L183">                .resolve(artifactId)</span>
+<span class="nc" id="L184">                .resolve(version)</span>
+<span class="nc" id="L185">                .resolve(artifactId + &quot;-&quot; + version + &quot;.pom&quot;);</span>
+    }
+
+    private static String managedVersion(Document bom, String groupId, String artifactId)
+            throws XPathExpressionException {
+<span class="nc" id="L190">        String version = evaluate(</span>
+                bom,
+                MANAGED_DEPENDENCIES + &quot;[groupId='&quot; + groupId + &quot;'][artifactId='&quot; + artifactId
+                        + &quot;'][not(classifier)]/version&quot;);
+<span class="nc" id="L194">        return assertThat(version)</span>
+<span class="nc" id="L195">                .as(&quot;Quarkus BOM entry for %s:%s&quot;, groupId, artifactId)</span>
+<span class="nc" id="L196">                .isNotBlank()</span>
+<span class="nc" id="L197">                .actual();</span>
+    }
+
+    private static String resolve(Document project, String value) throws XPathExpressionException {
+<span class="nc" id="L201">        Matcher reference = PROPERTY_REFERENCE.matcher(value);</span>
+<span class="nc bnc" id="L202" title="All 2 branches missed.">        return reference.matches() ? property(project, reference.group(1)) : value;</span>
+    }
+
+    private static String property(Document project, String name) throws XPathExpressionException {
+<span class="nc" id="L206">        String value = evaluate(project, &quot;/project/properties/&quot; + name);</span>
+<span class="nc" id="L207">        return assertThat(value).as(&quot;pom.xml property %s&quot;, name).isNotBlank().actual();</span>
+    }
+
+    private static String evaluate(Document pom, String expression) throws XPathExpressionException {
+<span class="nc" id="L211">        return XPathFactory.newDefaultInstance()</span>
+<span class="nc" id="L212">                .newXPath()</span>
+<span class="nc" id="L213">                .evaluate(expression, pom)</span>
+<span class="nc" id="L214">                .strip();</span>
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

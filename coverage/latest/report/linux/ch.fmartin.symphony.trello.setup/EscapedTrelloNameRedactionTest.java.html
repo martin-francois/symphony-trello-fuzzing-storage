@@ -1,0 +1,370 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>EscapedTrelloNameRedactionTest.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">EscapedTrelloNameRedactionTest.java</span></div><h1>EscapedTrelloNameRedactionTest.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import static ch.fmartin.symphony.trello.CliExitCodes.SETUP_FAILURE;
+import static ch.fmartin.symphony.trello.TextCharacterMatchers.RIGHT_TO_LEFT_OVERRIDE;
+import static ch.fmartin.symphony.trello.testsupport.FakeTrelloServer.jsonEscaped;
+import static ch.fmartin.symphony.trello.testsupport.TestRepositoryUrls.HTTPS;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+
+import ch.fmartin.symphony.trello.SingleLineText;
+import ch.fmartin.symphony.trello.config.TrelloListRoleValidator;
+import ch.fmartin.symphony.trello.testsupport.SetupRunResult;
+import ch.fmartin.symphony.trello.testsupport.TestEnv;
+import ch.fmartin.symphony.trello.workflow.WorkflowLoader;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.UnaryOperator;
+import java.util.stream.Stream;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/// Users post troubleshooting reports publicly. A Trello name with special characters appears
+/// escaped in messages and logs, and no part of it may stay readable in the report. The same goes
+/// for list and label names, which the report code cannot know in advance.
+<span class="nc" id="L37">final class EscapedTrelloNameRedactionTest extends LocalSetupFixtureSupport {</span>
+    /// The words of every board name below, so a report that keeps any part of a name fails.
+<span class="nc" id="L39">    private static final String[] BOARD_NAME_WORDS = {&quot;Falcon&quot;, &quot;Osprey&quot;, &quot;Heron&quot;, &quot;Kestrel&quot;, &quot;Merlin&quot;};</span>
+    private static final String SPECIAL_NAME =
+            &quot;Falcon \&quot;Osprey\&quot; \\ Heron\nKestrel&quot; + RIGHT_TO_LEFT_OVERRIDE + &quot;Merlin&quot;;
+
+    @MethodSource(&quot;messages&quot;)
+    @ParameterizedTest
+    void reportHidesTheBoardNameInEveryFormThatMessagesShow(MessageCase messageCase) throws Exception {
+        // given
+<span class="nc" id="L47">        String message = messageCase.message().apply(messageCase.boardName());</span>
+<span class="nc" id="L48">        givenConnectedBoard(messageCase.boardName());</span>
+<span class="nc" id="L49">        givenWorkerLog(&quot;WARN &quot; + message);</span>
+<span class="nc" id="L50">        doThrow(new TrelloBoardSetupException(&quot;setup_start_failed&quot;, message))</span>
+<span class="nc" id="L51">                .when(workerManager)</span>
+<span class="nc" id="L52">                .start(any(), any(), any(), any());</span>
+
+        // when
+<span class="nc" id="L55">        SetupRunResult result = rerunSetup();</span>
+
+        // then
+<span class="nc" id="L58">        result.assertFailure(SETUP_FAILURE);</span>
+<span class="nc" id="L59">        String report = report();</span>
+<span class="nc" id="L60">        assertThat(report)</span>
+<span class="nc" id="L61">                .contains(&quot;setup_start_failed&quot;, &quot;WARN &quot; + messageCase.visiblePrefix())</span>
+<span class="nc" id="L62">                .doesNotContain(BOARD_NAME_WORDS);</span>
+<span class="nc" id="L63">        assertThat(MarkdownRendering.render(report)).doesNotContain(BOARD_NAME_WORDS);</span>
+<span class="nc" id="L64">    }</span>
+
+    private static Stream&lt;MessageCase&gt; messages() {
+<span class="nc" id="L67">        List&lt;String&gt; boardNames = List.of(</span>
+                SPECIAL_NAME,
+                &quot;\\&quot; + SPECIAL_NAME,
+                &quot;/&quot; + SPECIAL_NAME,
+                &quot;C:\\&quot; + SPECIAL_NAME,
+                &quot;Falcon \\\\Osprey \&quot;Heron\&quot;&quot;,
+                &quot;Falcon\u2003Heron&quot;,
+                &quot;Falcon \&quot;Osprey\&quot;\u2003Heron&quot;);
+<span class="nc" id="L75">        return boardNames.stream()</span>
+<span class="nc" id="L76">                .flatMap(boardName -&gt; Stream.of(</span>
+                        new MessageCase(
+                                &quot;quoted name&quot;,
+                                boardName,
+                                &quot;Could not start Symphony for &quot;,
+<span class="nc" id="L81">                                name -&gt; &quot;Could not start Symphony for &quot; + DisplayNames.quotedName(name)),</span>
+                        new MessageCase(
+                                &quot;escaped text&quot;,
+                                boardName,
+                                &quot;expected &quot;,
+<span class="nc" id="L86">                                name -&gt; &quot;expected &quot; + DisplayNames.escapedText(name) + &quot; but found other&quot;),</span>
+                        new MessageCase(
+                                &quot;Trello error text&quot;,
+                                boardName,
+                                &quot;Trello returned HTTP 409: &quot;,
+<span class="nc" id="L91">                                name -&gt; &quot;Trello returned HTTP 409: &quot; + SingleLineText.withoutControlCharacters(name)),</span>
+                        new MessageCase(
+                                &quot;Trello JSON error&quot;,
+                                boardName,
+                                &quot;Trello returned HTTP 409: &quot;,
+<span class="nc" id="L96">                                name -&gt; &quot;Trello returned HTTP 409: {\&quot;message\&quot;:\&quot;&quot;</span>
+<span class="nc" id="L97">                                        + SingleLineText.withoutControlCharacters(jsonEscaped(name)) + &quot;\&quot;}&quot;)));</span>
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {&quot;\\&quot;, &quot;\\f&quot;, &quot;fileserver\\clientshare&quot;, &quot;C:\\&quot;, &quot;/&quot;, &quot;\&quot;&quot;})
+    void aBoardNameThatIsPartOfAPathDoesNotExposeTheRestOfThePath(String boardName) throws Exception {
+        // given
+<span class="nc" id="L104">        givenConnectedBoard(boardName);</span>
+<span class="nc" id="L105">        givenWorkerLog(</span>
+                &quot;WARN cannot read \\\\fileserver\\clientshare\\project-falcon&quot;,
+                &quot;WARN cannot read \&quot;\\\\fileserver\\clientshare\\project-falcon\&quot; again&quot;,
+                &quot;WARN cannot copy \&quot;\\\\fileserver\\clientshare\\file\&quot; to \\\\fileserver\\clientshare\\project-falcon&quot;,
+                &quot;WARN cannot copy \&quot;C:\\clientdisk\\file\&quot; to C:\\clientdisk\\project-falcon&quot;,
+                &quot;WARN cannot read C:\\clientdisk\\project-falcon&quot;,
+                &quot;WARN cannot read /srv/clientdata/project-falcon&quot;);
+<span class="nc" id="L112">        doThrow(new TrelloBoardSetupException(&quot;setup_start_failed&quot;, &quot;synthetic failure&quot;))</span>
+<span class="nc" id="L113">                .when(workerManager)</span>
+<span class="nc" id="L114">                .start(any(), any(), any(), any());</span>
+
+        // when
+<span class="nc" id="L117">        SetupRunResult result = rerunSetup();</span>
+
+        // then
+<span class="nc" id="L120">        result.assertFailure(SETUP_FAILURE);</span>
+<span class="nc" id="L121">        assertThat(report())</span>
+<span class="nc" id="L122">                .contains(&quot;WARN cannot read &quot;, &quot; again&quot;)</span>
+<span class="nc" id="L123">                .doesNotContain(&quot;fileserver&quot;, &quot;client&quot;, &quot;project-falcon&quot;);</span>
+<span class="nc" id="L124">    }</span>
+
+    @CsvSource(
+            quoteCharacter = '|',
+            value = {
+                &quot;Falcon, Falcon Osprey&quot;,
+                &quot;Falcon, Falcon \&quot;Osprey\&quot;&quot;,
+                &quot;Falcon \&quot;Osprey\&quot;, Falcon \&quot;Osprey\&quot; Heron&quot;,
+                &quot;C:\\Falcon, C:\\Falcon\\Osprey \&quot;Heron\&quot;&quot;,
+                &quot;Falcon\u2003Osprey, Falcon Osprey Heron&quot;
+            })
+    @ParameterizedTest
+    void reportHidesABoardNameThatContainsAnotherBoardName(String shortName, String longName) throws Exception {
+        // given
+<span class="nc" id="L138">        givenConnectedBoards(shortName, longName);</span>
+<span class="nc" id="L139">        givenWorkerLog(&quot;WARN &quot; + DisplayNames.quotedName(longName), &quot;WARN found &quot; + longName);</span>
+<span class="nc" id="L140">        doThrow(new TrelloBoardSetupException(</span>
+<span class="nc" id="L141">                        &quot;setup_start_failed&quot;, &quot;Could not start Symphony for &quot; + DisplayNames.quotedName(longName)))</span>
+<span class="nc" id="L142">                .when(workerManager)</span>
+<span class="nc" id="L143">                .start(any(), any(), any(), any());</span>
+
+        // when
+<span class="nc" id="L146">        SetupRunResult result = rerunSetup();</span>
+
+        // then
+<span class="nc" id="L149">        result.assertFailure(SETUP_FAILURE);</span>
+<span class="nc" id="L150">        assertThat(report())</span>
+<span class="nc" id="L151">                .contains(&quot;Could not start Symphony for &quot;, &quot;WARN found &quot;)</span>
+<span class="nc" id="L152">                .doesNotContain(BOARD_NAME_WORDS);</span>
+<span class="nc" id="L153">    }</span>
+
+    @Test
+    void reportHidesAWindowsPathThatContainsABoardName() throws Exception {
+        // given
+<span class="nc" id="L158">        givenConnectedBoard(&quot;clientdisk&quot;);</span>
+<span class="nc" id="L159">        givenWorkerLog(&quot;WARN cannot read C:\\clientdisk\\project-falcon&quot;);</span>
+<span class="nc" id="L160">        doThrow(new TrelloBoardSetupException(&quot;setup_start_failed&quot;, &quot;synthetic failure&quot;))</span>
+<span class="nc" id="L161">                .when(workerManager)</span>
+<span class="nc" id="L162">                .start(any(), any(), any(), any());</span>
+
+        // when
+<span class="nc" id="L165">        SetupRunResult result = rerunSetup();</span>
+
+        // then
+<span class="nc" id="L168">        result.assertFailure(SETUP_FAILURE);</span>
+<span class="nc" id="L169">        assertThat(report()).contains(&quot;WARN cannot read &quot;).doesNotContain(&quot;clientdisk&quot;, &quot;project-falcon&quot;);</span>
+<span class="nc" id="L170">    }</span>
+
+    @Test
+    void aBoardNameInThePodmanNoticeKeepsTheTokenOfTheWholePath() throws Exception {
+        // given
+<span class="nc" id="L175">        givenConnectedBoard(&quot;containers&quot;);</span>
+<span class="nc" id="L176">        givenWorkerLog(</span>
+                &quot;WARN Emulate Docker CLI using podman. Create /etc/containers/nodocker to quiet msg.&quot;,
+                &quot;WARN cannot read /etc/containers/nodocker&quot;);
+<span class="nc" id="L179">        doThrow(new TrelloBoardSetupException(&quot;setup_start_failed&quot;, &quot;synthetic failure&quot;))</span>
+<span class="nc" id="L180">                .when(workerManager)</span>
+<span class="nc" id="L181">                .start(any(), any(), any(), any());</span>
+
+        // when
+<span class="nc" id="L184">        SetupRunResult result = rerunSetup();</span>
+
+        // then
+<span class="nc" id="L187">        result.assertFailure(SETUP_FAILURE);</span>
+<span class="nc" id="L188">        assertThat(report())</span>
+<span class="nc" id="L189">                .containsPattern(&quot;Create (&lt;path:[0-9a-f]{12}&gt;) to quiet msg\\.\\s+WARN cannot read \\1&quot;)</span>
+<span class="nc" id="L190">                .doesNotContain(&quot;containers&quot;, &quot;nodocker&quot;);</span>
+<span class="nc" id="L191">    }</span>
+
+    @MethodSource(&quot;workerMessagesWithListOrLabelNames&quot;)
+    @ParameterizedTest
+    void reportHidesListAndLabelNamesInWorkerMessages(String message, String visiblePart) throws Exception {
+        // given
+<span class="nc" id="L197">        givenConnectedBoard(&quot;Queue&quot;);</span>
+<span class="nc" id="L198">        givenWorkerLog(&quot;ERROR tick outcome=skipped reason=&quot; + message);</span>
+<span class="nc" id="L199">        doThrow(new TrelloBoardSetupException(&quot;setup_start_failed&quot;, &quot;synthetic failure&quot;))</span>
+<span class="nc" id="L200">                .when(workerManager)</span>
+<span class="nc" id="L201">                .start(any(), any(), any(), any());</span>
+
+        // when
+<span class="nc" id="L204">        SetupRunResult result = rerunSetup();</span>
+
+        // then
+<span class="nc" id="L207">        result.assertFailure(SETUP_FAILURE);</span>
+<span class="nc" id="L208">        assertThat(report())</span>
+<span class="nc" id="L209">                .contains(&quot;ERROR tick outcome=skipped reason=&quot; + visiblePart)</span>
+<span class="nc" id="L210">                .doesNotContain(BOARD_NAME_WORDS);</span>
+<span class="nc" id="L211">    }</span>
+
+    private static Stream&lt;Arguments&gt; workerMessagesWithListOrLabelNames() {
+<span class="nc" id="L214">        return Stream.of(</span>
+<span class="nc" id="L215">                arguments(</span>
+<span class="nc" id="L216">                        overlapMessage(&quot;Falcon Osprey&quot;),</span>
+                        &quot;tracker list roles must use distinct Trello lists: active and terminal both use &lt;redacted&gt;&quot;),
+<span class="nc" id="L218">                arguments(</span>
+<span class="nc" id="L219">                        overlapMessage(SPECIAL_NAME),</span>
+                        &quot;tracker list roles must use distinct Trello lists: active and terminal both use &lt;redacted&gt;&quot;),
+                // Logs of version 1.2.0 and older show the name without quotes.
+<span class="nc" id="L222">                arguments(</span>
+                        &quot;tracker list roles must use distinct Trello lists: active and blocked both use Falcon \&quot;Osprey\&quot; Heron&quot;,
+                        &quot;tracker list roles must use distinct Trello lists: active and blocked both use &lt;redacted&gt;&quot;),
+<span class="nc" id="L225">                arguments(</span>
+<span class="nc" id="L226">                        duplicateKeyMessage(&quot;agent&quot;, &quot;max_concurrent_agents_by_state&quot;),</span>
+                        &quot;Workflow front matter has the key agent.max_concurrent_agents_by_state.&lt;redacted&gt; more than once (front matter line 4)&quot;),
+<span class="nc" id="L228">                arguments(</span>
+<span class="nc" id="L229">                        duplicateKeyMessage(&quot;tracker&quot;, &quot;priority_labels&quot;),</span>
+                        &quot;Workflow front matter has the key tracker.priority_labels.&lt;redacted&gt; more than once (front matter line 4)&quot;));
+    }
+
+    private static String overlapMessage(String listName) {
+<span class="nc" id="L234">        return &quot;tracker list roles must use distinct Trello lists: &quot;</span>
+<span class="nc" id="L235">                + TrelloListRoleValidator.firstOverlap(List.of(listName), List.of(listName), null, null)</span>
+<span class="nc" id="L236">                        .orElseThrow()</span>
+<span class="nc" id="L237">                        .description();</span>
+    }
+
+    private static String duplicateKeyMessage(String section, String setting) {
+<span class="nc" id="L241">        Throwable failure = catchThrowable(() -&gt; new WorkflowLoader()</span>
+<span class="nc" id="L242">                .parse(Path.of(&quot;WORKFLOW.md&quot;), &quot;&quot;&quot;</span>
+                ---
+                %s:
+                  %s:
+                    &quot;Falcon Osprey (Heron)&quot;: 1
+                    &quot;Falcon Osprey (Heron)&quot;: 2
+                ---
+                Body
+<span class="nc" id="L250">                &quot;&quot;&quot;.formatted(section, setting).getBytes(StandardCharsets.UTF_8)));</span>
+<span class="nc" id="L251">        return failure.getMessage();</span>
+    }
+
+    @Test
+    void reportHidesListNamesTypedAtTheSetupPrompt() throws Exception {
+        // given
+<span class="nc" id="L257">        trello.givenBoard(&quot;board-1&quot;, &quot;abc123&quot;, &quot;Queue&quot;, &quot;https://trello.com/b/abc123/board&quot;)</span>
+<span class="nc" id="L258">                .givenBoardLists(&quot;Falcon Osprey&quot;, &quot;Merlin&quot;);</span>
+
+        // when
+<span class="nc" id="L261">        SetupRunResult result = runSetupWithInput(</span>
+                &quot;\n\nFalcon Osprey, falcon osprey\nMerlin\n\n\n\n\n\n\n&quot;,
+                &quot;--endpoint&quot;,
+<span class="nc" id="L264">                endpoint(),</span>
+                &quot;--key&quot;,
+                &quot;key&quot;,
+                &quot;--token&quot;,
+                &quot;token&quot;,
+                &quot;--board&quot;,
+                &quot;abc123&quot;,
+                &quot;--no-github&quot;,
+                &quot;--repository-url&quot;,
+                HTTPS,
+                &quot;--state-home&quot;,
+<span class="nc" id="L275">                fixture.stateDir().toString());</span>
+
+        // then
+<span class="nc" id="L278">        result.assertFailure(SETUP_FAILURE).stderrContains(&quot;Duplicate active list selector(s): \&quot;Falcon Osprey\&quot;&quot;);</span>
+<span class="nc" id="L279">        assertThat(report())</span>
+<span class="nc" id="L280">                .contains(&quot;Duplicate active list selector(s): \\&lt;redacted&gt;&quot;)</span>
+<span class="nc" id="L281">                .doesNotContainIgnoringCase(BOARD_NAME_WORDS);</span>
+<span class="nc" id="L282">    }</span>
+
+    @Test
+    void reportOfAFailedSetupHidesBoardWorkspaceAndMemberNames() throws Exception {
+        // given
+<span class="nc" id="L287">        String boardName = SPECIAL_NAME.replace('\n', ' ');</span>
+<span class="nc" id="L288">        trello.givenMember(&quot;member-1&quot;, &quot;member&quot;, SPECIAL_NAME.replace(&quot;Falcon&quot;, &quot;Marmot&quot;))</span>
+<span class="nc" id="L289">                .givenSingleWorkspace(&quot;workspace-1&quot;, SPECIAL_NAME.replace(&quot;Falcon&quot;, &quot;Wombat&quot;));</span>
+<span class="nc" id="L290">        doThrow(new IOException(&quot;synthetic failure&quot;)).when(workerManager).start(any(), any(), any(), any());</span>
+
+        // when
+<span class="nc" id="L293">        SetupRunResult result = runSetup(</span>
+                &quot;--non-interactive&quot;,
+                &quot;--endpoint&quot;,
+<span class="nc" id="L296">                endpoint(),</span>
+                &quot;--key&quot;,
+                &quot;key&quot;,
+                &quot;--token&quot;,
+                &quot;token&quot;,
+                &quot;--board-name&quot;,
+                boardName,
+                &quot;--state-home&quot;,
+<span class="nc" id="L304">                fixture.stateDir().toString());</span>
+
+        // then
+<span class="nc" id="L307">        result.assertFailure(SETUP_FAILURE)</span>
+<span class="nc" id="L308">                .stdoutContains(&quot;Marmot&quot;, &quot;Wombat&quot;)</span>
+<span class="nc" id="L309">                .stderrContains(&quot;Could not start Symphony for &quot; + DisplayNames.quotedName(boardName));</span>
+<span class="nc" id="L310">        assertThat(report())</span>
+<span class="nc" id="L311">                .contains(&quot;Could not start Symphony for &quot;)</span>
+<span class="nc" id="L312">                .doesNotContain(BOARD_NAME_WORDS)</span>
+<span class="nc" id="L313">                .doesNotContain(&quot;Marmot&quot;, &quot;Wombat&quot;);</span>
+<span class="nc" id="L314">    }</span>
+
+    private SetupRunResult rerunSetup() {
+<span class="nc" id="L317">        return runSetup(</span>
+                &quot;--non-interactive&quot;,
+                &quot;--endpoint&quot;,
+<span class="nc" id="L320">                endpoint(),</span>
+                &quot;--state-home&quot;,
+<span class="nc" id="L322">                fixture.stateDir().toString());</span>
+    }
+
+    private void givenWorkerLog(String... lines) throws IOException {
+<span class="nc" id="L326">        Files.createDirectories(fixture.stateDir());</span>
+<span class="nc" id="L327">        Files.write(fixture.stateDir().resolve(&quot;worker.log&quot;), List.of(lines));</span>
+<span class="nc" id="L328">    }</span>
+
+    private void givenConnectedBoard(String boardName) throws IOException {
+<span class="nc" id="L331">        givenConnectedBoards(boardName);</span>
+<span class="nc" id="L332">    }</span>
+
+    private void givenConnectedBoards(String... boardNames) throws IOException {
+<span class="nc" id="L335">        Files.createDirectories(fixture.configDir());</span>
+<span class="nc" id="L336">        Files.writeString(fixture.envPath(), TestEnv.trelloCredentials() + &quot;TRELLO_API_ENDPOINT=&quot; + endpoint() + &quot;\n&quot;);</span>
+<span class="nc" id="L337">        List&lt;ConnectedBoard&gt; boards = new ArrayList&lt;&gt;();</span>
+<span class="nc bnc" id="L338" title="All 2 branches missed.">        for (String boardName : boardNames) {</span>
+<span class="nc" id="L339">            int number = boards.size() + 1;</span>
+<span class="nc" id="L340">            Path workflow = fixture.configDir().resolve(&quot;WORKFLOW.board-&quot; + number + &quot;.md&quot;);</span>
+<span class="nc" id="L341">            int port = availablePort();</span>
+<span class="nc" id="L342">            fixture.givenWorkflow(workflow, &quot;board-&quot; + number, port);</span>
+<span class="nc" id="L343">            boards.add(ConnectedBoardBuilder.connectedBoard(workflow)</span>
+<span class="nc" id="L344">                    .withBoardId(&quot;board-&quot; + number)</span>
+<span class="nc" id="L345">                    .withBoardKey(&quot;abc12&quot; + number)</span>
+<span class="nc" id="L346">                    .withBoardName(boardName)</span>
+<span class="nc" id="L347">                    .withBoardUrl(&quot;https://trello.com/b/abc12&quot; + number + &quot;/board&quot;)</span>
+<span class="nc" id="L348">                    .withEnvPath(fixture.envPath())</span>
+<span class="nc" id="L349">                    .withWorkspaceRoot(fixture.workspaceRoot())</span>
+<span class="nc" id="L350">                    .withServerPort(port)</span>
+<span class="nc" id="L351">                    .build());</span>
+        }
+<span class="nc" id="L353">        new ConnectedBoardRepository(fixture.manifestPath()).save(new ConnectedBoardManifest(boards));</span>
+<span class="nc" id="L354">    }</span>
+
+    private String report() throws IOException {
+<span class="nc" id="L357">        try (DirectoryStream&lt;Path&gt; reports =</span>
+<span class="nc" id="L358">                Files.newDirectoryStream(fixture.stateDir().resolve(&quot;troubleshooting&quot;), &quot;*.md&quot;)) {</span>
+<span class="nc" id="L359">            return Files.readString(reports.iterator().next());</span>
+        }
+    }
+
+<span class="nc" id="L363">    private record MessageCase(String form, String boardName, String visiblePrefix, UnaryOperator&lt;String&gt; message) {</span>
+        @Override
+        public String toString() {
+<span class="nc" id="L366">            return form + &quot; of &quot; + DisplayNames.quotedName(boardName);</span>
+        }
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

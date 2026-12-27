@@ -1,0 +1,214 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>CardHelperProtocol.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">CardHelperProtocol.java</span></div><h1>CardHelperProtocol.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import ch.fmartin.symphony.trello.CliExitCodes;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.StreamReadConstraints;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.core.json.JsonFactory;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
+
+/// The helper accepts card operations only. Config paths, credentials, endpoints and lifecycle
+/// actions are deliberately absent from this wire contract. See ADR 0157.
+@NullMarked
+final class CardHelperProtocol {
+    static final int VERSION = 1;
+    static final int MAX_REQUEST_BYTES = 256 * 1024;
+    static final int MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+    private static final int MAX_JSON_DEPTH = 8;
+<span class="nc" id="L29">    static final Duration REQUEST_LIFETIME = Duration.ofMinutes(2);</span>
+    /// The helper refreshes its readiness record this often. A client that cannot see the helper's
+    /// PID still detects a crashed helper from a record older than the stale limit.
+<span class="nc" id="L32">    static final Duration HEARTBEAT_INTERVAL = Duration.ofSeconds(5);</span>
+<span class="nc" id="L33">    static final Duration HEARTBEAT_STALE_AFTER = Duration.ofSeconds(30);</span>
+    static final String UNAVAILABLE_CODE = &quot;setup_card_helper_unavailable&quot;;
+    static final String OUTCOME_UNKNOWN_CODE = &quot;setup_card_helper_outcome_unknown&quot;;
+    static final String START_FAILED_CODE = &quot;setup_card_helper_start_failed&quot;;
+    static final String INVALID_REQUEST_CODE = &quot;setup_card_helper_invalid_request&quot;;
+    static final String RESPONSE_TOO_LARGE_CODE = &quot;setup_card_helper_response_too_large&quot;;
+
+    private CardHelperProtocol() {}
+
+    static ObjectMapper json() {
+<span class="nc" id="L43">        JsonFactory factory = JsonFactory.builder()</span>
+<span class="nc" id="L44">                .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)</span>
+<span class="nc" id="L45">                .streamReadConstraints(StreamReadConstraints.builder()</span>
+<span class="nc" id="L46">                        .maxNestingDepth(MAX_JSON_DEPTH)</span>
+<span class="nc" id="L47">                        .maxStringLength(MAX_RESPONSE_BYTES)</span>
+<span class="nc" id="L48">                        .build())</span>
+<span class="nc" id="L49">                .build();</span>
+        // Jackson 3 ignores unknown properties by default. Jackson 2 defaults reject them.
+<span class="nc" id="L51">        return JsonMapper.builder(factory)</span>
+<span class="nc" id="L52">                .configureForJackson2()</span>
+<span class="nc" id="L53">                .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)</span>
+<span class="nc" id="L54">                .build();</span>
+    }
+
+    /// Jackson reports malformed content with an unchecked exception. Callers handle it as an IO
+    /// failure, the same way as an unreadable record.
+    static &lt;T&gt; T read(ObjectMapper json, byte[] content, Class&lt;T&gt; type) throws IOException {
+        try {
+<span class="nc" id="L61">            return json.readValue(content, type);</span>
+<span class="nc" id="L62">        } catch (JacksonException failure) {</span>
+<span class="nc" id="L63">            throw new IOException(&quot;cannot read card helper record: invalid JSON&quot;, failure);</span>
+        }
+    }
+
+    static Request from(CardCommandRequest request) {
+<span class="nc bnc" id="L68" title="All 6 branches missed.">        OperationArguments operation = switch (request.operation()) {</span>
+<span class="nc" id="L69">            case CardCommandRequest.ListCards list -&gt;</span>
+<span class="nc" id="L70">                new OperationArguments(</span>
+                        CardCommandRequest.LIST,
+<span class="nc" id="L72">                        list.listOrRole().map(value -&gt; Map.of(&quot;list&quot;, value)).orElseGet(Map::of));</span>
+<span class="nc" id="L73">            case CardCommandRequest.ShowCard show -&gt;</span>
+<span class="nc" id="L74">                new OperationArguments(CardCommandRequest.SHOW, Map.of(&quot;card&quot;, show.card()));</span>
+<span class="nc" id="L75">            case CardCommandRequest.CreateCard create -&gt;</span>
+<span class="nc" id="L76">                new OperationArguments(</span>
+                        CardCommandRequest.CREATE,
+<span class="nc" id="L78">                        Map.of(</span>
+                                &quot;title&quot;,
+<span class="nc" id="L80">                                create.title(),</span>
+                                &quot;description&quot;,
+<span class="nc" id="L82">                                create.description(),</span>
+                                &quot;list&quot;,
+<span class="nc" id="L84">                                create.listOrRole()));</span>
+<span class="nc" id="L85">            case CardCommandRequest.MoveCard move -&gt;</span>
+<span class="nc" id="L86">                new OperationArguments(CardCommandRequest.MOVE, Map.of(&quot;card&quot;, move.card(), &quot;list&quot;, move.listOrRole()));</span>
+<span class="nc" id="L87">            case CardCommandRequest.CommentOnCard comment -&gt;</span>
+<span class="nc" id="L88">                new OperationArguments(</span>
+<span class="nc" id="L89">                        CardCommandRequest.COMMENT, Map.of(&quot;card&quot;, comment.card(), &quot;text&quot;, comment.text()));</span>
+<span class="nc" id="L90">            case CardCommandRequest.ArchiveCard archive -&gt;</span>
+<span class="nc" id="L91">                new OperationArguments(</span>
+                        CardCommandRequest.ARCHIVE,
+<span class="nc" id="L93">                        Map.of(&quot;card&quot;, archive.card(), &quot;confirm_title&quot;, archive.confirmTitle()));</span>
+<span class="nc" id="L94">        };</span>
+<span class="nc" id="L95">        return new Request(</span>
+                VERSION,
+<span class="nc" id="L97">                request.board().orElse(null),</span>
+<span class="nc" id="L98">                request.workflow().map(CardHelperProtocol::absolutePath).orElse(null),</span>
+<span class="nc" id="L99">                request.json(),</span>
+<span class="nc" id="L100">                operation.name(),</span>
+<span class="nc" id="L101">                operation.arguments());</span>
+    }
+
+    private static String absolutePath(Path path) {
+<span class="nc" id="L105">        return path.toAbsolutePath().normalize().toString();</span>
+    }
+
+    record Request(
+            int version,
+            @Nullable String board,
+            @Nullable String workflow,
+            boolean json,
+            String operation,
+            Map&lt;String, String&gt; arguments) {
+<span class="nc" id="L115">        Request {</span>
+<span class="nc bnc" id="L116" title="All 10 branches missed.">            if (version != VERSION || operation == null || arguments == null || (board != null &amp;&amp; workflow != null)) {</span>
+<span class="nc" id="L117">                throw invalidRequest();</span>
+            }
+<span class="nc" id="L119">            arguments = Map.copyOf(arguments);</span>
+<span class="nc" id="L120">        }</span>
+
+        CardCommandRequest command(Path trustedConfigDir) {
+<span class="nc bnc" id="L123" title="All 7 branches missed.">            CardCommandRequest.Operation action = switch (operation) {</span>
+<span class="nc" id="L124">                case CardCommandRequest.LIST -&gt; list();</span>
+<span class="nc" id="L125">                case CardCommandRequest.SHOW -&gt; show();</span>
+<span class="nc" id="L126">                case CardCommandRequest.CREATE -&gt; create();</span>
+<span class="nc" id="L127">                case CardCommandRequest.MOVE -&gt; move();</span>
+<span class="nc" id="L128">                case CardCommandRequest.COMMENT -&gt; comment();</span>
+<span class="nc" id="L129">                case CardCommandRequest.ARCHIVE -&gt; archive();</span>
+<span class="nc" id="L130">                default -&gt; throw invalidRequest();</span>
+            };
+<span class="nc" id="L132">            return new CardCommandRequest(</span>
+<span class="nc" id="L133">                    Optional.ofNullable(board),</span>
+<span class="nc" id="L134">                    Optional.ofNullable(workflow).map(Path::of),</span>
+<span class="nc" id="L135">                    Optional.of(trustedConfigDir),</span>
+<span class="nc" id="L136">                    Optional.empty(),</span>
+                    json,
+                    action);
+        }
+
+        private CardCommandRequest.Operation list() {
+<span class="nc" id="L142">            keys(Set.of(&quot;list&quot;));</span>
+<span class="nc" id="L143">            return new CardCommandRequest.ListCards(Optional.ofNullable(arguments.get(&quot;list&quot;)));</span>
+        }
+
+        private CardCommandRequest.Operation show() {
+<span class="nc" id="L147">            keys(Set.of(&quot;card&quot;));</span>
+<span class="nc" id="L148">            return new CardCommandRequest.ShowCard(required(&quot;card&quot;));</span>
+        }
+
+        private CardCommandRequest.Operation create() {
+<span class="nc" id="L152">            keys(Set.of(&quot;title&quot;, &quot;description&quot;, &quot;list&quot;));</span>
+<span class="nc" id="L153">            return new CardCommandRequest.CreateCard(</span>
+<span class="nc" id="L154">                    required(&quot;title&quot;), arguments.getOrDefault(&quot;description&quot;, &quot;&quot;), required(&quot;list&quot;));</span>
+        }
+
+        private CardCommandRequest.Operation move() {
+<span class="nc" id="L158">            keys(Set.of(&quot;card&quot;, &quot;list&quot;));</span>
+<span class="nc" id="L159">            return new CardCommandRequest.MoveCard(required(&quot;card&quot;), required(&quot;list&quot;));</span>
+        }
+
+        private CardCommandRequest.Operation comment() {
+<span class="nc" id="L163">            keys(Set.of(&quot;card&quot;, &quot;text&quot;));</span>
+<span class="nc" id="L164">            return new CardCommandRequest.CommentOnCard(required(&quot;card&quot;), required(&quot;text&quot;));</span>
+        }
+
+        private CardCommandRequest.Operation archive() {
+<span class="nc" id="L168">            keys(Set.of(&quot;card&quot;, &quot;confirm_title&quot;));</span>
+<span class="nc" id="L169">            return new CardCommandRequest.ArchiveCard(required(&quot;card&quot;), required(&quot;confirm_title&quot;));</span>
+        }
+
+        private String required(String name) {
+<span class="nc" id="L173">            String value = arguments.get(name);</span>
+<span class="nc bnc" id="L174" title="All 4 branches missed.">            if (value == null || value.isBlank()) {</span>
+<span class="nc" id="L175">                throw invalidRequest();</span>
+            }
+<span class="nc" id="L177">            return value;</span>
+        }
+
+        private void keys(Set&lt;String&gt; accepted) {
+<span class="nc bnc" id="L181" title="All 2 branches missed.">            if (!accepted.containsAll(arguments.keySet())) {</span>
+<span class="nc" id="L182">                throw invalidRequest();</span>
+            }
+<span class="nc" id="L184">        }</span>
+    }
+
+<span class="nc" id="L187">    record Reply(</span>
+            int version,
+            int exitCode,
+            String output,
+            @Nullable String failureCode) {
+        static Reply failed(String code) {
+<span class="nc" id="L193">            return new Reply(VERSION, CliExitCodes.SETUP_FAILURE, &quot;&quot;, code);</span>
+        }
+    }
+
+<span class="nc" id="L197">    record Ready(int version, UUID generation, long pid) {}</span>
+
+    record Submission(UUID generation, long expiresAtEpochMillis, Request command) {
+<span class="nc" id="L200">        Submission {</span>
+<span class="nc bnc" id="L201" title="All 4 branches missed.">            if (generation == null || command == null) {</span>
+<span class="nc" id="L202">                throw invalidRequest();</span>
+            }
+<span class="nc" id="L204">        }</span>
+    }
+
+<span class="nc" id="L207">    private record OperationArguments(String name, Map&lt;String, String&gt; arguments) {}</span>
+
+    private static TrelloBoardSetupException invalidRequest() {
+<span class="nc" id="L210">        return new TrelloBoardSetupException(</span>
+                INVALID_REQUEST_CODE, &quot;cannot run card request: expected a supported card operation and its arguments&quot;);
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

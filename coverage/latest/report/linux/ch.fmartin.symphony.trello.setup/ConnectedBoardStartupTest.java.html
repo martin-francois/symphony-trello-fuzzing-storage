@@ -1,0 +1,229 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>ConnectedBoardStartupTest.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">ConnectedBoardStartupTest.java</span></div><h1>ConnectedBoardStartupTest.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+
+import ch.fmartin.symphony.trello.testsupport.BoundedWait;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.lang.management.ManagementFactory;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.time.Duration;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+<span class="nc" id="L32">final class ConnectedBoardStartupTest {</span>
+    @TempDir
+    Path temporary;
+
+    @Test
+    void concurrentStartCannotLaunchTheStoppedConnectionBeforeReplacementPublication() throws Exception {
+        // given
+<span class="nc" id="L39">        var fixture = new LocalWorkerManagerTestFixture(temporary);</span>
+<span class="nc" id="L40">        ConnectedBoard previous = fixture.connectedBoard(&quot;board-1&quot;, &quot;Queue&quot;);</span>
+<span class="nc" id="L41">        fixture.save(previous);</span>
+<span class="nc" id="L42">        fixture.stubHealthyStartedWorker(previous, 42);</span>
+<span class="nc" id="L43">        Path source = temporary.resolve(&quot;replacement.md&quot;);</span>
+<span class="nc" id="L44">        Files.copy(previous.workflowPath(), source);</span>
+<span class="nc" id="L45">        Path credentials = fixture.paths.configDir().resolve(&quot;new.env&quot;);</span>
+<span class="nc" id="L46">        fixture.writeEnv(credentials);</span>
+<span class="nc" id="L47">        var importer = new ManagedWorkflowImport(</span>
+                new WorkflowConfigEditor(),
+<span class="nc" id="L49">                Map.of(),</span>
+<span class="nc" id="L50">                ignored -&gt; new TrelloBoardSetup.BoardInfo(</span>
+<span class="nc" id="L51">                        previous.boardId(), previous.boardKey(), previous.boardName(), previous.boardUrl()));</span>
+<span class="nc" id="L52">        var importThread = new AtomicReference&lt;Thread&gt;();</span>
+<span class="nc" id="L53">        var startThread = new AtomicReference&lt;Thread&gt;();</span>
+<span class="nc" id="L54">        var startEntered = new CountDownLatch(1);</span>
+<span class="nc" id="L55">        try (var out = new PrintStream(OutputStream.nullOutputStream());</span>
+<span class="nc" id="L56">                var executor = Executors.newFixedThreadPool(2)) {</span>
+<span class="nc" id="L57">            var pause = new PausedStop(fixture, out, new CountDownLatch(1), new CountDownLatch(1));</span>
+<span class="nc" id="L58">            var importing = executor.submit(() -&gt; {</span>
+<span class="nc" id="L59">                importThread.set(Thread.currentThread());</span>
+<span class="nc" id="L60">                return importer.connect(fixture.paths, source, Optional.of(credentials), pause::stop, out);</span>
+            });
+            try {
+<span class="nc" id="L63">                assertThat(pause.stopped().await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L64">                        .as(&quot;replacement stops the old worker&quot;)</span>
+<span class="nc" id="L65">                        .isTrue();</span>
+
+                // when
+<span class="nc" id="L68">                var starting = executor.submit(() -&gt; {</span>
+<span class="nc" id="L69">                    startThread.set(Thread.currentThread());</span>
+<span class="nc" id="L70">                    startEntered.countDown();</span>
+<span class="nc" id="L71">                    return catchThrowable(</span>
+<span class="nc" id="L72">                            () -&gt; fixture.manager.start(fixture.paths, previous, previous.envPath(), out));</span>
+                });
+<span class="nc" id="L74">                assertThat(startEntered.await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L75">                        .as(&quot;the competing startup enters&quot;)</span>
+<span class="nc" id="L76">                        .isTrue();</span>
+<span class="nc" id="L77">                BoundedWait.until(</span>
+<span class="nc" id="L78">                        Duration.ofSeconds(5),</span>
+<span class="nc bnc" id="L79" title="All 4 branches missed.">                        () -&gt; starting.isDone() || waitsFor(startThread.get(), importThread.get()),</span>
+                        &quot;startup waits for replacement publication&quot;);
+
+                // then
+<span class="nc" id="L83">                assertThat(starting.isDone())</span>
+<span class="nc" id="L84">                        .as(&quot;startup cannot use the stopped connection before publication&quot;)</span>
+<span class="nc" id="L85">                        .isFalse();</span>
+<span class="nc" id="L86">                pause.publish().countDown();</span>
+<span class="nc" id="L87">                assertThat(importing.get(5, TimeUnit.SECONDS).envPath()).isEqualTo(credentials);</span>
+<span class="nc" id="L88">                assertThat(starting.get(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L89">                        .isInstanceOf(TrelloBoardSetupException.class)</span>
+<span class="nc" id="L90">                        .hasMessageContaining(&quot;connection changed&quot;);</span>
+<span class="nc" id="L91">                verify(fixture.platform, never()).start(any(), any(), any(), any(), any());</span>
+            } finally {
+<span class="nc" id="L93">                pause.publish().countDown();</span>
+            }
+        }
+<span class="nc" id="L96">    }</span>
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void startRecordsAnImportedWorkflowOnlyWhileItHoldsTheProcessLock(boolean selectByBoard) throws Exception {
+        // given
+<span class="nc" id="L102">        var fixture = new LocalWorkerManagerTestFixture(temporary);</span>
+<span class="nc" id="L103">        Path workflow = externalWorkflowWithMissingSecret(fixture, selectByBoard);</span>
+<span class="nc" id="L104">        var store = new ManagedProcessStore(Files.createDirectories(fixture.paths.stateHome()));</span>
+<span class="nc" id="L105">        var startThread = new AtomicReference&lt;Thread&gt;();</span>
+<span class="nc" id="L106">        try (var executor = Executors.newSingleThreadExecutor()) {</span>
+            Future&lt;Throwable&gt; starting;
+<span class="nc" id="L108">            try (var _ = ManagedFileLock.acquire(store.files(workflow).processLockFile())) {</span>
+<span class="nc" id="L109">                Thread lockOwner = Thread.currentThread();</span>
+
+                // when
+<span class="nc" id="L112">                starting = start(executor, startThread, fixture, workflow, selectByBoard);</span>
+<span class="nc" id="L113">                BoundedWait.until(</span>
+<span class="nc" id="L114">                        Duration.ofSeconds(5),</span>
+<span class="nc bnc" id="L115" title="All 4 branches missed.">                        () -&gt; starting.isDone() || waitsFor(startThread.get(), lockOwner),</span>
+                        &quot;startup waits for the process lock&quot;);
+
+                // then
+<span class="nc" id="L119">                assertThat(store.recordedWorkflowPaths())</span>
+<span class="nc" id="L120">                        .as(&quot;no record is written while another command holds the process lock&quot;)</span>
+<span class="nc" id="L121">                        .isEmpty();</span>
+            }
+<span class="nc" id="L123">            assertThat(starting.get(5, TimeUnit.SECONDS)).hasMessageContaining(&quot;secret_file_token=&quot;);</span>
+<span class="nc" id="L124">            assertThat(store.recordedWorkflowPaths()).containsExactly(workflow);</span>
+        }
+<span class="nc" id="L126">    }</span>
+
+    /// Other commands take the process lock while they hold the manifest lock. A start that waited
+    /// for the manifest lock with the process lock in hand would block them, and itself, forever.
+    @Test
+    void startReleasesTheProcessLockBeforeItWaitsForTheManifestLock() throws Exception {
+        // given
+<span class="nc" id="L133">        var fixture = new LocalWorkerManagerTestFixture(temporary);</span>
+<span class="nc" id="L134">        Path workflow = externalWorkflowWithMissingSecret(fixture, false);</span>
+<span class="nc" id="L135">        var store = new ManagedProcessStore(fixture.paths.stateHome());</span>
+<span class="nc" id="L136">        var startThread = new AtomicReference&lt;Thread&gt;();</span>
+<span class="nc" id="L137">        try (var executor = Executors.newSingleThreadExecutor()) {</span>
+            Future&lt;Throwable&gt; starting;
+<span class="nc" id="L139">            try (var _ = new ConnectedBoardRepository(fixture.paths.manifestPath()).lock()) {</span>
+<span class="nc" id="L140">                Thread lockOwner = Thread.currentThread();</span>
+
+                // when
+<span class="nc" id="L143">                starting = start(executor, startThread, fixture, workflow, false);</span>
+<span class="nc" id="L144">                BoundedWait.until(</span>
+<span class="nc" id="L145">                        Duration.ofSeconds(5),</span>
+<span class="nc bnc" id="L146" title="All 4 branches missed.">                        () -&gt; starting.isDone() || waitsFor(startThread.get(), lockOwner),</span>
+                        &quot;startup waits for the manifest lock&quot;);
+
+                // then
+<span class="nc" id="L150">                assertThat(store.recordedWorkflowPaths()).containsExactly(workflow);</span>
+<span class="nc" id="L151">                try (var channel = FileChannel.open(store.files(workflow).processLockFile(), StandardOpenOption.WRITE);</span>
+<span class="nc" id="L152">                        var processLock = channel.tryLock()) {</span>
+<span class="nc" id="L153">                    assertThat(processLock)</span>
+<span class="nc" id="L154">                            .as(&quot;the process lock is free while startup waits for the manifest lock&quot;)</span>
+<span class="nc" id="L155">                            .isNotNull();</span>
+                }
+            }
+<span class="nc" id="L158">            assertThat(starting.get(5, TimeUnit.SECONDS)).hasMessageContaining(&quot;secret_file_token=&quot;);</span>
+        }
+<span class="nc" id="L160">    }</span>
+
+    private static Future&lt;Throwable&gt; start(
+            ExecutorService executor,
+            AtomicReference&lt;Thread&gt; startThread,
+            LocalWorkerManagerTestFixture fixture,
+            Path workflow,
+            boolean selectByBoard) {
+        StartWorkerRequest request =
+<span class="nc bnc" id="L169" title="All 2 branches missed.">                selectByBoard ? fixture.startRequest(&quot;Queue&quot;) : fixture.startWorkflowRequest(workflow);</span>
+<span class="nc" id="L170">        return executor.submit(() -&gt; {</span>
+<span class="nc" id="L171">            startThread.set(Thread.currentThread());</span>
+<span class="nc" id="L172">            return catchThrowable(() -&gt; fixture.start(request));</span>
+        });
+    }
+
+    private Path externalWorkflowWithMissingSecret(LocalWorkerManagerTestFixture fixture, boolean connected)
+            throws Exception {
+<span class="nc" id="L178">        Files.createDirectories(fixture.paths.configDir());</span>
+<span class="nc" id="L179">        fixture.writeEnv(fixture.paths.defaultEnvPath());</span>
+<span class="nc" id="L180">        Path workflow = Files.writeString(temporary.resolve(&quot;WORKFLOW.external.md&quot;), &quot;&quot;&quot;</span>
+                ---
+                tracker:
+                  kind: trello
+                  board_id: board-1
+                  api_key: &quot;$TRELLO_API_KEY&quot;
+                  api_token: &quot;file:missing-token.txt&quot;
+                server:
+                  port: 18080
+                ---
+                Body
+                &quot;&quot;&quot;);
+<span class="nc bnc" id="L192" title="All 2 branches missed.">        if (connected) {</span>
+<span class="nc" id="L193">            fixture.save(ConnectedBoardBuilder.connectedBoard(workflow)</span>
+<span class="nc" id="L194">                    .withBoardId(&quot;board-1&quot;)</span>
+<span class="nc" id="L195">                    .withBoardKey(&quot;board-1&quot;)</span>
+<span class="nc" id="L196">                    .withBoardName(&quot;Queue&quot;)</span>
+<span class="nc" id="L197">                    .withBoardUrl(&quot;https://trello.com/b/board-1&quot;)</span>
+<span class="nc" id="L198">                    .withEnvPath(fixture.paths.defaultEnvPath())</span>
+<span class="nc" id="L199">                    .withWorkspaceRoot(fixture.paths.workspaceRoot())</span>
+<span class="nc" id="L200">                    .build());</span>
+        }
+<span class="nc" id="L202">        return workflow;</span>
+    }
+
+    private static boolean waitsFor(Thread waiting, Thread owner) {
+<span class="nc bnc" id="L206" title="All 2 branches missed.">        if (waiting == null) {</span>
+<span class="nc" id="L207">            return false;</span>
+        }
+<span class="nc" id="L209">        var info = ManagementFactory.getThreadMXBean().getThreadInfo(waiting.threadId());</span>
+<span class="nc bnc" id="L210" title="All 4 branches missed.">        return info != null &amp;&amp; info.getLockOwnerId() == owner.threadId();</span>
+    }
+
+<span class="nc" id="L213">    private record PausedStop(</span>
+            LocalWorkerManagerTestFixture fixture, PrintStream out, CountDownLatch stopped, CountDownLatch publish) {
+        void stop(ConnectedBoard board) throws IOException {
+<span class="nc" id="L216">            fixture.manager.stop(fixture.paths, board, out);</span>
+<span class="nc" id="L217">            stopped.countDown();</span>
+            try {
+<span class="nc bnc" id="L219" title="All 2 branches missed.">                if (!publish.await(15, TimeUnit.SECONDS)) {</span>
+<span class="nc" id="L220">                    throw new IOException(&quot;cannot resume import test: publication was not released&quot;);</span>
+                }
+<span class="nc" id="L222">            } catch (InterruptedException failure) {</span>
+<span class="nc" id="L223">                Thread.currentThread().interrupt();</span>
+<span class="nc" id="L224">                throw new IOException(&quot;cannot resume import test: publication wait was interrupted&quot;, failure);</span>
+<span class="nc" id="L225">            }</span>
+<span class="nc" id="L226">        }</span>
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

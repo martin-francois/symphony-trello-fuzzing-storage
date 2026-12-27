@@ -5,62 +5,100 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-<span class="nc" id="L11">final class AtomicFilesTest {</span>
+<span class="nc" id="L18">final class AtomicFilesTest {</span>
     @TempDir
     Path directory;
 
     @Test
     void temporaryFileSharesTheTargetFolderAndReplacementPreservesItsBytes() throws IOException {
         // given
-<span class="nc" id="L18">        Path target = Files.writeString(directory.resolve(&quot;workflow.md&quot;), &quot;original&quot;);</span>
-<span class="nc" id="L19">        Path temporary = AtomicFiles.siblingTemporaryFile(target);</span>
-<span class="nc" id="L20">        Files.writeString(temporary, &quot;replacement&quot;);</span>
+<span class="nc" id="L25">        Path target = Files.writeString(directory.resolve(&quot;workflow.md&quot;), &quot;original&quot;);</span>
+<span class="nc" id="L26">        Path temporary = AtomicFiles.siblingTemporaryFile(target);</span>
+<span class="nc" id="L27">        Files.writeString(temporary, &quot;replacement&quot;);</span>
 
         // when
-<span class="nc" id="L23">        AtomicFiles.replace(temporary, target);</span>
+<span class="nc" id="L30">        AtomicFiles.replace(temporary, target);</span>
 
         // then
-<span class="nc" id="L26">        assertThat(temporary).hasParentRaw(target.getParent());</span>
-<span class="nc" id="L27">        assertThat(target).hasContent(&quot;replacement&quot;);</span>
-<span class="nc" id="L28">        assertThat(temporary).doesNotExist();</span>
-<span class="nc" id="L29">    }</span>
+<span class="nc" id="L33">        assertThat(temporary).hasParentRaw(target.getParent());</span>
+<span class="nc" id="L34">        assertThat(target).hasContent(&quot;replacement&quot;);</span>
+<span class="nc" id="L35">        assertThat(temporary).doesNotExist();</span>
+<span class="nc" id="L36">    }</span>
+
+    @Test
+    void overlappingReplacementsOfOneFileAllSucceed() throws Exception {
+        // given
+<span class="nc" id="L41">        int writers = 4;</span>
+<span class="nc" id="L42">        Path target = Files.writeString(directory.resolve(&quot;installation.json&quot;), &quot;original&quot;);</span>
+<span class="nc" id="L43">        var together = new CyclicBarrier(writers);</span>
+<span class="nc" id="L44">        Callable&lt;Path&gt; replaceRepeatedly = () -&gt; {</span>
+<span class="nc" id="L45">            together.await(30, TimeUnit.SECONDS);</span>
+<span class="nc bnc" id="L46" title="All 2 branches missed.">            for (int round = 0; round &lt; 50; round++) {</span>
+<span class="nc" id="L47">                Path temporary = AtomicFiles.siblingTemporaryFile(target);</span>
+<span class="nc" id="L48">                Files.writeString(temporary, &quot;replacement&quot;);</span>
+<span class="nc" id="L49">                AtomicFiles.replace(temporary, target);</span>
+            }
+<span class="nc" id="L51">            return target;</span>
+        };
+
+        // when
+        List&lt;Future&lt;Path&gt;&gt; replacements;
+<span class="nc" id="L56">        try (var executor = Executors.newFixedThreadPool(writers)) {</span>
+<span class="nc" id="L57">            replacements = executor.invokeAll(Collections.nCopies(writers, replaceRepeatedly));</span>
+        }
+
+        // then
+<span class="nc" id="L61">        assertThat(replacements)</span>
+<span class="nc" id="L62">                .as(&quot;no replacement fails because another one touches the file&quot;)</span>
+<span class="nc" id="L63">                .extracting(Future::state)</span>
+<span class="nc" id="L64">                .containsOnly(Future.State.SUCCESS);</span>
+<span class="nc" id="L65">        assertThat(directory).isDirectoryNotContaining(&quot;glob:**.tmp&quot;);</span>
+<span class="nc" id="L66">        assertThat(target).hasContent(&quot;replacement&quot;);</span>
+<span class="nc" id="L67">    }</span>
 
     @Test
     void cleanupRemovesOnlyTheTemporaryFileAndAcceptsAnAbsentFile() throws IOException {
         // given
-<span class="nc" id="L34">        Path target = Files.writeString(directory.resolve(&quot;workflow.md&quot;), &quot;original&quot;);</span>
-<span class="nc" id="L35">        Path temporary = AtomicFiles.siblingTemporaryFile(target);</span>
+<span class="nc" id="L72">        Path target = Files.writeString(directory.resolve(&quot;workflow.md&quot;), &quot;original&quot;);</span>
+<span class="nc" id="L73">        Path temporary = AtomicFiles.siblingTemporaryFile(target);</span>
 
         // when
-<span class="nc" id="L38">        boolean deleted = AtomicFiles.deleteQuietly(temporary);</span>
-<span class="nc" id="L39">        boolean alreadyAbsent = AtomicFiles.deleteQuietly(temporary);</span>
+<span class="nc" id="L76">        boolean deleted = AtomicFiles.deleteQuietly(temporary);</span>
+<span class="nc" id="L77">        boolean alreadyAbsent = AtomicFiles.deleteQuietly(temporary);</span>
 
         // then
-<span class="nc" id="L42">        assertThat(deleted).as(&quot;the temporary file existed and was deleted&quot;).isTrue();</span>
-<span class="nc" id="L43">        assertThat(alreadyAbsent).as(&quot;the second cleanup has no file to delete&quot;).isFalse();</span>
-<span class="nc" id="L44">        assertThat(AtomicFiles.deleteQuietly(null))</span>
-<span class="nc" id="L45">                .as(&quot;no temporary file was allocated&quot;)</span>
-<span class="nc" id="L46">                .isFalse();</span>
-<span class="nc" id="L47">        assertThat(target).hasContent(&quot;original&quot;);</span>
-<span class="nc" id="L48">    }</span>
+<span class="nc" id="L80">        assertThat(deleted).as(&quot;the temporary file existed and was deleted&quot;).isTrue();</span>
+<span class="nc" id="L81">        assertThat(alreadyAbsent).as(&quot;the second cleanup has no file to delete&quot;).isFalse();</span>
+<span class="nc" id="L82">        assertThat(AtomicFiles.deleteQuietly(null))</span>
+<span class="nc" id="L83">                .as(&quot;no temporary file was allocated&quot;)</span>
+<span class="nc" id="L84">                .isFalse();</span>
+<span class="nc" id="L85">        assertThat(target).hasContent(&quot;original&quot;);</span>
+<span class="nc" id="L86">    }</span>
 
     @Test
     void cleanupFailureLeavesTheOriginalOperationResultAvailable() throws IOException {
         // given
-<span class="nc" id="L53">        Path nonemptyDirectory = Files.createDirectory(directory.resolve(&quot;nonempty&quot;));</span>
-<span class="nc" id="L54">        Path child = Files.writeString(nonemptyDirectory.resolve(&quot;keep.txt&quot;), &quot;keep&quot;);</span>
+<span class="nc" id="L91">        Path nonemptyDirectory = Files.createDirectory(directory.resolve(&quot;nonempty&quot;));</span>
+<span class="nc" id="L92">        Path child = Files.writeString(nonemptyDirectory.resolve(&quot;keep.txt&quot;), &quot;keep&quot;);</span>
 
         // when
-<span class="nc" id="L57">        boolean deleted = AtomicFiles.deleteQuietly(nonemptyDirectory);</span>
+<span class="nc" id="L95">        boolean deleted = AtomicFiles.deleteQuietly(nonemptyDirectory);</span>
 
         // then
-<span class="nc" id="L60">        assertThat(deleted)</span>
-<span class="nc" id="L61">                .as(&quot;a nonempty directory cannot be deleted as a temporary file&quot;)</span>
-<span class="nc" id="L62">                .isFalse();</span>
-<span class="nc" id="L63">        assertThat(child).hasContent(&quot;keep&quot;);</span>
-<span class="nc" id="L64">    }</span>
+<span class="nc" id="L98">        assertThat(deleted)</span>
+<span class="nc" id="L99">                .as(&quot;a nonempty directory cannot be deleted as a temporary file&quot;)</span>
+<span class="nc" id="L100">                .isFalse();</span>
+<span class="nc" id="L101">        assertThat(child).hasContent(&quot;keep&quot;);</span>
+<span class="nc" id="L102">    }</span>
 }
 </pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

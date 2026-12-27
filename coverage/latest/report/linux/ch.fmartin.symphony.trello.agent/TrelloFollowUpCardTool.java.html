@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>TrelloFollowUpCardTool.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.agent</a> &gt; <span class="el_source">TrelloFollowUpCardTool.java</span></div><h1>TrelloFollowUpCardTool.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.agent;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 
 import ch.fmartin.symphony.trello.config.EffectiveConfig;
 import ch.fmartin.symphony.trello.config.FollowUpRelationship;
@@ -17,6 +18,7 @@ import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -24,6 +26,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.JsonNode;
 
@@ -44,35 +47,40 @@ final class TrelloFollowUpCardTool {
     static final int MAX_DESCRIPTION_CODE_POINTS = TrelloCardText.MAX_DESCRIPTION_CODE_POINTS;
     static final int MAX_ACCEPTANCE_CRITERIA = 10;
     static final int MAX_ACCEPTANCE_CRITERION_CODE_POINTS = 300;
-<span class="fc" id="L47">    static final Duration RATE_WINDOW = Duration.ofHours(1);</span>
+<span class="fc" id="L50">    static final Duration RATE_WINDOW = Duration.ofHours(1);</span>
     // Trello's POST /labels needs a color; sky is neutral and differs from the default priority colors.
     static final String NEW_LABEL_COLOR = &quot;sky&quot;;
     static final String STATUS_CREATED = &quot;follow_up_card_created&quot;;
     static final String STATUS_EXISTS = &quot;follow_up_card_exists&quot;;
+    static final String STATUS_ARCHIVED = &quot;follow_up_card_archived&quot;;
+    // The limit counts cards; a lookup that Trello rate-limits is retried like any other read. ADR 0123 records why the
+    // number is bounded and why this value.
+    static final int MAX_ARCHIVED_CARD_LOOKUPS = 10;
     // Card roles named in prerequisite checklist conflict messages.
     static final String CURRENT_CARD_ROLE = &quot;current card&quot;;
     static final String FOLLOW_UP_CARD_ROLE = &quot;follow-up card&quot;;
-<span class="fc" id="L55">    private static final Set&lt;String&gt; ARGUMENT_NAMES =</span>
-<span class="fc" id="L56">            Set.of(&quot;title&quot;, &quot;description&quot;, &quot;acceptance_criteria&quot;, &quot;relationship&quot;);</span>
+    private static final String UNKNOWN_RELATIONSHIP = &quot;unknown&quot;;
+<span class="fc" id="L63">    private static final Set&lt;String&gt; ARGUMENT_NAMES =</span>
+<span class="fc" id="L64">            Set.of(&quot;title&quot;, &quot;description&quot;, &quot;acceptance_criteria&quot;, &quot;relationship&quot;);</span>
 
     private final TrelloClient trello;
     private final Clock clock;
     // Creation times, oldest first: the hourly window drops entries from the front as they expire.
-<span class="fc" id="L61">    private final Deque&lt;Instant&gt; recentCreations = new ArrayDeque&lt;&gt;();</span>
+<span class="fc" id="L69">    private final Deque&lt;Instant&gt; recentCreations = new ArrayDeque&lt;&gt;();</span>
     // One lock for the whole process: the duplicate check, the limits, and the create must not
     // interleave between two sessions, and follow-up creation is rare enough to serialize.
-<span class="fc" id="L64">    private final Object creationLock = new Object();</span>
+<span class="fc" id="L72">    private final Object creationLock = new Object();</span>
 
-<span class="fc" id="L66">    TrelloFollowUpCardTool(TrelloClient trello, Clock clock) {</span>
-<span class="fc" id="L67">        this.trello = trello;</span>
-<span class="fc" id="L68">        this.clock = clock;</span>
-<span class="fc" id="L69">    }</span>
+<span class="fc" id="L74">    TrelloFollowUpCardTool(TrelloClient trello, Clock clock) {</span>
+<span class="fc" id="L75">        this.trello = trello;</span>
+<span class="fc" id="L76">        this.clock = clock;</span>
+<span class="fc" id="L77">    }</span>
 
     /// Links are part of every follow-up, so the tool is offered only when it can attach them.
     static boolean advertised(EffectiveConfig config) {
-<span class="nc bnc" id="L73" title="All 2 branches missed.">        return config.trelloTools().followUpCards().enabled()</span>
-<span class="nc bnc" id="L74" title="All 2 branches missed.">                &amp;&amp; config.trelloTools().allowUrlAttachments()</span>
-<span class="nc bnc" id="L75" title="All 2 branches missed.">                &amp;&amp; config.trelloTools().allowComments();</span>
+<span class="nc bnc" id="L81" title="All 2 branches missed.">        return config.trelloTools().followUpCards().enabled()</span>
+<span class="nc bnc" id="L82" title="All 2 branches missed.">                &amp;&amp; config.trelloTools().allowUrlAttachments()</span>
+<span class="nc bnc" id="L83" title="All 2 branches missed.">                &amp;&amp; config.trelloTools().allowComments();</span>
     }
 
     Outcome handle(
@@ -80,316 +88,400 @@ final class TrelloFollowUpCardTool {
             Card card,
             JsonNode arguments,
             Function&lt;String, Optional&lt;TrelloClient.BoardList&gt;&gt; allowedMoveTarget) {
-<span class="nc" id="L83">        EffectiveConfig.FollowUpCardsConfig policy = config.trelloTools().followUpCards();</span>
-<span class="nc bnc" id="L84" title="All 2 branches missed.">        if (!policy.enabled()) {</span>
-<span class="nc" id="L85">            return Outcome.failure(</span>
+<span class="nc" id="L91">        EffectiveConfig.FollowUpCardsConfig policy = config.trelloTools().followUpCards();</span>
+<span class="nc bnc" id="L92" title="All 2 branches missed.">        if (!policy.enabled()) {</span>
+<span class="nc" id="L93">            return Outcome.failure(</span>
                     &quot;trello_follow_up_cards_disabled&quot;,
                     &quot;Follow-up cards are disabled by trello_tools.follow_up_cards.enabled.&quot;);
         }
-<span class="nc bnc" id="L89" title="All 2 branches missed.">        if (!config.trelloTools().allowUrlAttachments()) {</span>
-<span class="nc" id="L90">            return Outcome.failure(</span>
+<span class="nc bnc" id="L97" title="All 2 branches missed.">        if (!config.trelloTools().allowUrlAttachments()) {</span>
+<span class="nc" id="L98">            return Outcome.failure(</span>
                     &quot;trello_url_attachments_disabled&quot;,
                     &quot;Follow-up cards link both cards with URL attachments, which trello_tools.allow_url_attachments disables.&quot;);
         }
-<span class="nc bnc" id="L94" title="All 2 branches missed.">        if (!config.trelloTools().allowComments()) {</span>
-<span class="nc" id="L95">            return Outcome.failure(</span>
+<span class="nc bnc" id="L102" title="All 2 branches missed.">        if (!config.trelloTools().allowComments()) {</span>
+<span class="nc" id="L103">            return Outcome.failure(</span>
                     &quot;trello_comments_disabled&quot;,
                     &quot;Follow-up cards need trello_tools.allow_comments to record the managed workpad section.&quot;);
         }
         Request request;
         try {
-<span class="nc" id="L101">            request = Request.parse(arguments);</span>
-<span class="nc" id="L102">        } catch (IllegalArgumentException e) {</span>
-<span class="nc" id="L103">            return Outcome.failure(&quot;invalid_follow_up_card&quot;, e.getMessage());</span>
-<span class="nc" id="L104">        }</span>
-<span class="nc bnc" id="L105" title="All 2 branches missed.">        if (!FollowUpCardMetadata.validShortLink(card.shortLink())) {</span>
-<span class="nc" id="L106">            return Outcome.failure(</span>
+<span class="nc" id="L109">            request = Request.parse(arguments);</span>
+<span class="nc" id="L110">        } catch (IllegalArgumentException e) {</span>
+<span class="nc" id="L111">            return Outcome.failure(&quot;invalid_follow_up_card&quot;, e.getMessage());</span>
+<span class="nc" id="L112">        }</span>
+<span class="nc bnc" id="L113" title="All 2 branches missed.">        if (!FollowUpCardMetadata.validShortLink(card.shortLink())) {</span>
+<span class="nc" id="L114">            return Outcome.failure(</span>
                     &quot;trello_follow_up_missing_card_link&quot;, &quot;The current Trello card has no usable short link.&quot;);
         }
-<span class="nc bnc" id="L109" title="All 2 branches missed.">        if (request.relationship().prerequisiteSide() != FollowUpRelationship.PrerequisiteSide.NONE</span>
-<span class="nc bnc" id="L110" title="All 2 branches missed.">                &amp;&amp; !config.trelloTools().allowChecklists()) {</span>
-<span class="nc" id="L111">            return Outcome.failure(</span>
+<span class="nc bnc" id="L117" title="All 2 branches missed.">        if (request.relationship().prerequisiteSide() != FollowUpRelationship.PrerequisiteSide.NONE</span>
+<span class="nc bnc" id="L118" title="All 2 branches missed.">                &amp;&amp; !config.trelloTools().allowChecklists()) {</span>
+<span class="nc" id="L119">            return Outcome.failure(</span>
                     &quot;trello_checklists_disabled&quot;,
                     &quot;Prerequisite follow-ups use the Must finish first checklist, which trello_tools.allow_checklists disables.&quot;);
         }
 
-<span class="nc" id="L116">        synchronized (creationLock) {</span>
-<span class="nc" id="L117">            List&lt;TrelloClient.BoardList&gt; openLists = TrelloCardWrites.openLists(trello.fetchBoardLists(config));</span>
-<span class="nc" id="L118">            Checked&lt;TrelloClient.BoardList&gt; destination = destinationList(config, policy, openLists);</span>
-<span class="nc" id="L119">            Checked&lt;Optional&lt;TrelloClient.BoardList&gt;&gt; blockedTarget =</span>
-<span class="nc" id="L120">                    blockedTarget(config, policy, request.relationship(), allowedMoveTarget);</span>
-<span class="nc" id="L121">            return destination</span>
-<span class="nc" id="L122">                    .failure()</span>
-<span class="nc" id="L123">                    .or(blockedTarget::failure)</span>
-<span class="nc" id="L124">                    .orElseGet(() -&gt; createOrRepair(new Plan(</span>
-<span class="nc" id="L125">                            config, policy, card, request, destination.value(), blockedTarget.value(), openLists)));</span>
+<span class="nc" id="L124">        synchronized (creationLock) {</span>
+<span class="nc" id="L125">            List&lt;TrelloClient.BoardList&gt; boardLists = trello.fetchBoardLists(config);</span>
+<span class="nc" id="L126">            List&lt;TrelloClient.BoardList&gt; openLists = TrelloCardWrites.openLists(boardLists);</span>
+<span class="nc" id="L127">            Checked&lt;TrelloClient.BoardList&gt; destination = destinationList(config, policy, openLists);</span>
+<span class="nc" id="L128">            Checked&lt;Optional&lt;TrelloClient.BoardList&gt;&gt; blockedTarget =</span>
+<span class="nc" id="L129">                    blockedTarget(config, policy, request.relationship(), allowedMoveTarget);</span>
+<span class="nc" id="L130">            return destination</span>
+<span class="nc" id="L131">                    .failure()</span>
+<span class="nc" id="L132">                    .or(blockedTarget::failure)</span>
+<span class="nc" id="L133">                    .orElseGet(() -&gt; createOrRepair(new Plan(</span>
+<span class="nc" id="L134">                            config, policy, card, request, destination.value(), blockedTarget.value(), boardLists)));</span>
         }
     }
 
     private Outcome createOrRepair(Plan plan) {
-<span class="nc" id="L130">        List&lt;TrelloClient.BoardCard&gt; boardCards = trello.fetchOpenBoardCards(plan.config());</span>
-<span class="nc" id="L131">        List&lt;ExistingFollowUp&gt; existing =</span>
-<span class="nc" id="L132">                existingFollowUps(boardCards, plan.card().shortLink());</span>
-<span class="nc" id="L133">        String normalizedTitle = StateNames.normalize(plan.request().title());</span>
-<span class="nc" id="L134">        return existing.stream()</span>
-<span class="nc" id="L135">                .filter(followUp -&gt; StateNames.normalize(followUp.card().name()).equals(normalizedTitle))</span>
-<span class="nc" id="L136">                .findAny()</span>
-<span class="nc" id="L137">                .map(followUp -&gt; repair(plan, followUp))</span>
-<span class="nc" id="L138">                .orElseGet(() -&gt; linkedCardWithTitle(plan, boardCards, normalizedTitle)</span>
-<span class="nc" id="L139">                        .map(candidate -&gt; plainReferenceResult(plan, candidate))</span>
-<span class="nc" id="L140">                        .orElseGet(() -&gt; sourcePrerequisiteConflict(plan).orElseGet(() -&gt; create(plan, existing))));</span>
+<span class="nc" id="L139">        List&lt;TrelloClient.BoardCard&gt; boardCards = trello.fetchOpenBoardCards(plan.config());</span>
+<span class="nc" id="L140">        List&lt;ExistingFollowUp&gt; existing =</span>
+<span class="nc" id="L141">                existingFollowUps(boardCards, plan.card().shortLink());</span>
+<span class="nc" id="L142">        String normalizedTitle = StateNames.normalize(plan.request().title());</span>
+<span class="nc" id="L143">        return existing.stream()</span>
+<span class="nc" id="L144">                .filter(followUp -&gt; StateNames.normalize(followUp.card().name()).equals(normalizedTitle))</span>
+<span class="nc" id="L145">                .findAny()</span>
+<span class="nc" id="L146">                .map(followUp -&gt; repair(plan, followUp))</span>
+<span class="nc" id="L147">                .orElseGet(() -&gt; reportLinkedCardOrCreate(plan, boardCards, existing, normalizedTitle));</span>
+    }
+
+    /// Handles a title that no open follow-up of the current card records in its footer.
+    private Outcome reportLinkedCardOrCreate(
+            Plan plan,
+            List&lt;TrelloClient.BoardCard&gt; openCards,
+            List&lt;ExistingFollowUp&gt; existing,
+            String normalizedTitle) {
+<span class="nc" id="L156">        List&lt;TrelloClient.LinkAttachment&gt; sourceLinks =</span>
+<span class="nc" id="L157">                trello.fetchLinkAttachments(plan.config(), plan.card().id());</span>
+<span class="nc" id="L158">        return linkedCardWithTitle(plan, openCards, sourceLinks, normalizedTitle)</span>
+<span class="nc" id="L159">                .map(candidate -&gt; plainReferenceResult(plan, candidate))</span>
+<span class="nc" id="L160">                .or(() -&gt; archivedCardWithTitle(plan, openCards, sourceLinks, normalizedTitle)</span>
+<span class="nc" id="L161">                        .map(archived -&gt; archivedResult(plan, archived)))</span>
+<span class="nc" id="L162">                .or(() -&gt; sourcePrerequisiteConflict(plan))</span>
+<span class="nc" id="L163">                .orElseGet(() -&gt; create(plan, existing));</span>
     }
 
     private Outcome repair(Plan plan, ExistingFollowUp followUp) {
-<span class="nc" id="L144">        FollowUpRelationship recorded = followUp.metadata().relationship();</span>
-<span class="nc bnc" id="L145" title="All 2 branches missed.">        if (recorded != plan.request().relationship()) {</span>
-<span class="nc" id="L146">            return Outcome.failure(</span>
+<span class="nc" id="L167">        FollowUpRelationship recorded = followUp.metadata().relationship();</span>
+<span class="nc bnc" id="L168" title="All 2 branches missed.">        if (recorded != plan.request().relationship()) {</span>
+<span class="nc" id="L169">            return Outcome.failure(</span>
                     &quot;trello_follow_up_relationship_conflict&quot;,
                     &quot;A follow-up card with this title already exists for the current card with relationship &quot;
-<span class="nc" id="L149">                            + recorded.value() + &quot;.&quot;);</span>
+<span class="nc" id="L172">                            + recorded.value() + &quot;.&quot;);</span>
         }
-<span class="nc" id="L151">        boolean followUpReceivesItem =</span>
-<span class="nc bnc" id="L152" title="All 2 branches missed.">                recorded.prerequisiteSide() == FollowUpRelationship.PrerequisiteSide.FOLLOW_UP_CARD;</span>
-<span class="nc" id="L153">        return sourcePrerequisiteConflict(plan)</span>
-<span class="nc" id="L154">                .or(() -&gt; prerequisiteConflict(</span>
-<span class="nc" id="L155">                        plan.config(), followUp.card().id(), FOLLOW_UP_CARD_ROLE, followUpReceivesItem))</span>
-<span class="nc" id="L156">                .orElseGet(() -&gt; relabelAndLink(plan, followUp));</span>
+<span class="nc" id="L174">        boolean followUpReceivesItem =</span>
+<span class="nc bnc" id="L175" title="All 2 branches missed.">                recorded.prerequisiteSide() == FollowUpRelationship.PrerequisiteSide.FOLLOW_UP_CARD;</span>
+<span class="nc" id="L176">        return sourcePrerequisiteConflict(plan)</span>
+<span class="nc" id="L177">                .or(() -&gt; prerequisiteConflict(</span>
+<span class="nc" id="L178">                        plan.config(), followUp.card().id(), FOLLOW_UP_CARD_ROLE, followUpReceivesItem))</span>
+<span class="nc" id="L179">                .orElseGet(() -&gt; relabelAndLink(plan, followUp));</span>
     }
 
     private Outcome relabelAndLink(Plan plan, ExistingFollowUp followUp) {
-<span class="nc bnc" id="L160" title="All 2 branches missed.">        for (String labelId : labelIds(plan.config(), plan.labelNames())) {</span>
-<span class="nc bnc" id="L161" title="All 2 branches missed.">            if (!followUp.card().labelIds().contains(labelId)) {</span>
-<span class="nc" id="L162">                trello.addLabelToCard(plan.config(), followUp.card().id(), labelId);</span>
+<span class="nc bnc" id="L183" title="All 2 branches missed.">        for (String labelId : labelIds(plan.config(), plan.labelNames())) {</span>
+<span class="nc bnc" id="L184" title="All 2 branches missed.">            if (!followUp.card().labelIds().contains(labelId)) {</span>
+<span class="nc" id="L185">                trello.addLabelToCard(plan.config(), followUp.card().id(), labelId);</span>
             }
-<span class="nc" id="L164">        }</span>
-<span class="nc" id="L165">        return linkAndRelate(</span>
-<span class="nc" id="L166">                plan, new FollowUpRef(followUp.card().id(), followUp.card().shortLink()), STATUS_EXISTS);</span>
+<span class="nc" id="L187">        }</span>
+<span class="nc" id="L188">        return linkAndRelate(</span>
+<span class="nc" id="L189">                plan, new FollowUpRef(followUp.card().id(), followUp.card().shortLink()), STATUS_EXISTS);</span>
     }
 
     private Outcome create(Plan plan, List&lt;ExistingFollowUp&gt; existing) {
-<span class="nc" id="L170">        long unfinished = existing.stream()</span>
-<span class="nc" id="L171">                .filter(followUp -&gt; unfinished(plan, followUp.card()))</span>
-<span class="nc" id="L172">                .count();</span>
-<span class="nc bnc" id="L173" title="All 2 branches missed.">        if (unfinished &gt;= plan.policy().maxCardsPerSourceCard()) {</span>
-<span class="nc" id="L174">            return Outcome.failure(</span>
+<span class="nc" id="L193">        long unfinished = existing.stream()</span>
+<span class="nc" id="L194">                .filter(followUp -&gt; unfinished(plan, followUp.card()))</span>
+<span class="nc" id="L195">                .count();</span>
+<span class="nc bnc" id="L196" title="All 2 branches missed.">        if (unfinished &gt;= plan.policy().maxCardsPerSourceCard()) {</span>
+<span class="nc" id="L197">            return Outcome.failure(</span>
                     &quot;trello_follow_up_limit_reached&quot;,
                     &quot;The current card already has &quot; + unfinished
                             + &quot; unfinished follow-up cards, the limit set by trello_tools.follow_up_cards.max_cards_per_source_card.&quot;);
         }
-<span class="nc" id="L179">        Instant now = clock.instant();</span>
-<span class="nc" id="L180">        pruneRateWindow(now);</span>
-<span class="nc bnc" id="L181" title="All 2 branches missed.">        if (recentCreations.size() &gt;= plan.policy().maxCardsPerHour()) {</span>
-<span class="nc" id="L182">            return Outcome.failure(</span>
+<span class="nc" id="L202">        Instant now = clock.instant();</span>
+<span class="nc" id="L203">        pruneRateWindow(now);</span>
+<span class="nc bnc" id="L204" title="All 2 branches missed.">        if (recentCreations.size() &gt;= plan.policy().maxCardsPerHour()) {</span>
+<span class="nc" id="L205">            return Outcome.failure(</span>
                     &quot;trello_follow_up_rate_limited&quot;,
-<span class="nc" id="L184">                    &quot;Symphony created &quot; + recentCreations.size()</span>
+<span class="nc" id="L207">                    &quot;Symphony created &quot; + recentCreations.size()</span>
                             + &quot; follow-up cards in the last hour, the limit set by trello_tools.follow_up_cards.max_cards_per_hour.&quot;);
         }
-<span class="nc" id="L187">        List&lt;String&gt; labelIds = labelIds(plan.config(), plan.labelNames());</span>
-<span class="nc" id="L188">        var metadata =</span>
-<span class="nc" id="L189">                new FollowUpCardMetadata(plan.card().shortLink(), plan.request().relationship());</span>
-<span class="nc" id="L190">        TrelloClient.CreatedCard created = trello.createCard(</span>
-<span class="nc" id="L191">                plan.config(),</span>
-<span class="nc" id="L192">                plan.destination().id(),</span>
-<span class="nc" id="L193">                plan.request().title(),</span>
-<span class="nc" id="L194">                metadata.appendTo(plan.request().descriptionBody()),</span>
+<span class="nc" id="L210">        List&lt;String&gt; labelIds = labelIds(plan.config(), plan.labelNames());</span>
+<span class="nc" id="L211">        var metadata =</span>
+<span class="nc" id="L212">                new FollowUpCardMetadata(plan.card().shortLink(), plan.request().relationship());</span>
+<span class="nc" id="L213">        TrelloClient.CreatedCard created = trello.createCard(</span>
+<span class="nc" id="L214">                plan.config(),</span>
+<span class="nc" id="L215">                plan.destination().id(),</span>
+<span class="nc" id="L216">                plan.request().title(),</span>
+<span class="nc" id="L217">                metadata.appendTo(plan.request().descriptionBody()),</span>
                 labelIds);
-<span class="nc" id="L196">        recentCreations.addLast(now);</span>
-<span class="nc" id="L197">        return linkAndRelate(plan, new FollowUpRef(created.id(), created.shortLink()), STATUS_CREATED);</span>
+<span class="nc" id="L219">        recentCreations.addLast(now);</span>
+<span class="nc" id="L220">        return linkAndRelate(plan, new FollowUpRef(created.id(), created.shortLink()), STATUS_CREATED);</span>
     }
 
     /// A follow-up in a terminal list is finished and no longer counts toward the per-card limit;
     /// a card in an archived list is effectively archived and does not count either.
     private static boolean unfinished(Plan plan, TrelloClient.BoardCard followUp) {
-<span class="nc" id="L203">        return plan.openLists().stream()</span>
-<span class="nc" id="L204">                .anyMatch(list -&gt;</span>
-<span class="nc bnc" id="L205" title="All 4 branches missed.">                        list.id().equals(followUp.listId()) &amp;&amp; !TrelloClient.isTerminalList(plan.config(), list));</span>
+<span class="nc" id="L226">        return TrelloCardWrites.openLists(plan.boardLists()).stream()</span>
+<span class="nc" id="L227">                .anyMatch(list -&gt;</span>
+<span class="nc bnc" id="L228" title="All 4 branches missed.">                        list.id().equals(followUp.listId()) &amp;&amp; !TrelloClient.isTerminalList(plan.config(), list));</span>
     }
 
     private Outcome linkAndRelate(Plan plan, FollowUpRef followUp, String status) {
-<span class="nc" id="L209">        EffectiveConfig config = plan.config();</span>
-<span class="nc" id="L210">        Card card = plan.card();</span>
-<span class="nc" id="L211">        FollowUpRelationship relationship = plan.request().relationship();</span>
-<span class="nc" id="L212">        String followUpUrl = FollowUpCardMetadata.cardUrl(followUp.shortLink());</span>
-<span class="nc" id="L213">        String sourceUrl = FollowUpCardMetadata.cardUrl(card.shortLink());</span>
-<span class="nc" id="L214">        ensureCardLink(config, followUp.id(), sourceUrl, SOURCE_ATTACHMENT_PREFIX + oneLine(card.title()));</span>
-<span class="nc" id="L215">        ensureCardLink(</span>
+<span class="nc" id="L232">        EffectiveConfig config = plan.config();</span>
+<span class="nc" id="L233">        Card card = plan.card();</span>
+<span class="nc" id="L234">        FollowUpRelationship relationship = plan.request().relationship();</span>
+<span class="nc" id="L235">        String followUpUrl = FollowUpCardMetadata.cardUrl(followUp.shortLink());</span>
+<span class="nc" id="L236">        String sourceUrl = FollowUpCardMetadata.cardUrl(card.shortLink());</span>
+<span class="nc" id="L237">        ensureCardLink(config, followUp.id(), sourceUrl, sourceAttachmentName(card));</span>
+<span class="nc" id="L238">        ensureCardLink(</span>
                 config,
-<span class="nc" id="L217">                card.id(),</span>
+<span class="nc" id="L240">                card.id(),</span>
                 followUpUrl,
-<span class="nc" id="L219">                FOLLOW_UP_ATTACHMENT_PREFIX + plan.request().title());</span>
-<span class="nc bnc" id="L220" title="All 3 branches missed.">        Optional&lt;TrelloClient.BoardList&gt; movedTo = switch (relationship.prerequisiteSide()) {</span>
+<span class="nc" id="L242">                followUpAttachmentName(plan.request().title()));</span>
+<span class="nc bnc" id="L243" title="All 3 branches missed.">        Optional&lt;TrelloClient.BoardList&gt; movedTo = switch (relationship.prerequisiteSide()) {</span>
             case FOLLOW_UP_CARD -&gt; {
-<span class="nc" id="L222">                trello.addChecklistItemIfMissing(config, followUp.id(), PREREQUISITE_CHECKLIST_NAME, sourceUrl);</span>
-<span class="nc" id="L223">                yield Optional.empty();</span>
+<span class="nc" id="L245">                trello.addChecklistItemIfMissing(config, followUp.id(), PREREQUISITE_CHECKLIST_NAME, sourceUrl);</span>
+<span class="nc" id="L246">                yield Optional.empty();</span>
             }
-<span class="nc" id="L225">            case SOURCE_CARD -&gt; recordCurrentCardPrerequisite(plan, followUpUrl);</span>
+<span class="nc" id="L248">            case SOURCE_CARD -&gt; recordCurrentCardPrerequisite(plan, followUpUrl);</span>
             // A related follow-up has no required order, so it gets no prerequisite checklist.
-<span class="nc" id="L227">            case NONE -&gt; Optional.empty();</span>
+<span class="nc" id="L250">            case NONE -&gt; Optional.empty();</span>
         };
         // LinkedHashMap keeps model-visible tool result fields in a stable diagnostic order.
-<span class="nc" id="L230">        Map&lt;String, String&gt; payload = new LinkedHashMap&lt;&gt;();</span>
-<span class="nc" id="L231">        payload.put(&quot;status&quot;, status);</span>
-<span class="nc" id="L232">        payload.put(&quot;card_id&quot;, card.id());</span>
-<span class="nc" id="L233">        payload.put(&quot;follow_up_card_id&quot;, followUp.id());</span>
-<span class="nc" id="L234">        payload.put(&quot;follow_up_card_url&quot;, followUpUrl);</span>
-<span class="nc" id="L235">        payload.put(&quot;list_name&quot;, plan.destination().name());</span>
-<span class="nc" id="L236">        payload.put(&quot;relationship&quot;, relationship.value());</span>
-<span class="nc" id="L237">        payload.put(&quot;current_card_must_wait&quot;, Boolean.toString(relationship.sourceCardWaits()));</span>
-<span class="nc" id="L238">        payload.put(</span>
+<span class="nc" id="L253">        Map&lt;String, String&gt; payload = new LinkedHashMap&lt;&gt;();</span>
+<span class="nc" id="L254">        payload.put(&quot;status&quot;, status);</span>
+<span class="nc" id="L255">        payload.put(&quot;card_id&quot;, card.id());</span>
+<span class="nc" id="L256">        payload.put(&quot;follow_up_card_id&quot;, followUp.id());</span>
+<span class="nc" id="L257">        payload.put(&quot;follow_up_card_url&quot;, followUpUrl);</span>
+<span class="nc" id="L258">        payload.put(&quot;list_name&quot;, plan.destination().name());</span>
+<span class="nc" id="L259">        payload.put(&quot;relationship&quot;, relationship.value());</span>
+<span class="nc" id="L260">        payload.put(&quot;current_card_must_wait&quot;, Boolean.toString(relationship.sourceCardWaits()));</span>
+<span class="nc" id="L261">        payload.put(</span>
                 &quot;current_card_moved_to&quot;,
-<span class="nc" id="L240">                movedTo.map(TrelloClient.BoardList::name).orElse(&quot;&quot;));</span>
-<span class="nc" id="L241">        payload.put(&quot;follow_up_card_title&quot;, plan.request().title());</span>
-<span class="nc" id="L242">        return Outcome.success(payload);</span>
+<span class="nc" id="L263">                movedTo.map(TrelloClient.BoardList::name).orElse(&quot;&quot;));</span>
+<span class="nc" id="L264">        payload.put(&quot;follow_up_card_title&quot;, plan.request().title());</span>
+<span class="nc" id="L265">        return Outcome.success(payload);</span>
     }
 
     /// Adds the follow-up to the current card's prerequisite checklist and, when configured, blocks
     /// the current card. Returns the list the current card moved to.
     private Optional&lt;TrelloClient.BoardList&gt; recordCurrentCardPrerequisite(Plan plan, String followUpUrl) {
-<span class="nc" id="L248">        EffectiveConfig config = plan.config();</span>
-<span class="nc" id="L249">        String cardId = plan.card().id();</span>
-<span class="nc" id="L250">        TrelloClient.ChecklistItemWrite item =</span>
-<span class="nc" id="L251">                trello.addChecklistItemIfMissing(config, cardId, PREREQUISITE_CHECKLIST_NAME, followUpUrl);</span>
+<span class="nc" id="L271">        EffectiveConfig config = plan.config();</span>
+<span class="nc" id="L272">        String cardId = plan.card().id();</span>
+<span class="nc" id="L273">        TrelloClient.ChecklistItemWrite item =</span>
+<span class="nc" id="L274">                trello.addChecklistItemIfMissing(config, cardId, PREREQUISITE_CHECKLIST_NAME, followUpUrl);</span>
         // The blocked handoff belongs to the moment the prerequisite is recorded. A retry that finds
         // the item already there must not repeat the comment or undo a person's unblock.
-<span class="nc" id="L254">        Optional&lt;TrelloClient.BoardList&gt; moveTarget =</span>
-<span class="nc bnc" id="L255" title="All 2 branches missed.">                plan.blockedTarget().filter(blocked -&gt; item.status() == TrelloClient.ChecklistItemWrite.Status.CREATED);</span>
-<span class="nc" id="L256">        moveTarget.ifPresent(blocked -&gt; {</span>
-<span class="nc" id="L257">            trello.addComment(config, cardId, SymphonyCommentFooter.append(blockedHandoffText(followUpUrl)));</span>
-<span class="nc" id="L258">            trello.moveCardToList(config, cardId, blocked.id());</span>
-<span class="nc" id="L259">        });</span>
-<span class="nc" id="L260">        return moveTarget;</span>
+<span class="nc" id="L277">        Optional&lt;TrelloClient.BoardList&gt; moveTarget =</span>
+<span class="nc bnc" id="L278" title="All 2 branches missed.">                plan.blockedTarget().filter(blocked -&gt; item.status() == TrelloClient.ChecklistItemWrite.Status.CREATED);</span>
+<span class="nc" id="L279">        moveTarget.ifPresent(blocked -&gt; {</span>
+<span class="nc" id="L280">            trello.addComment(config, cardId, SymphonyCommentFooter.append(blockedHandoffText(followUpUrl)));</span>
+<span class="nc" id="L281">            trello.moveCardToList(config, cardId, blocked.id());</span>
+<span class="nc" id="L282">        });</span>
+<span class="nc" id="L283">        return moveTarget;</span>
     }
 
     private void ensureCardLink(EffectiveConfig config, String cardId, String targetUrl, String name) {
-<span class="nc" id="L264">        boolean linked = trello.fetchAttachmentUrls(config, cardId).stream()</span>
-<span class="nc bnc" id="L265" title="All 4 branches missed.">                .anyMatch(url -&gt; url.equals(targetUrl) || url.startsWith(targetUrl + &quot;/&quot;));</span>
-<span class="nc bnc" id="L266" title="All 2 branches missed.">        if (!linked) {</span>
-<span class="nc" id="L267">            trello.addUrlAttachment(config, cardId, targetUrl, truncate(name, MAX_TITLE_CODE_POINTS));</span>
+<span class="nc bnc" id="L287" title="All 2 branches missed.">        if (!hasLink(trello.fetchLinkAttachments(config, cardId), targetUrl)) {</span>
+<span class="nc" id="L288">            trello.addUrlAttachment(config, cardId, targetUrl, name);</span>
         }
-<span class="nc" id="L269">    }</span>
+<span class="nc" id="L290">    }</span>
+
+    private static String followUpAttachmentName(String title) {
+<span class="nc" id="L293">        return truncate(FOLLOW_UP_ATTACHMENT_PREFIX + title, MAX_TITLE_CODE_POINTS);</span>
+    }
+
+    private static String sourceAttachmentName(Card source) {
+<span class="nc" id="L297">        return truncate(SOURCE_ATTACHMENT_PREFIX + oneLine(source.title()), MAX_TITLE_CODE_POINTS);</span>
+    }
 
     private Optional&lt;Outcome&gt; sourcePrerequisiteConflict(Plan plan) {
-<span class="nc" id="L272">        return prerequisiteConflict(</span>
-<span class="nc" id="L273">                plan.config(),</span>
-<span class="nc" id="L274">                plan.card().id(),</span>
+<span class="nc" id="L301">        return prerequisiteConflict(</span>
+<span class="nc" id="L302">                plan.config(),</span>
+<span class="nc" id="L303">                plan.card().id(),</span>
                 CURRENT_CARD_ROLE,
-<span class="nc" id="L276">                plan.request().relationship().sourceCardWaits());</span>
+<span class="nc" id="L305">                plan.request().relationship().sourceCardWaits());</span>
     }
 
     private Optional&lt;Outcome&gt; prerequisiteConflict(
             EffectiveConfig config, String cardId, String cardRole, boolean receivesItem) {
-<span class="nc bnc" id="L281" title="All 2 branches missed.">        if (!receivesItem) {</span>
-<span class="nc" id="L282">            return Optional.empty();</span>
+<span class="nc bnc" id="L310" title="All 2 branches missed.">        if (!receivesItem) {</span>
+<span class="nc" id="L311">            return Optional.empty();</span>
         }
-<span class="nc" id="L284">        return trello.prerequisiteChecklistConflict(config, cardId, cardRole, PREREQUISITE_CHECKLIST_NAME)</span>
-<span class="nc" id="L285">                .map(message -&gt; Outcome.failure(&quot;trello_follow_up_prerequisite_checklist_conflict&quot;, message));</span>
+<span class="nc" id="L313">        return trello.prerequisiteChecklistConflict(config, cardId, cardRole, PREREQUISITE_CHECKLIST_NAME)</span>
+<span class="nc" id="L314">                .map(message -&gt; Outcome.failure(&quot;trello_follow_up_prerequisite_checklist_conflict&quot;, message));</span>
     }
 
     private static List&lt;ExistingFollowUp&gt; existingFollowUps(
             List&lt;TrelloClient.BoardCard&gt; boardCards, String sourceShortLink) {
-<span class="nc" id="L290">        return boardCards.stream()</span>
-<span class="nc" id="L291">                .flatMap(boardCard -&gt; FollowUpCardMetadata.parse(boardCard.description())</span>
-<span class="nc" id="L292">                        .filter(metadata -&gt; metadata.sourceShortLink().equals(sourceShortLink))</span>
-<span class="nc" id="L293">                        .map(metadata -&gt; new ExistingFollowUp(boardCard, metadata))</span>
-<span class="nc" id="L294">                        .stream())</span>
-<span class="nc" id="L295">                .toList();</span>
+<span class="nc" id="L319">        return boardCards.stream()</span>
+<span class="nc" id="L320">                .flatMap(boardCard -&gt; FollowUpCardMetadata.parse(boardCard.description())</span>
+<span class="nc" id="L321">                        .filter(metadata -&gt; metadata.sourceShortLink().equals(sourceShortLink))</span>
+<span class="nc" id="L322">                        .map(metadata -&gt; new ExistingFollowUp(boardCard, metadata))</span>
+<span class="nc" id="L323">                        .stream())</span>
+<span class="nc" id="L324">                .toList();</span>
     }
 
     private Optional&lt;TrelloClient.BoardCard&gt; linkedCardWithTitle(
-            Plan plan, List&lt;TrelloClient.BoardCard&gt; boardCards, String normalizedTitle) {
-<span class="nc" id="L300">        List&lt;String&gt; sourceLinks =</span>
-<span class="nc" id="L301">                trello.fetchAttachmentUrls(plan.config(), plan.card().id());</span>
-<span class="nc" id="L302">        return boardCards.stream()</span>
-<span class="nc bnc" id="L303" title="All 2 branches missed.">                .filter(candidate -&gt; !candidate.id().equals(plan.card().id()))</span>
-<span class="nc" id="L304">                .filter(candidate -&gt; StateNames.normalize(candidate.name()).equals(normalizedTitle))</span>
-<span class="nc bnc" id="L305" title="All 2 branches missed.">                .filter(candidate -&gt; hasCardLink(sourceLinks, candidate.shortLink())</span>
-<span class="nc bnc" id="L306" title="All 2 branches missed.">                        || hasCardLink(</span>
-<span class="nc" id="L307">                                trello.fetchAttachmentUrls(plan.config(), candidate.id()),</span>
-<span class="nc" id="L308">                                plan.card().shortLink()))</span>
-<span class="nc" id="L309">                .findAny();</span>
+            Plan plan,
+            List&lt;TrelloClient.BoardCard&gt; openCards,
+            List&lt;TrelloClient.LinkAttachment&gt; sourceLinks,
+            String normalizedTitle) {
+<span class="nc" id="L332">        return openCards.stream()</span>
+<span class="nc bnc" id="L333" title="All 2 branches missed.">                .filter(candidate -&gt; !candidate.id().equals(plan.card().id()))</span>
+<span class="nc" id="L334">                .filter(candidate -&gt; StateNames.normalize(candidate.name()).equals(normalizedTitle))</span>
+<span class="nc bnc" id="L335" title="All 2 branches missed.">                .filter(candidate -&gt; hasCardLink(sourceLinks, candidate.shortLink())</span>
+<span class="nc bnc" id="L336" title="All 2 branches missed.">                        || hasCardLink(</span>
+<span class="nc" id="L337">                                trello.fetchLinkAttachments(plan.config(), candidate.id()),</span>
+<span class="nc" id="L338">                                plan.card().shortLink()))</span>
+<span class="nc" id="L339">                .findAny();</span>
     }
 
-    private static boolean hasCardLink(List&lt;String&gt; urls, String shortLink) {
-<span class="nc" id="L313">        String target = FollowUpCardMetadata.cardUrl(shortLink);</span>
-<span class="nc bnc" id="L314" title="All 4 branches missed.">        return urls.stream().anyMatch(url -&gt; url.equals(target) || url.startsWith(target + &quot;/&quot;));</span>
+    /// The open-card read leaves archived cards out, so this looks up the cards the current card links
+    /// to that are not open. A link that Symphony named for this title is looked up first, so it is
+    /// found even when the current card links to more archived cards than the lookup limit.
+    private Optional&lt;TrelloClient.BoardCard&gt; archivedCardWithTitle(
+            Plan plan,
+            List&lt;TrelloClient.BoardCard&gt; openCards,
+            List&lt;TrelloClient.LinkAttachment&gt; sourceLinks,
+            String normalizedTitle) {
+<span class="nc" id="L350">        Set&lt;String&gt; readCards = openCards.stream()</span>
+<span class="nc" id="L351">                .flatMap(card -&gt; Stream.of(card.id(), card.shortLink()))</span>
+<span class="nc" id="L352">                .collect(toImmutableSet());</span>
+<span class="nc" id="L353">        String symphonyName = followUpAttachmentName(plan.request().title());</span>
+<span class="nc" id="L354">        return sourceLinks.stream()</span>
+                // false sorts before true, and the sort keeps the order of equal elements.
+<span class="nc bnc" id="L356" title="All 2 branches missed.">                .sorted(Comparator.comparing(link -&gt; !sameName(link.name(), symphonyName)))</span>
+<span class="nc" id="L357">                .map(TrelloClient.LinkAttachment::linkedCardId)</span>
+<span class="nc" id="L358">                .flatMap(Optional::stream)</span>
+<span class="nc bnc" id="L359" title="All 2 branches missed.">                .filter(cardId -&gt; !readCards.contains(cardId))</span>
+<span class="nc" id="L360">                .distinct()</span>
+<span class="nc" id="L361">                .limit(MAX_ARCHIVED_CARD_LOOKUPS)</span>
+<span class="nc" id="L362">                .map(cardId -&gt; trello.fetchArchivedBoardCard(plan.config(), cardId))</span>
+<span class="nc" id="L363">                .flatMap(Optional::stream)</span>
+<span class="nc" id="L364">                .filter(archived -&gt; StateNames.normalize(archived.name()).equals(normalizedTitle))</span>
+<span class="nc" id="L365">                .findAny();</span>
+    }
+
+    private static boolean sameName(String first, String second) {
+<span class="nc" id="L369">        return StateNames.normalize(first).equals(StateNames.normalize(second));</span>
+    }
+
+    private static boolean hasCardLink(List&lt;TrelloClient.LinkAttachment&gt; links, String shortLink) {
+<span class="nc" id="L373">        return hasLink(links, FollowUpCardMetadata.cardUrl(shortLink));</span>
+    }
+
+    private static boolean hasLink(List&lt;TrelloClient.LinkAttachment&gt; links, String targetUrl) {
+<span class="nc" id="L377">        return links.stream()</span>
+<span class="nc" id="L378">                .map(TrelloClient.LinkAttachment::url)</span>
+<span class="nc bnc" id="L379" title="All 4 branches missed.">                .anyMatch(url -&gt; url.equals(targetUrl) || url.startsWith(targetUrl + &quot;/&quot;));</span>
     }
 
     /// An attachment prevents duplicate creation but gives no permission to reconstruct a relationship.
     private static Outcome plainReferenceResult(Plan plan, TrelloClient.BoardCard card) {
-<span class="nc" id="L319">        String listName = plan.openLists().stream()</span>
-<span class="nc" id="L320">                .filter(list -&gt; list.id().equals(card.listId()))</span>
-<span class="nc" id="L321">                .map(TrelloClient.BoardList::name)</span>
-<span class="nc" id="L322">                .findAny()</span>
-<span class="nc" id="L323">                .orElse(&quot;&quot;);</span>
-<span class="nc" id="L324">        return Outcome.success(</span>
-<span class="nc" id="L325">                Map.of(</span>
-                        &quot;status&quot;,
-                        STATUS_EXISTS,
-                        &quot;card_id&quot;,
-<span class="nc" id="L329">                        plan.card().id(),</span>
-                        &quot;list_name&quot;,
-                        listName,
-                        &quot;follow_up_card_id&quot;,
-<span class="nc" id="L333">                        card.id(),</span>
-                        &quot;follow_up_card_url&quot;,
-<span class="nc" id="L335">                        FollowUpCardMetadata.cardUrl(card.shortLink()),</span>
-                        &quot;relationship&quot;,
-                        &quot;unknown&quot;,
-                        &quot;current_card_must_wait&quot;,
-                        &quot;false&quot;,
-                        &quot;current_card_moved_to&quot;,
-                        &quot;&quot;,
-                        &quot;note&quot;,
-                        &quot;A linked card with this title already exists. Its relationship footer is missing or changed; review it manually.&quot;));
+<span class="nc" id="L384">        return unchangedCardResult(</span>
+                plan,
+                card,
+                STATUS_EXISTS,
+                UNKNOWN_RELATIONSHIP,
+                &quot;A linked card with this title already exists. Its relationship footer is missing or changed; review it manually.&quot;);
+    }
+
+    /// Archiving is a person's decision, so an archived follow-up is reported and never repaired,
+    /// restored, or replaced, whatever relationship this call asks for.
+    private static Outcome archivedResult(Plan plan, TrelloClient.BoardCard card) {
+<span class="nc" id="L395">        String relationship = FollowUpCardMetadata.parse(card.description())</span>
+<span class="nc" id="L396">                .filter(metadata -&gt;</span>
+<span class="nc" id="L397">                        metadata.sourceShortLink().equals(plan.card().shortLink()))</span>
+<span class="nc" id="L398">                .map(metadata -&gt; metadata.relationship().value())</span>
+<span class="nc" id="L399">                .orElse(UNKNOWN_RELATIONSHIP);</span>
+<span class="nc" id="L400">        return unchangedCardResult(</span>
+                plan,
+                card,
+                STATUS_ARCHIVED,
+                relationship,
+                &quot;The follow-up card with this title is archived, so Symphony did not create it again. Do not file the same work under another title; a person can restore the card.&quot;);
+    }
+
+    private static Outcome unchangedCardResult(
+            Plan plan, TrelloClient.BoardCard card, String status, String relationship, String note) {
+<span class="nc" id="L410">        String listName = plan.boardLists().stream()</span>
+<span class="nc" id="L411">                .filter(list -&gt; list.id().equals(card.listId()))</span>
+<span class="nc" id="L412">                .map(TrelloClient.BoardList::name)</span>
+<span class="nc" id="L413">                .findAny()</span>
+<span class="nc" id="L414">                .orElse(&quot;&quot;);</span>
+<span class="nc" id="L415">        return Outcome.success(Map.of(</span>
+                &quot;status&quot;,
+                status,
+                &quot;card_id&quot;,
+<span class="nc" id="L419">                plan.card().id(),</span>
+                &quot;list_name&quot;,
+                listName,
+                &quot;follow_up_card_id&quot;,
+<span class="nc" id="L423">                card.id(),</span>
+                &quot;follow_up_card_url&quot;,
+<span class="nc" id="L425">                FollowUpCardMetadata.cardUrl(card.shortLink()),</span>
+                &quot;follow_up_card_title&quot;,
+<span class="nc" id="L427">                card.name(),</span>
+                &quot;relationship&quot;,
+                relationship,
+                &quot;current_card_must_wait&quot;,
+                &quot;false&quot;,
+                &quot;current_card_moved_to&quot;,
+                &quot;&quot;,
+                &quot;note&quot;,
+                note));
     }
 
     private List&lt;String&gt; labelIds(EffectiveConfig config, List&lt;String&gt; labelNames) {
-<span class="nc bnc" id="L347" title="All 2 branches missed.">        if (labelNames.isEmpty()) {</span>
-<span class="nc" id="L348">            return List.of();</span>
+<span class="nc bnc" id="L439" title="All 2 branches missed.">        if (labelNames.isEmpty()) {</span>
+<span class="nc" id="L440">            return List.of();</span>
         }
-<span class="nc" id="L350">        List&lt;TrelloClient.BoardLabel&gt; boardLabels = new ArrayList&lt;&gt;(trello.fetchBoardLabels(config));</span>
-<span class="nc" id="L351">        List&lt;String&gt; ids = new ArrayList&lt;&gt;();</span>
-<span class="nc bnc" id="L352" title="All 2 branches missed.">        for (String name : labelNames) {</span>
-<span class="nc" id="L353">            String normalized = StateNames.normalize(name);</span>
-<span class="nc" id="L354">            TrelloClient.BoardLabel label = boardLabels.stream()</span>
-<span class="nc" id="L355">                    .filter(candidate -&gt; StateNames.normalize(candidate.name()).equals(normalized))</span>
-<span class="nc" id="L356">                    .findAny()</span>
-<span class="nc" id="L357">                    .orElseGet(() -&gt; {</span>
-<span class="nc" id="L358">                        TrelloClient.BoardLabel createdLabel = trello.createBoardLabel(config, name, NEW_LABEL_COLOR);</span>
-<span class="nc" id="L359">                        boardLabels.add(createdLabel);</span>
-<span class="nc" id="L360">                        return createdLabel;</span>
+<span class="nc" id="L442">        List&lt;TrelloClient.BoardLabel&gt; boardLabels = new ArrayList&lt;&gt;(trello.fetchBoardLabels(config));</span>
+<span class="nc" id="L443">        List&lt;String&gt; ids = new ArrayList&lt;&gt;();</span>
+<span class="nc bnc" id="L444" title="All 2 branches missed.">        for (String name : labelNames) {</span>
+<span class="nc" id="L445">            String normalized = StateNames.normalize(name);</span>
+<span class="nc" id="L446">            TrelloClient.BoardLabel label = boardLabels.stream()</span>
+<span class="nc" id="L447">                    .filter(candidate -&gt; StateNames.normalize(candidate.name()).equals(normalized))</span>
+<span class="nc" id="L448">                    .findAny()</span>
+<span class="nc" id="L449">                    .orElseGet(() -&gt; {</span>
+<span class="nc" id="L450">                        TrelloClient.BoardLabel createdLabel = trello.createBoardLabel(config, name, NEW_LABEL_COLOR);</span>
+<span class="nc" id="L451">                        boardLabels.add(createdLabel);</span>
+<span class="nc" id="L452">                        return createdLabel;</span>
                     });
-<span class="nc bnc" id="L362" title="All 2 branches missed.">            if (!ids.contains(label.id())) {</span>
-<span class="nc" id="L363">                ids.add(label.id());</span>
+<span class="nc bnc" id="L454" title="All 2 branches missed.">            if (!ids.contains(label.id())) {</span>
+<span class="nc" id="L455">                ids.add(label.id());</span>
             }
-<span class="nc" id="L365">        }</span>
-<span class="nc" id="L366">        return List.copyOf(ids);</span>
+<span class="nc" id="L457">        }</span>
+<span class="nc" id="L458">        return List.copyOf(ids);</span>
     }
 
     private static Checked&lt;TrelloClient.BoardList&gt; destinationList(
             EffectiveConfig config,
             EffectiveConfig.FollowUpCardsConfig policy,
             List&lt;TrelloClient.BoardList&gt; openLists) {
-<span class="nc bnc" id="L373" title="All 3 branches missed.">        return switch (TrelloCardWrites.matchOpenList(openLists, policy.listId(), policy.listName())) {</span>
-<span class="nc" id="L374">            case TrelloCardWrites.OpenListMatch.Found found -&gt; intakeList(config, found.list());</span>
+<span class="nc bnc" id="L465" title="All 3 branches missed.">        return switch (TrelloCardWrites.matchOpenList(openLists, policy.listId(), policy.listName())) {</span>
+<span class="nc" id="L466">            case TrelloCardWrites.OpenListMatch.Found found -&gt; intakeList(config, found.list());</span>
             case TrelloCardWrites.OpenListMatch.Missing _ -&gt;
-<span class="nc" id="L376">                Checked.failed(</span>
+<span class="nc" id="L468">                Checked.failed(</span>
                         &quot;trello_follow_up_list_missing&quot;,
                         &quot;The configured follow-up list is not open on the configured board.&quot;);
             case TrelloCardWrites.OpenListMatch.Ambiguous _ -&gt;
-<span class="nc" id="L380">                Checked.failed(</span>
+<span class="nc" id="L472">                Checked.failed(</span>
                         &quot;trello_follow_up_list_ambiguous&quot;,
                         &quot;The follow-up list name matches more than one open Trello list. Rename the duplicates or set trello_tools.follow_up_cards.list_id.&quot;);
         };
     }
 
     private static Checked&lt;TrelloClient.BoardList&gt; intakeList(EffectiveConfig config, TrelloClient.BoardList list) {
-<span class="nc bnc" id="L387" title="All 4 branches missed.">        if (TrelloClient.isActiveList(config, list) || TrelloClient.isTerminalList(config, list)) {</span>
-<span class="nc" id="L388">            return Checked.failed(</span>
+<span class="nc bnc" id="L479" title="All 4 branches missed.">        if (TrelloClient.isActiveList(config, list) || TrelloClient.isTerminalList(config, list)) {</span>
+<span class="nc" id="L480">            return Checked.failed(</span>
                     &quot;trello_follow_up_list_not_allowed&quot;,
                     &quot;The follow-up list must not be an active or terminal list, so a human decides when follow-up work starts.&quot;);
         }
-<span class="nc" id="L392">        return Checked.of(list);</span>
+<span class="nc" id="L484">        return Checked.of(list);</span>
     }
 
     private static Checked&lt;Optional&lt;TrelloClient.BoardList&gt;&gt; blockedTarget(
@@ -397,150 +489,150 @@ final class TrelloFollowUpCardTool {
             EffectiveConfig.FollowUpCardsConfig policy,
             FollowUpRelationship relationship,
             Function&lt;String, Optional&lt;TrelloClient.BoardList&gt;&gt; allowedMoveTarget) {
-<span class="nc bnc" id="L400" title="All 4 branches missed.">        if (!relationship.sourceCardWaits() || !policy.moveCurrentCardToBlocked()) {</span>
-<span class="nc" id="L401">            return Checked.of(Optional.empty());</span>
+<span class="nc bnc" id="L492" title="All 4 branches missed.">        if (!relationship.sourceCardWaits() || !policy.moveCurrentCardToBlocked()) {</span>
+<span class="nc" id="L493">            return Checked.of(Optional.empty());</span>
         }
-<span class="nc" id="L403">        String blockedState = config.tracker().blockedState();</span>
-<span class="nc bnc" id="L404" title="All 4 branches missed.">        if (blockedState == null || blockedState.isBlank()) {</span>
-<span class="nc" id="L405">            return Checked.failed(</span>
+<span class="nc" id="L495">        String blockedState = config.tracker().blockedState();</span>
+<span class="nc bnc" id="L496" title="All 4 branches missed.">        if (blockedState == null || blockedState.isBlank()) {</span>
+<span class="nc" id="L497">            return Checked.failed(</span>
                     &quot;trello_follow_up_blocked_list_missing&quot;,
                     &quot;trello_tools.follow_up_cards.move_current_card_to_blocked needs tracker.blocked_state.&quot;);
         }
-<span class="nc bnc" id="L409" title="All 2 branches missed.">        if (!config.trelloTools().allowComments()) {</span>
-<span class="nc" id="L410">            return Checked.failed(</span>
+<span class="nc bnc" id="L501" title="All 2 branches missed.">        if (!config.trelloTools().allowComments()) {</span>
+<span class="nc" id="L502">            return Checked.failed(</span>
                     &quot;trello_comments_disabled&quot;,
                     &quot;Moving the current card to the blocked list needs a handoff comment, which trello_tools.allow_comments disables.&quot;);
         }
-<span class="nc" id="L414">        return allowedMoveTarget</span>
-<span class="nc" id="L415">                .apply(blockedState)</span>
-<span class="nc" id="L416">                .map(target -&gt; Checked.of(Optional.of(target)))</span>
-<span class="nc" id="L417">                .orElseGet(() -&gt; Checked.failed(</span>
+<span class="nc" id="L506">        return allowedMoveTarget</span>
+<span class="nc" id="L507">                .apply(blockedState)</span>
+<span class="nc" id="L508">                .map(target -&gt; Checked.of(Optional.of(target)))</span>
+<span class="nc" id="L509">                .orElseGet(() -&gt; Checked.failed(</span>
                         &quot;trello_move_not_allowed&quot;,
                         &quot;The blocked list must be open and included in the configured Trello move allowlist.&quot;));
     }
 
     private void pruneRateWindow(Instant now) {
-<span class="nc" id="L423">        Instant windowStart = now.minus(RATE_WINDOW);</span>
-<span class="nc bnc" id="L424" title="All 4 branches missed.">        while (!recentCreations.isEmpty() &amp;&amp; !recentCreations.peekFirst().isAfter(windowStart)) {</span>
-<span class="nc" id="L425">            recentCreations.removeFirst();</span>
+<span class="nc" id="L515">        Instant windowStart = now.minus(RATE_WINDOW);</span>
+<span class="nc bnc" id="L516" title="All 4 branches missed.">        while (!recentCreations.isEmpty() &amp;&amp; !recentCreations.peekFirst().isAfter(windowStart)) {</span>
+<span class="nc" id="L517">            recentCreations.removeFirst();</span>
         }
-<span class="nc" id="L427">    }</span>
+<span class="nc" id="L519">    }</span>
 
     static String blockedHandoffText(String followUpUrl) {
-<span class="nc" id="L430">        return &quot;Blocked by [the follow-up card](&quot; + followUpUrl + &quot;): it must finish first. Symphony added it to the &quot;</span>
+<span class="nc" id="L522">        return &quot;Blocked by [the follow-up card](&quot; + followUpUrl + &quot;): it must finish first. Symphony added it to the &quot;</span>
                 + PREREQUISITE_CHECKLIST_NAME
                 + &quot; checklist on this card, and Symphony dispatches this card again once that card is done and&quot;
                 + &quot; the card is back in an active list.&quot;;
     }
 
     private static String oneLine(@Nullable String text) {
-<span class="nc bnc" id="L437" title="All 2 branches missed.">        if (text == null) {</span>
-<span class="nc" id="L438">            return &quot;&quot;;</span>
+<span class="nc bnc" id="L529" title="All 2 branches missed.">        if (text == null) {</span>
+<span class="nc" id="L530">            return &quot;&quot;;</span>
         }
-<span class="nc" id="L440">        var line = new StringBuilder();</span>
-<span class="nc" id="L441">        text.codePoints()</span>
-<span class="nc" id="L442">                .forEach(codePoint -&gt;</span>
-<span class="nc bnc" id="L443" title="All 2 branches missed.">                        line.appendCodePoint(TrelloCardText.lineBreakOrControl(codePoint) ? ' ' : codePoint));</span>
-<span class="nc" id="L444">        return line.toString().strip();</span>
+<span class="nc" id="L532">        var line = new StringBuilder();</span>
+<span class="nc" id="L533">        text.codePoints()</span>
+<span class="nc" id="L534">                .forEach(codePoint -&gt;</span>
+<span class="nc bnc" id="L535" title="All 2 branches missed.">                        line.appendCodePoint(TrelloCardText.lineBreakOrControl(codePoint) ? ' ' : codePoint));</span>
+<span class="nc" id="L536">        return line.toString().strip();</span>
     }
 
     private static String truncate(String text, int maxCodePoints) {
-<span class="nc bnc" id="L448" title="All 2 branches missed.">        if (text.codePointCount(0, text.length()) &lt;= maxCodePoints) {</span>
-<span class="nc" id="L449">            return text;</span>
+<span class="nc bnc" id="L540" title="All 2 branches missed.">        if (text.codePointCount(0, text.length()) &lt;= maxCodePoints) {</span>
+<span class="nc" id="L541">            return text;</span>
         }
-<span class="nc" id="L451">        return text.substring(0, text.offsetByCodePoints(0, maxCodePoints)).stripTrailing();</span>
+<span class="nc" id="L543">        return text.substring(0, text.offsetByCodePoints(0, maxCodePoints)).stripTrailing();</span>
     }
 
     /// Validated tool arguments. Every text value is checked before any Trello request.
-<span class="nc" id="L455">    record Request(String title, String descriptionBody, FollowUpRelationship relationship) {</span>
+<span class="nc" id="L547">    record Request(String title, String descriptionBody, FollowUpRelationship relationship) {</span>
         static Request parse(JsonNode arguments) {
-<span class="nc" id="L457">            checkArgument(arguments.isObject(), &quot;arguments must be an object&quot;);</span>
-<span class="nc" id="L458">            arguments</span>
-<span class="nc" id="L459">                    .propertyNames()</span>
-<span class="nc" id="L460">                    .iterator()</span>
-<span class="nc" id="L461">                    .forEachRemaining(name -&gt; checkArgument(</span>
-<span class="nc" id="L462">                            ARGUMENT_NAMES.contains(name),</span>
+<span class="nc" id="L549">            checkArgument(arguments.isObject(), &quot;arguments must be an object&quot;);</span>
+<span class="nc" id="L550">            arguments</span>
+<span class="nc" id="L551">                    .propertyNames()</span>
+<span class="nc" id="L552">                    .iterator()</span>
+<span class="nc" id="L553">                    .forEachRemaining(name -&gt; checkArgument(</span>
+<span class="nc" id="L554">                            ARGUMENT_NAMES.contains(name),</span>
                             &quot;Unsupported argument %s; Symphony chooses the board, list, labels, and cards&quot;,
                             name));
-<span class="nc" id="L465">            String title = requiredLine(arguments, &quot;title&quot;, MAX_TITLE_CODE_POINTS);</span>
-<span class="nc" id="L466">            String description = TrelloCardText.description(requiredText(arguments, &quot;description&quot;));</span>
-<span class="nc" id="L467">            List&lt;String&gt; criteria = acceptanceCriteria(arguments);</span>
-<span class="nc" id="L468">            FollowUpRelationship relationship = relationship(arguments);</span>
-<span class="nc" id="L469">            var body = new StringBuilder(description.strip());</span>
-<span class="nc" id="L470">            body.append(&quot;\n\n&quot;).append(ACCEPTANCE_CRITERIA_HEADING).append(&quot;\n\n&quot;);</span>
-<span class="nc" id="L471">            criteria.forEach(criterion -&gt; body.append(&quot;- &quot;).append(criterion).append('\n'));</span>
-<span class="nc" id="L472">            return new Request(title, TrelloMarkdown.escapeLeadingHashtags(body.toString()), relationship);</span>
+<span class="nc" id="L557">            String title = requiredLine(arguments, &quot;title&quot;, MAX_TITLE_CODE_POINTS);</span>
+<span class="nc" id="L558">            String description = TrelloCardText.description(requiredText(arguments, &quot;description&quot;));</span>
+<span class="nc" id="L559">            List&lt;String&gt; criteria = acceptanceCriteria(arguments);</span>
+<span class="nc" id="L560">            FollowUpRelationship relationship = relationship(arguments);</span>
+<span class="nc" id="L561">            var body = new StringBuilder(description.strip());</span>
+<span class="nc" id="L562">            body.append(&quot;\n\n&quot;).append(ACCEPTANCE_CRITERIA_HEADING).append(&quot;\n\n&quot;);</span>
+<span class="nc" id="L563">            criteria.forEach(criterion -&gt; body.append(&quot;- &quot;).append(criterion).append('\n'));</span>
+<span class="nc" id="L564">            return new Request(title, TrelloMarkdown.escapeLeadingHashtags(body.toString()), relationship);</span>
         }
 
         private static List&lt;String&gt; acceptanceCriteria(JsonNode arguments) {
-<span class="nc" id="L476">            JsonNode node = arguments.path(&quot;acceptance_criteria&quot;);</span>
-<span class="nc" id="L477">            checkArgument(node.isArray(), &quot;acceptance_criteria must be an array of strings&quot;);</span>
-<span class="nc" id="L478">            checkArgument(</span>
-<span class="nc bnc" id="L479" title="All 4 branches missed.">                    !node.isEmpty() &amp;&amp; node.size() &lt;= MAX_ACCEPTANCE_CRITERIA,</span>
+<span class="nc" id="L568">            JsonNode node = arguments.path(&quot;acceptance_criteria&quot;);</span>
+<span class="nc" id="L569">            checkArgument(node.isArray(), &quot;acceptance_criteria must be an array of strings&quot;);</span>
+<span class="nc" id="L570">            checkArgument(</span>
+<span class="nc bnc" id="L571" title="All 4 branches missed.">                    !node.isEmpty() &amp;&amp; node.size() &lt;= MAX_ACCEPTANCE_CRITERIA,</span>
                     &quot;acceptance_criteria must contain between 1 and %s items&quot;,
                     MAX_ACCEPTANCE_CRITERIA);
-<span class="nc" id="L482">            List&lt;String&gt; criteria = new ArrayList&lt;&gt;();</span>
-<span class="nc bnc" id="L483" title="All 2 branches missed.">            for (JsonNode item : node) {</span>
-<span class="nc" id="L484">                checkArgument(item.isString(), &quot;acceptance_criteria items must be strings&quot;);</span>
-<span class="nc" id="L485">                criteria.add(validLine(</span>
-<span class="nc" id="L486">                        item.stringValue(null), &quot;acceptance_criteria item&quot;, MAX_ACCEPTANCE_CRITERION_CODE_POINTS));</span>
-<span class="nc" id="L487">            }</span>
-<span class="nc" id="L488">            return List.copyOf(criteria);</span>
+<span class="nc" id="L574">            List&lt;String&gt; criteria = new ArrayList&lt;&gt;();</span>
+<span class="nc bnc" id="L575" title="All 2 branches missed.">            for (JsonNode item : node) {</span>
+<span class="nc" id="L576">                checkArgument(item.isString(), &quot;acceptance_criteria items must be strings&quot;);</span>
+<span class="nc" id="L577">                criteria.add(validLine(</span>
+<span class="nc" id="L578">                        item.stringValue(null), &quot;acceptance_criteria item&quot;, MAX_ACCEPTANCE_CRITERION_CODE_POINTS));</span>
+<span class="nc" id="L579">            }</span>
+<span class="nc" id="L580">            return List.copyOf(criteria);</span>
         }
 
         private static FollowUpRelationship relationship(JsonNode arguments) {
-<span class="nc" id="L492">            JsonNode node = arguments.path(&quot;relationship&quot;);</span>
-<span class="nc bnc" id="L493" title="All 4 branches missed.">            if (node.isMissingNode() || node.isNull()) {</span>
-<span class="nc" id="L494">                return FollowUpRelationship.RELATED;</span>
+<span class="nc" id="L584">            JsonNode node = arguments.path(&quot;relationship&quot;);</span>
+<span class="nc bnc" id="L585" title="All 4 branches missed.">            if (node.isMissingNode() || node.isNull()) {</span>
+<span class="nc" id="L586">                return FollowUpRelationship.RELATED;</span>
             }
-<span class="nc" id="L496">            checkArgument(node.isString(), &quot;relationship must be a string&quot;);</span>
-<span class="nc" id="L497">            return FollowUpRelationship.fromValue(node.stringValue(null))</span>
-<span class="nc" id="L498">                    .orElseThrow(() -&gt; new IllegalArgumentException(</span>
-<span class="nc" id="L499">                            &quot;relationship must be one of &quot; + String.join(&quot;, &quot;, FollowUpRelationship.toolValues())));</span>
+<span class="nc" id="L588">            checkArgument(node.isString(), &quot;relationship must be a string&quot;);</span>
+<span class="nc" id="L589">            return FollowUpRelationship.fromValue(node.stringValue(null))</span>
+<span class="nc" id="L590">                    .orElseThrow(() -&gt; new IllegalArgumentException(</span>
+<span class="nc" id="L591">                            &quot;relationship must be one of &quot; + String.join(&quot;, &quot;, FollowUpRelationship.toolValues())));</span>
         }
 
         private static String requiredText(JsonNode arguments, String key) {
-<span class="nc" id="L503">            JsonNode node = arguments.path(key);</span>
-<span class="nc bnc" id="L504" title="All 4 branches missed.">            checkArgument(node.isString() &amp;&amp; !node.stringValue(null).isBlank(), &quot;Missing required argument: %s&quot;, key);</span>
-<span class="nc" id="L505">            return node.stringValue(null);</span>
+<span class="nc" id="L595">            JsonNode node = arguments.path(key);</span>
+<span class="nc bnc" id="L596" title="All 4 branches missed.">            checkArgument(node.isString() &amp;&amp; !node.stringValue(null).isBlank(), &quot;Missing required argument: %s&quot;, key);</span>
+<span class="nc" id="L597">            return node.stringValue(null);</span>
         }
 
         private static String requiredLine(JsonNode arguments, String key, int maxCodePoints) {
-<span class="nc" id="L509">            return validLine(requiredText(arguments, key), key, maxCodePoints);</span>
+<span class="nc" id="L601">            return validLine(requiredText(arguments, key), key, maxCodePoints);</span>
         }
 
         private static String validLine(String value, String name, int maxCodePoints) {
-<span class="nc" id="L513">            return TrelloCardText.singleLine(value, name, maxCodePoints);</span>
+<span class="nc" id="L605">            return TrelloCardText.singleLine(value, name, maxCodePoints);</span>
         }
     }
 
     sealed interface Outcome {
         static Outcome success(Map&lt;String, String&gt; payload) {
-<span class="nc" id="L519">            return new Success(payload);</span>
+<span class="nc" id="L611">            return new Success(payload);</span>
         }
 
         static Outcome failure(String code, String message) {
-<span class="nc" id="L523">            return new Failure(code, message);</span>
+<span class="nc" id="L615">            return new Failure(code, message);</span>
         }
 
         record Success(Map&lt;String, String&gt; payload) implements Outcome {
-<span class="nc" id="L527">            public Success {</span>
+<span class="nc" id="L619">            public Success {</span>
                 // A read-only LinkedHashMap copy keeps the insertion order, the model-visible field order.
-<span class="nc" id="L529">                payload = Collections.unmodifiableMap(new LinkedHashMap&lt;&gt;(payload));</span>
-<span class="nc" id="L530">            }</span>
+<span class="nc" id="L621">                payload = Collections.unmodifiableMap(new LinkedHashMap&lt;&gt;(payload));</span>
+<span class="nc" id="L622">            }</span>
         }
 
-<span class="nc" id="L533">        record Failure(String code, String message) implements Outcome {}</span>
+<span class="nc" id="L625">        record Failure(String code, String message) implements Outcome {}</span>
     }
 
     /// A value read from the board, or the structured failure that stops the tool before any write.
-<span class="nc" id="L537">    private record Checked&lt;T&gt;(@Nullable T value, Optional&lt;Outcome&gt; failure) {</span>
+<span class="nc" id="L629">    private record Checked&lt;T&gt;(@Nullable T value, Optional&lt;Outcome&gt; failure) {</span>
         static &lt;T&gt; Checked&lt;T&gt; of(T value) {
-<span class="nc" id="L539">            return new Checked&lt;&gt;(value, Optional.empty());</span>
+<span class="nc" id="L631">            return new Checked&lt;&gt;(value, Optional.empty());</span>
         }
 
         static &lt;T&gt; Checked&lt;T&gt; failed(String code, String message) {
-<span class="nc" id="L543">            return new Checked&lt;&gt;(null, Optional.of(Outcome.failure(code, message)));</span>
+<span class="nc" id="L635">            return new Checked&lt;&gt;(null, Optional.of(Outcome.failure(code, message)));</span>
         }
     }
 
@@ -551,26 +643,26 @@ final class TrelloFollowUpCardTool {
             Request request,
             TrelloClient.BoardList destination,
             Optional&lt;TrelloClient.BoardList&gt; blockedTarget,
-            List&lt;TrelloClient.BoardList&gt; openLists) {
-<span class="nc" id="L555">        Plan {</span>
-<span class="nc" id="L556">            openLists = List.copyOf(openLists);</span>
-<span class="nc" id="L557">        }</span>
+            List&lt;TrelloClient.BoardList&gt; boardLists) {
+<span class="nc" id="L647">        Plan {</span>
+<span class="nc" id="L648">            boardLists = List.copyOf(boardLists);</span>
+<span class="nc" id="L649">        }</span>
 
         List&lt;String&gt; labelNames() {
-<span class="nc" id="L560">            List&lt;String&gt; names = new ArrayList&lt;&gt;();</span>
-<span class="nc bnc" id="L561" title="All 2 branches missed.">            if (!policy.label().isBlank()) {</span>
-<span class="nc" id="L562">                names.add(policy.label());</span>
+<span class="nc" id="L652">            List&lt;String&gt; names = new ArrayList&lt;&gt;();</span>
+<span class="nc bnc" id="L653" title="All 2 branches missed.">            if (!policy.label().isBlank()) {</span>
+<span class="nc" id="L654">                names.add(policy.label());</span>
             }
-<span class="nc" id="L564">            String relationshipLabel = policy.relationshipLabels().get(request.relationship());</span>
-<span class="nc bnc" id="L565" title="All 2 branches missed.">            if (relationshipLabel != null) {</span>
-<span class="nc" id="L566">                names.add(relationshipLabel);</span>
+<span class="nc" id="L656">            String relationshipLabel = policy.relationshipLabels().get(request.relationship());</span>
+<span class="nc bnc" id="L657" title="All 2 branches missed.">            if (relationshipLabel != null) {</span>
+<span class="nc" id="L658">                names.add(relationshipLabel);</span>
             }
-<span class="nc" id="L568">            return List.copyOf(names);</span>
+<span class="nc" id="L660">            return List.copyOf(names);</span>
         }
     }
 
-<span class="nc" id="L572">    private record FollowUpRef(String id, String shortLink) {}</span>
+<span class="nc" id="L664">    private record FollowUpRef(String id, String shortLink) {}</span>
 
-<span class="nc" id="L574">    private record ExistingFollowUp(TrelloClient.BoardCard card, FollowUpCardMetadata metadata) {}</span>
+<span class="nc" id="L666">    private record ExistingFollowUp(TrelloClient.BoardCard card, FollowUpCardMetadata metadata) {}</span>
 }
 </pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

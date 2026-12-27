@@ -1,0 +1,171 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>CardHelperProfile.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">CardHelperProfile.java</span></div><h1>CardHelperProfile.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import static ch.fmartin.symphony.trello.setup.SetupEnvironmentVariables.CONFIG_DIR_ENV;
+import static ch.fmartin.symphony.trello.setup.SetupEnvironmentVariables.MANIFEST_ENV;
+import static ch.fmartin.symphony.trello.setup.SetupEnvironmentVariables.STATE_HOME_ENV;
+
+import ch.fmartin.symphony.trello.config.ProtectedPaths;
+import ch.fmartin.symphony.trello.process.PlatformEnvironment;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.function.Predicate;
+
+/// Generates the external caller's profile in a trusted terminal. The helper cannot confine an
+/// existing parent agent; the operator installs this profile before starting that agent.
+final class CardHelperProfile {
+    private CardHelperProfile() {}
+
+    static String render(LocalWorkerPaths paths, Path agentWorkspace, Map&lt;String, String&gt; environment)
+            throws IOException {
+<span class="nc" id="L26">        return render(paths, agentWorkspace, environment, PlatformEnvironment.isLinux(System.getProperty(&quot;os.name&quot;)));</span>
+    }
+
+    static String render(LocalWorkerPaths paths, Path agentWorkspace, Map&lt;String, String&gt; environment, boolean linux)
+            throws IOException {
+<span class="nc" id="L31">        LocalWorkerPaths resolved = CardHelperFiles.resolve(paths);</span>
+<span class="nc" id="L32">        CardHelperFiles helper = CardHelperFiles.identifiedBy(resolved);</span>
+<span class="nc" id="L33">        Set&lt;Path&gt; workspaces =</span>
+<span class="nc" id="L34">                ProtectedPaths.aliases(Set.of(agentWorkspace.toAbsolutePath().normalize()));</span>
+<span class="nc" id="L35">        Set&lt;Path&gt; queueParents = ProtectedPaths.aliases(Set.of(helper.requests().getParent()));</span>
+<span class="nc bnc" id="L36" title="All 2 branches missed.">        for (Path workspace : workspaces) {</span>
+<span class="nc bnc" id="L37" title="All 2 branches missed.">            for (Path queueParent : queueParents) {</span>
+<span class="nc bnc" id="L38" title="All 4 branches missed.">                if (workspace.startsWith(queueParent) || queueParent.startsWith(workspace)) {</span>
+<span class="nc" id="L39">                    throw new IOException(</span>
+                            &quot;cannot generate card profile: place the agent workspace outside shared card request storage and its ancestors&quot;);
+                }
+<span class="nc" id="L42">            }</span>
+<span class="nc" id="L43">        }</span>
+<span class="nc" id="L44">        var repository = new ConnectedBoardRepository(paths.manifestPath());</span>
+<span class="nc" id="L45">        Set&lt;Path&gt; launchPaths = InstalledLaunchPaths.resolve(paths, environment);</span>
+<span class="nc bnc" id="L46" title="All 2 branches missed.">        for (Path state : ProtectedPaths.aliases(Set.of(paths.stateHome()))) {</span>
+<span class="nc bnc" id="L47" title="All 2 branches missed.">            if (launchPaths.stream().anyMatch(launchPath -&gt; launchPath.startsWith(state))) {</span>
+<span class="nc" id="L48">                throw new IOException(</span>
+                        &quot;cannot generate card profile: place the installation and its wrappers outside runtime state&quot;);
+            }
+<span class="nc" id="L51">        }</span>
+        // Runtime state holds worker logs and every helper's private files, including helpers created
+        // after this profile. The client's own files are outside it, so all of it can be denied.
+<span class="nc" id="L54">        Set&lt;Path&gt; denied =</span>
+<span class="nc" id="L55">                new HashSet&lt;&gt;(Set.of(paths.configDir(), paths.manifestPath(), paths.stateHome(), helper.submissions()));</span>
+<span class="nc" id="L56">        denied.addAll(otherHelpersFiles(helper));</span>
+<span class="nc" id="L57">        try (var _ = repository.lock()) {</span>
+<span class="nc" id="L58">            denied.addAll(ConnectedWorkflowResolver.credentialSourcesOf(</span>
+<span class="nc" id="L59">                            repository.loadForLifecycle().boards(), environment, paths.configDir())</span>
+<span class="nc" id="L60">                    .files());</span>
+        }
+<span class="nc" id="L62">        Set&lt;Path&gt; requests = ProtectedPaths.aliases(Set.of(helper.requests()));</span>
+        // Sorted by path so regenerating the profile yields the same TOML and its diffs stay readable.
+<span class="nc" id="L64">        Map&lt;String, String&gt; rules = new TreeMap&lt;&gt;();</span>
+<span class="nc" id="L65">        Set&lt;Path&gt; readOnlyPaths = new HashSet&lt;&gt;(launchPaths);</span>
+        // Windows protects both directories from inherited grants, so each needs its own rule.
+<span class="nc" id="L67">        readOnlyPaths.add(helper.replies());</span>
+<span class="nc" id="L68">        readOnlyPaths.add(helper.responses());</span>
+<span class="nc" id="L69">        Set&lt;Path&gt; protectedPaths = new HashSet&lt;&gt;(denied);</span>
+<span class="nc" id="L70">        protectedPaths.addAll(readOnlyPaths);</span>
+<span class="nc" id="L71">        Set&lt;Path&gt; protectedAliases = ProtectedPaths.aliases(protectedPaths);</span>
+<span class="nc" id="L72">        Set&lt;Path&gt; writablePaths = new HashSet&lt;&gt;(requests);</span>
+<span class="nc" id="L73">        writablePaths.addAll(workspaces);</span>
+<span class="nc bnc" id="L74" title="All 2 branches missed.">        for (Path request : writablePaths) {</span>
+<span class="nc bnc" id="L75" title="All 2 branches missed.">            if (protectedAliases.stream().anyMatch(request::startsWith)) {</span>
+<span class="nc" id="L76">                throw new IOException(</span>
+                        &quot;cannot generate card profile: place runtime state and the agent workspace outside protected configuration, credential and launch paths&quot;);
+            }
+<span class="nc" id="L79">        }</span>
+<span class="nc bnc" id="L80" title="All 2 branches missed.">        if (ProtectedPaths.hasReplaceableLink(protectedPaths, writablePaths)) {</span>
+<span class="nc" id="L81">            throw new IOException(</span>
+                    &quot;cannot generate card profile: a link to a protected configuration, credential or launch path is in the agent workspace; configure the real path or move the link outside the workspace&quot;);
+        }
+<span class="nc" id="L84">        Set&lt;Path&gt; metadataPaths = new HashSet&lt;&gt;();</span>
+<span class="nc bnc" id="L85" title="All 2 branches missed.">        for (Path workspace : ProtectedPaths.enforceable(Set.of(agentWorkspace), linux)) {</span>
+<span class="nc bnc" id="L86" title="All 2 branches missed.">            for (String metadata : List.of(&quot;.git&quot;, &quot;.agents&quot;, &quot;.codex&quot;, &quot;.aws&quot;)) {</span>
+<span class="nc" id="L87">                metadataPaths.add(workspace.resolve(metadata));</span>
+<span class="nc" id="L88">            }</span>
+<span class="nc" id="L89">        }</span>
+<span class="nc bnc" id="L90" title="All 4 branches missed.">        if (linux &amp;&amp; ProtectedPaths.hasReplaceableLink(metadataPaths, writablePaths)) {</span>
+<span class="nc" id="L91">            throw new IOException(</span>
+                    &quot;cannot generate card profile: .git, .agents, .codex or .aws in the agent workspace is a link, which Codex cannot protect on Linux; replace it with the real file or directory&quot;);
+        }
+<span class="nc" id="L94">        denied = ProtectedPaths.outermost(ProtectedPaths.enforceable(denied, linux));</span>
+<span class="nc bnc" id="L95" title="All 2 branches missed.">        for (Path readOnly : ProtectedPaths.enforceable(readOnlyPaths, linux)) {</span>
+<span class="nc bnc" id="L96" title="All 2 branches missed.">            if (denied.stream().noneMatch(readOnly::startsWith)) {</span>
+<span class="nc" id="L97">                rules.put(readOnly.toString(), &quot;read&quot;);</span>
+            }
+<span class="nc" id="L99">        }</span>
+<span class="nc bnc" id="L100" title="All 2 branches missed.">        for (Path path : denied) {</span>
+<span class="nc" id="L101">            rules.put(path.toString(), &quot;deny&quot;);</span>
+<span class="nc" id="L102">        }</span>
+<span class="nc bnc" id="L103" title="All 2 branches missed.">        for (Path writable : writablePaths) {</span>
+<span class="nc" id="L104">            rules.put(writable.toString(), &quot;write&quot;);</span>
+<span class="nc" id="L105">        }</span>
+<span class="nc bnc" id="L106" title="All 2 branches missed.">        for (Path metadata : metadataPaths) {</span>
+<span class="nc bnc" id="L107" title="All 2 branches missed.">            if (denied.stream().noneMatch(metadata::startsWith)) {</span>
+<span class="nc" id="L108">                rules.put(metadata.toString(), &quot;read&quot;);</span>
+            }
+<span class="nc" id="L110">        }</span>
+<span class="nc" id="L111">        var json = CardHelperProtocol.json();</span>
+<span class="nc" id="L112">        String profile = &quot;symphony-cards-&quot; + helper.root().getFileName();</span>
+<span class="nc" id="L113">        var result = new StringBuilder(&quot;default_permissions = &quot;)</span>
+<span class="nc" id="L114">                .append(json.writeValueAsString(profile))</span>
+<span class="nc" id="L115">                .append(&quot;\n\n[permissions.&quot;)</span>
+<span class="nc" id="L116">                .append(profile)</span>
+<span class="nc" id="L117">                .append(&quot;]\nextends = \&quot;:read-only\&quot;\n\n[permissions.&quot;)</span>
+<span class="nc" id="L118">                .append(profile)</span>
+<span class="nc" id="L119">                .append(&quot;.filesystem]\n&quot;);</span>
+<span class="nc bnc" id="L120" title="All 2 branches missed.">        for (var rule : rules.entrySet()) {</span>
+<span class="nc" id="L121">            result.append(json.writeValueAsString(rule.getKey()))</span>
+<span class="nc" id="L122">                    .append(&quot; = &quot;)</span>
+<span class="nc" id="L123">                    .append(json.writeValueAsString(rule.getValue()))</span>
+<span class="nc" id="L124">                    .append('\n');</span>
+<span class="nc" id="L125">        }</span>
+<span class="nc" id="L126">        Map&lt;String, String&gt; selection = resolvedSelection(paths, resolved);</span>
+<span class="nc bnc" id="L127" title="All 2 branches missed.">        if (!selection.isEmpty()) {</span>
+<span class="nc" id="L128">            result.append(&quot;\n[shell_environment_policy.set]\n&quot;);</span>
+<span class="nc bnc" id="L129" title="All 2 branches missed.">            for (var variable : selection.entrySet()) {</span>
+<span class="nc" id="L130">                result.append(variable.getKey())</span>
+<span class="nc" id="L131">                        .append(&quot; = &quot;)</span>
+<span class="nc" id="L132">                        .append(json.writeValueAsString(variable.getValue()))</span>
+<span class="nc" id="L133">                        .append('\n');</span>
+<span class="nc" id="L134">            }</span>
+        }
+<span class="nc" id="L136">        return result.toString();</span>
+    }
+
+    /// The denied config directory can be a link that the client may not resolve. Without the real
+    /// path the client would look for the helper of the link's own name. The state directory goes
+    /// along, because its default is beside the selected config directory.
+    private static Map&lt;String, String&gt; resolvedSelection(LocalWorkerPaths paths, LocalWorkerPaths resolved) {
+<span class="nc" id="L143">        Map&lt;String, String&gt; selection = new TreeMap&lt;&gt;();</span>
+<span class="nc bnc" id="L144" title="All 2 branches missed.">        if (!sameText(resolved.configDir(), paths.configDir())) {</span>
+<span class="nc" id="L145">            selection.put(CONFIG_DIR_ENV, resolved.configDir().toString());</span>
+<span class="nc" id="L146">            selection.put(STATE_HOME_ENV, resolved.stateHome().toString());</span>
+        }
+<span class="nc bnc" id="L148" title="All 4 branches missed.">        if (!resolved.usesDefaultManifest() &amp;&amp; !sameText(resolved.manifestPath(), paths.manifestPath())) {</span>
+<span class="nc" id="L149">            selection.put(MANIFEST_ENV, resolved.manifestPath().toString());</span>
+        }
+<span class="nc" id="L151">        return selection;</span>
+    }
+
+    /// Windows paths are equal in any case, but the helper's identity depends on their text.
+    private static boolean sameText(Path first, Path second) {
+<span class="nc" id="L156">        return first.toString().equals(second.toString());</span>
+    }
+
+    /// The shared parent cannot be denied, because that would also hide the selected helper's files.
+    private static List&lt;Path&gt; otherHelpersFiles(CardHelperFiles helper) throws IOException {
+<span class="nc" id="L161">        Path shared = PathNames.requireParent(helper.requests());</span>
+<span class="nc bnc" id="L162" title="All 2 branches missed.">        if (!Files.isDirectory(shared)) {</span>
+<span class="nc" id="L163">            return List.of();</span>
+        }
+<span class="nc" id="L165">        var selected = Set.of(helper.requests(), helper.submissions(), helper.replies());</span>
+<span class="nc" id="L166">        try (var entries = Files.list(shared)) {</span>
+<span class="nc" id="L167">            return entries.filter(Predicate.not(selected::contains)).toList();</span>
+        }
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

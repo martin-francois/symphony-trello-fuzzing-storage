@@ -1,0 +1,1380 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>InstallerInterruptedUpdateTest.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">InstallerInterruptedUpdateTest.java</span></div><h1>InstallerInterruptedUpdateTest.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import static ch.fmartin.symphony.trello.setup.InstallerScriptFixture.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+
+/// Updates of an install with one running and one deliberately stopped board that fail or stop at a
+/// chosen point. The commands go to a fake `java` that logs worker requests, so each test controls
+/// exactly when the update breaks without waiting for real workers.
+<span class="nc" id="L26">final class InstallerInterruptedUpdateTest {</span>
+    private static final String NEW_VERSION = &quot;1.1.0&quot;;
+    private static final String OLD_APP = &quot;old app\n&quot;;
+    private static final String WORKER_LOG = &quot;original worker log\n&quot;;
+    private static final String RECORD_NAME = &quot;update-restart-workflows.txt&quot;;
+
+    @TempDir
+    Path temporaryDirectory;
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void failedDownloadLeavesWorkersAndAppAlone(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L39">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L40">        Files.delete(installed.archive());</span>
+
+        // when
+<span class="nc" id="L43">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L46">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L47">        assertThat(installed.workerRequests()).isEmpty();</span>
+<span class="nc" id="L48">        assertThat(installed.runningPid()).exists();</span>
+<span class="nc" id="L49">        assertThat(installed.restartRecord()).doesNotExist();</span>
+<span class="nc" id="L50">        assertThat(installed.runnableApp()).hasContent(OLD_APP);</span>
+<span class="nc" id="L51">        assertThat(installed.leftovers()).isEmpty();</span>
+<span class="nc" id="L52">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void failedSourceBuildLeavesWorkersAndAppAlone(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L58">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L59">        Path source = createPowerShellSourceRepository(temporaryDirectory);</span>
+<span class="nc" id="L60">        writeExecutable(source.resolve(installer.mavenWrapper), &quot;#!/usr/bin/env bash\nexit 7\n&quot;);</span>
+<span class="nc" id="L61">        run(Map.of(), &quot;git&quot;, &quot;-C&quot;, source.toString(), &quot;commit&quot;, &quot;-qam&quot;, &quot;Break the build&quot;)</span>
+<span class="nc" id="L62">                .assertSuccess();</span>
+<span class="nc" id="L63">        installed.environment().put(&quot;SYMPHONY_TRELLO_REPO_URL&quot;, source.toString());</span>
+<span class="nc" id="L64">        installed.environment().put(&quot;SYMPHONY_TRELLO_REF&quot;, &quot;main&quot;);</span>
+
+        // when
+<span class="nc" id="L67">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L70">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L71">        assertThat(update.output()).contains(&quot;Source checked out&quot;, installer.mavenWrapper + &quot; &quot;, &quot;7&quot;);</span>
+<span class="nc" id="L72">        assertThat(installed.workerRequests()).isEmpty();</span>
+<span class="nc" id="L73">        assertThat(installed.runningPid()).exists();</span>
+<span class="nc" id="L74">        assertThat(installed.runnableApp()).hasContent(OLD_APP);</span>
+<span class="nc" id="L75">        assertThat(installed.leftovers()).isEmpty();</span>
+<span class="nc" id="L76">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void updateRestartsOnlyTheBoardThatWasRunning(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L82">        InstalledApp installed = installedApp(installer);</span>
+
+        // when
+<span class="nc" id="L85">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L88">        update.assertSuccess();</span>
+<span class="nc" id="L89">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L90">                .containsExactly(&quot;stop&quot;, &quot;start --workflow &quot; + installed.runningWorkflow());</span>
+<span class="nc" id="L91">        assertThat(update.output()).contains(&quot;Boards that were stopped before the update stay stopped.&quot;);</span>
+<span class="nc" id="L92">        assertThat(installed.runnableApp()).hasContent(&quot;placeholder app\n&quot;);</span>
+<span class="nc" id="L93">        assertThat(installed.workerLog()).hasContent(WORKER_LOG);</span>
+<span class="nc" id="L94">        assertThat(installed.restartRecord()).doesNotExist();</span>
+<span class="nc" id="L95">        assertThat(installed.leftovers()).isEmpty();</span>
+<span class="nc" id="L96">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void retryAfterAKilledUpdateRestartsTheBoardAndTheCardHelperThatWereRunning(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L102">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L103">        installed.runCardHelper();</span>
+<span class="nc" id="L104">        installed.environment().put(&quot;SYMPHONY_FAKE_KILL_AFTER_STOP&quot;, &quot;1&quot;);</span>
+<span class="nc" id="L105">        ProcessResult killed = installed.update();</span>
+<span class="nc" id="L106">        installed.environment().remove(&quot;SYMPHONY_FAKE_KILL_AFTER_STOP&quot;);</span>
+        // The installer removes this file right after the stop, so only its own record remains.
+<span class="nc" id="L108">        Files.delete(installed.runningPid());</span>
+
+        // when
+<span class="nc" id="L111">        ProcessResult retry = installed.update();</span>
+
+        // then
+<span class="nc" id="L114">        assertThat(killed.exitCode()).as(killed.output()).isNotZero();</span>
+<span class="nc" id="L115">        retry.assertSuccess();</span>
+<span class="nc" id="L116">        assertThat(retry.output()).contains(&quot;Restarting managed workers&quot;);</span>
+<span class="nc" id="L117">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L118">                .containsExactly(</span>
+                        &quot;card-helper stop --all&quot;,
+                        &quot;stop&quot;,
+                        &quot;card-helper stop --all&quot;,
+                        &quot;card-helper start --all&quot;,
+<span class="nc" id="L123">                        &quot;start --workflow &quot; + installed.runningWorkflow());</span>
+<span class="nc" id="L124">        assertThat(installed.workerLog()).hasContent(WORKER_LOG);</span>
+<span class="nc" id="L125">        assertThat(installed.restartRecord()).doesNotExist();</span>
+<span class="nc" id="L126">        assertThat(installed.lock()).doesNotExist();</span>
+<span class="nc" id="L127">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void updateKilledDuringTheReplacementIsFinishedByARetry(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L133">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L134">        Files.delete(installed.runningPid());</span>
+<span class="nc" id="L135">        Files.writeString(installed.restartRecord(), installed.runningWorkflow() + &quot;\n&quot;);</span>
+<span class="nc" id="L136">        Files.move(installed.appHome(), installed.appHome().resolveSibling(&quot;.app.symphony-previous&quot;));</span>
+
+        // when
+<span class="nc" id="L139">        ProcessResult retry = installed.update();</span>
+
+        // then
+<span class="nc" id="L142">        retry.assertSuccess();</span>
+<span class="nc" id="L143">        assertThat(retry.output()).contains(&quot;Update plan&quot;, &quot;Restored the app that an interrupted update left aside&quot;);</span>
+<span class="nc" id="L144">        assertThat(installed.runnableApp()).hasContent(&quot;placeholder app\n&quot;);</span>
+<span class="nc" id="L145">        assertThat(installed.workerRequests()).containsExactly(&quot;start --workflow &quot; + installed.runningWorkflow());</span>
+<span class="nc" id="L146">        assertThat(installed.leftovers()).isEmpty();</span>
+<span class="nc" id="L147">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void workerStartedAfterTheStopKeepsTheOldApp(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L153">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L154">        installed.startLateWorkerWhen(&quot;SYMPHONY_FAKE_AFTER_STOP&quot;);</span>
+
+        // when
+<span class="nc" id="L157">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L160">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L161">        assertThat(update.output())</span>
+<span class="nc" id="L162">                .contains(</span>
+                        &quot;a managed worker started during this update&quot;,
+                        &quot;The previous version is still installed, and its workers were started again.&quot;);
+<span class="nc" id="L165">        assertThat(installed.runnableApp()).hasContent(OLD_APP);</span>
+<span class="nc" id="L166">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L167">                .containsExactly(&quot;stop&quot;, &quot;start --workflow &quot; + installed.runningWorkflow());</span>
+<span class="nc" id="L168">        assertThat(installed.restartRecord()).doesNotExist();</span>
+<span class="nc" id="L169">        assertThat(installed.leftovers()).isEmpty();</span>
+<span class="nc" id="L170">    }</span>
+
+    @Test
+    void posixWorkerStartedWhileTheOldAppGoesOfflineRestoresThatApp() throws Exception {
+        // given
+<span class="nc" id="L175">        InstalledApp installed = installedApp(Installer.POSIX);</span>
+<span class="nc" id="L176">        installed.afterFirstAppMove(installed.lateWorker(installed.runningWorkflow(), installed.runningPid()));</span>
+
+        // when
+<span class="nc" id="L179">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L182">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L183">        assertThat(update.output()).contains(&quot;a managed worker started during this update&quot;);</span>
+<span class="nc" id="L184">        assertThat(installed.runnableApp()).hasContent(OLD_APP);</span>
+<span class="nc" id="L185">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L186">                .containsExactly(&quot;stop&quot;, &quot;start --workflow &quot; + installed.runningWorkflow());</span>
+<span class="nc" id="L187">        assertThat(installed.leftovers()).isEmpty();</span>
+<span class="nc" id="L188">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void failureBeforeTheReplacementBringsTheCardHelperBack(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L194">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L195">        installed.runCardHelper();</span>
+<span class="nc" id="L196">        installed.startLateWorkerWhen(&quot;SYMPHONY_FAKE_AFTER_STOP&quot;);</span>
+
+        // when
+<span class="nc" id="L199">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L202">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L203">        assertThat(update.output())</span>
+<span class="nc" id="L204">                .contains(</span>
+                        &quot;The previous version is still installed, and its workers were started again.&quot;,
+                        &quot;The card helper of the previous version was started again.&quot;)
+<span class="nc" id="L207">                .doesNotContain(&quot;The card helper is stopped&quot;);</span>
+<span class="nc" id="L208">        assertThat(installed.runnableApp()).hasContent(OLD_APP);</span>
+<span class="nc" id="L209">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L210">                .containsExactly(</span>
+                        &quot;card-helper stop --all&quot;,
+                        &quot;stop&quot;,
+<span class="nc" id="L213">                        &quot;start --workflow &quot; + installed.runningWorkflow(),</span>
+                        &quot;card-helper start --all&quot;);
+<span class="nc" id="L215">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void previousCardHelperThatDoesNotComeBackKeepsNoWorkerStopped(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L221">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L222">        installed.runCardHelper();</span>
+<span class="nc" id="L223">        installed.startLateWorkerWhen(&quot;SYMPHONY_FAKE_AFTER_STOP&quot;);</span>
+<span class="nc" id="L224">        installed.environment().put(&quot;SYMPHONY_FAKE_START_STATUS&quot;, &quot;3&quot;);</span>
+<span class="nc" id="L225">        installed.environment().put(&quot;SYMPHONY_FAKE_CARD_HELPER_FAILURE&quot;, &quot;start&quot;);</span>
+
+        // when
+<span class="nc" id="L228">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L231">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L232">        assertThat(update.output())</span>
+<span class="nc" id="L233">                .contains(</span>
+                        &quot;The previous version is still installed, and its workers were started again.&quot;,
+                        &quot;The card helper is stopped, so symphony-trello card commands are unavailable. To start it, run:&quot;,
+                        &quot;card-helper start --all&quot;)
+<span class="nc" id="L237">                .doesNotContain(&quot;To start them yourself&quot;);</span>
+<span class="nc" id="L238">        assertThat(installed.restartRecord()).doesNotExist();</span>
+<span class="nc" id="L239">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void cardHelperThatDoesNotStopEndsTheUpdateWithRunningWorkers(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L245">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L246">        installed.runCardHelper();</span>
+<span class="nc" id="L247">        installed.environment().put(&quot;SYMPHONY_FAKE_CARD_HELPER_FAILURE&quot;, &quot;stop&quot;);</span>
+
+        // when
+<span class="nc" id="L250">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L253">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L254">        assertThat(update.output()).doesNotContain(&quot;To start them yourself&quot;, &quot;The card helper is stopped&quot;);</span>
+<span class="nc" id="L255">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L256">                .containsExactly(</span>
+                        &quot;card-helper stop --all&quot;,
+<span class="nc" id="L258">                        &quot;start --workflow &quot; + installed.runningWorkflow(),</span>
+                        &quot;card-helper start --all&quot;);
+<span class="nc" id="L260">        assertThat(installed.runnableApp()).hasContent(OLD_APP);</span>
+<span class="nc" id="L261">        assertThat(installed.restartRecord()).doesNotExist();</span>
+<span class="nc" id="L262">        assertThat(installed.leftovers()).isEmpty();</span>
+<span class="nc" id="L263">    }</span>
+
+    /// `start` exits with 3 when the worker runs and only the card helper failed.
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void singleRestartedBoardWithoutACardHelperCountsAsStarted(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L270">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L271">        installed.environment().put(&quot;SYMPHONY_FAKE_START_STATUS&quot;, &quot;3&quot;);</span>
+
+        // when
+<span class="nc" id="L274">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L277">        assertThat(update.exitCode()).as(update.output()).isEqualTo(3);</span>
+<span class="nc" id="L278">        assertThat(update.output())</span>
+<span class="nc" id="L279">                .contains(</span>
+                        &quot;Managed workers started&quot;,
+                        &quot;The managed workers were started, but the card helper was not&quot;,
+                        &quot;card-helper start&quot;)
+<span class="nc" id="L283">                .doesNotContain(&quot;Installer stopped during&quot;, &quot;To start them yourself&quot;);</span>
+<span class="nc" id="L284">        assertThat(installed.restartRecord()).doesNotExist();</span>
+<span class="nc" id="L285">        assertThat(installed.leftovers()).isEmpty();</span>
+<span class="nc" id="L286">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void failureAfterTheReplacementStartsNothingBeforeARetrySucceeds(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L292">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L293">        installed.runCardHelper();</span>
+<span class="nc" id="L294">        Path hiddenArchive = installed.archive().resolveSibling(&quot;hidden&quot;);</span>
+<span class="nc" id="L295">        installed.environment().put(&quot;SYMPHONY_FAKE_MIGRATION_FAILURE&quot;, &quot;1&quot;);</span>
+<span class="nc" id="L296">        ProcessResult failed = installed.update();</span>
+<span class="nc" id="L297">        installed.environment().remove(&quot;SYMPHONY_FAKE_MIGRATION_FAILURE&quot;);</span>
+<span class="nc" id="L298">        Files.move(installed.archive(), hiddenArchive);</span>
+<span class="nc" id="L299">        ProcessResult failedRetry = installed.update();</span>
+<span class="nc" id="L300">        List&lt;String&gt; requestsBeforeSuccess = installed.workerRequests();</span>
+<span class="nc" id="L301">        Files.move(hiddenArchive, installed.archive());</span>
+
+        // when
+<span class="nc" id="L304">        ProcessResult retry = installed.update();</span>
+
+        // then
+<span class="nc" id="L307">        assertThat(List.of(failed, failedRetry)).allSatisfy(update -&gt; {</span>
+<span class="nc" id="L308">            assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L309">            assertThat(update.output())</span>
+<span class="nc" id="L310">                    .contains(</span>
+                            &quot;Rerunning the installer starts them again. To start them yourself, run:&quot;,
+<span class="nc" id="L312">                            &quot;start --workflow '&quot; + installed.runningWorkflow() + &quot;'&quot;,</span>
+                            &quot;card-helper start --all&quot;)
+<span class="nc" id="L314">                    .doesNotContain(installed.stoppedWorkflow().toString());</span>
+<span class="nc" id="L315">        });</span>
+<span class="nc" id="L316">        assertThat(requestsBeforeSuccess).containsExactly(&quot;card-helper stop --all&quot;, &quot;stop&quot;);</span>
+<span class="nc" id="L317">        retry.assertSuccess();</span>
+<span class="nc" id="L318">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L319">                .endsWith(&quot;card-helper start --all&quot;, &quot;start --workflow &quot; + installed.runningWorkflow());</span>
+<span class="nc" id="L320">        assertThat(installed.restartRecord()).doesNotExist();</span>
+<span class="nc" id="L321">    }</span>
+
+    /// systemd runs ExecStop of an active service before it starts the service again.
+    @Test
+    void failedRestartOfAnActiveServiceKeepsTheBoardForTheNextRun() throws Exception {
+        // given
+<span class="nc" id="L327">        InstalledApp installed = installedApp(Installer.POSIX);</span>
+        // The installer uses the service only when no board was stopped before the update.
+<span class="nc" id="L329">        Files.writeString(installed.home().resolve(&quot;worker-state/WORKFLOW.stopped.md.bbbbbbbbbbbb.pid&quot;), &quot;999999999\n&quot;);</span>
+<span class="nc" id="L330">        installed.environment().put(&quot;SYMPHONY_FAKE_START_STATUS&quot;, &quot;1&quot;);</span>
+<span class="nc" id="L331">        writeExecutable(installed.fakeBin().resolve(&quot;systemctl&quot;), &quot;&quot;&quot;</span>
+                #!/usr/bin/env bash
+                [[ &quot;$2&quot; == restart ]] || exit 0
+                eval &quot;$(sed -n 's/^ExecStop=//p' &quot;$HOME/.config/systemd/user/$3&quot;)&quot;
+                exit 1
+                &quot;&quot;&quot;);
+
+        // when
+<span class="nc" id="L339">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L342">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L343">        assertThat(installed.workerRequests()).containsExactly(&quot;stop&quot;, &quot;stop update=stop&quot;, &quot;start --all&quot;);</span>
+<span class="nc" id="L344">        assertThat(update.output())</span>
+<span class="nc" id="L345">                .contains(</span>
+<span class="nc" id="L346">                        &quot;start --workflow '&quot; + installed.runningWorkflow() + &quot;'&quot;,</span>
+<span class="nc" id="L347">                        &quot;start --workflow '&quot; + installed.stoppedWorkflow() + &quot;'&quot;);</span>
+<span class="nc" id="L348">        assertThat(Files.readAllLines(installed.restartRecord()))</span>
+<span class="nc" id="L349">                .containsExactlyInAnyOrder(</span>
+<span class="nc" id="L350">                        installed.runningWorkflow().toString(),</span>
+<span class="nc" id="L351">                        installed.stoppedWorkflow().toString());</span>
+<span class="nc" id="L352">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void staleWorkerRecordOfAnotherConfigurationStartsNoStoppedBoard(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L358">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L359">        installed.recordWorker(</span>
+<span class="nc" id="L360">                temporaryDirectory.resolve(&quot;other-config/WORKFLOW.stopped.md&quot;), StartRecordFormat.WORKFLOW_AND_ENV);</span>
+
+        // when
+<span class="nc" id="L363">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L366">        update.assertSuccess();</span>
+<span class="nc" id="L367">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L368">                .containsExactly(&quot;stop&quot;, &quot;start --workflow &quot; + installed.runningWorkflow());</span>
+<span class="nc" id="L369">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void secondInstallerForTheSameAppRefusesWhileTheFirstRuns(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L375">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L376">        Path secondOutput = temporaryDirectory.resolve(&quot;second-installer.log&quot;);</span>
+<span class="nc" id="L377">        installed</span>
+<span class="nc" id="L378">                .environment()</span>
+<span class="nc" id="L379">                .put(</span>
+                        &quot;SYMPHONY_FAKE_DURING_DOWNLOAD&quot;,
+                        &quot;unset SYMPHONY_FAKE_DURING_DOWNLOAD; %s &gt;%s 2&gt;&amp;1; echo \&quot;exit=$?\&quot; &gt;&gt;%2$s&quot;
+<span class="nc" id="L382">                                .formatted(</span>
+<span class="nc" id="L383">                                        shellCommand(installed.updateCommand(</span>
+<span class="nc bnc" id="L384" title="All 2 branches missed.">                                                installer == Installer.POSIX ? &quot;bash&quot; : &quot;pwsh&quot;)),</span>
+<span class="nc" id="L385">                                        shellQuote(secondOutput.toString())));</span>
+
+        // when
+<span class="nc" id="L388">        ProcessResult first = installed.update();</span>
+
+        // then
+<span class="nc" id="L391">        first.assertSuccess();</span>
+<span class="nc" id="L392">        assertThat(normalizedWhitespace(Files.readString(secondOutput)))</span>
+<span class="nc" id="L393">                .contains(&quot;another installer is already updating this app&quot;)</span>
+<span class="nc" id="L394">                .doesNotContain(&quot;exit=0&quot;, &quot;To start them yourself&quot;);</span>
+<span class="nc" id="L395">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L396">                .containsExactly(&quot;stop&quot;, &quot;start --workflow &quot; + installed.runningWorkflow());</span>
+<span class="nc" id="L397">        assertThat(installed.leftovers()).isEmpty();</span>
+<span class="nc" id="L398">    }</span>
+
+    /// The PID of a killed installer can belong to another process by the time of the rerun.
+    @Test
+    void lockOfAnEndedInstallerWhosePidIsInUseAgainDoesNotBlock() throws Exception {
+        // given
+<span class="nc" id="L404">        InstalledApp installed = installedApp(Installer.POSIX);</span>
+<span class="nc" id="L405">        Files.createSymbolicLink(</span>
+<span class="nc" id="L406">                installed.lock(), Path.of(ProcessHandle.current().pid() + &quot;-1&quot;));</span>
+
+        // when
+<span class="nc" id="L409">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L412">        update.assertSuccess();</span>
+<span class="nc" id="L413">        assertThat(installed.leftovers()).isEmpty();</span>
+<span class="nc" id="L414">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void checkoutDirectoryThatTheInstallerDidNotCreateIsKept(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L420">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L421">        Path foreign = installed.appHome().resolve(&quot;target/quarkus-app.symphony-previous&quot;);</span>
+<span class="nc" id="L422">        Path file = Files.writeString(Files.createDirectories(foreign).resolve(&quot;notes.txt&quot;), &quot;keep\n&quot;);</span>
+
+        // when
+<span class="nc" id="L425">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L428">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L429">        assertThat(update.output()).contains(&quot;move or rename it, then rerun the installer: &quot; + foreign);</span>
+<span class="nc" id="L430">        assertThat(file).hasContent(&quot;keep\n&quot;);</span>
+<span class="nc" id="L431">        assertThat(installed.workerRequests()).isEmpty();</span>
+<span class="nc" id="L432">        assertThat(installed.runnableApp()).hasContent(OLD_APP);</span>
+<span class="nc" id="L433">    }</span>
+
+    @CsvSource({&quot;POSIX, false&quot;, &quot;POSIX, true&quot;, &quot;POWERSHELL, false&quot;, &quot;POWERSHELL, true&quot;})
+    @ParameterizedTest
+    void unusableRestartRecordPathIsRefusedBeforeWorkersStop(Installer installer, boolean link) throws Exception {
+        // given
+<span class="nc" id="L439">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc bnc" id="L440" title="All 2 branches missed.">        if (link) {</span>
+<span class="nc" id="L441">            Files.createSymbolicLink(installed.restartRecord(), temporaryDirectory.resolve(&quot;elsewhere.txt&quot;));</span>
+        } else {
+<span class="nc" id="L443">            Files.createDirectory(installed.restartRecord());</span>
+        }
+
+        // when
+<span class="nc" id="L447">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L450">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L451">        assertThat(update.output()).contains(&quot;cannot record which boards to start again&quot;);</span>
+<span class="nc" id="L452">        assertThat(installed.workerRequests()).isEmpty();</span>
+<span class="nc" id="L453">        assertThat(installed.runningPid()).exists();</span>
+<span class="nc" id="L454">        assertThat(installed.runnableApp()).hasContent(OLD_APP);</span>
+<span class="nc" id="L455">    }</span>
+
+    /// `launchctl` returns before launchd has run the command, so it cannot tell whether a worker started.
+    @CsvSource({&quot;0, false&quot;, &quot;1, true&quot;})
+    @ParameterizedTest
+    void posixUpdateOnMacOsWaitsForTheResultOfEveryStart(int startStatus, boolean owed) throws Exception {
+        // given
+<span class="nc" id="L462">        InstalledApp installed = installedApp(Installer.POSIX);</span>
+<span class="nc" id="L463">        installed.recordWorker(installed.stoppedWorkflow(), StartRecordFormat.WORKFLOW_ONLY);</span>
+<span class="nc" id="L464">        installed.environment().put(&quot;SYMPHONY_TRELLO_TEST_OS&quot;, &quot;Darwin&quot;);</span>
+<span class="nc" id="L465">        installed.environment().put(&quot;SYMPHONY_FAKE_START_STATUS&quot;, String.valueOf(startStatus));</span>
+<span class="nc" id="L466">        writeExecutable(installed.fakeBin().resolve(&quot;launchctl&quot;), &quot;&quot;&quot;</span>
+                #!/usr/bin/env bash
+                exit 0
+                &quot;&quot;&quot;);
+
+        // when
+<span class="nc" id="L472">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L475">        assertThat(update.exitCode()).as(update.output()).isEqualTo(startStatus);</span>
+<span class="nc" id="L476">        assertThat(update.output()).contains(&quot;macOS LaunchAgent enabled&quot;);</span>
+<span class="nc" id="L477">        assertThat(installed.workerRequests()).endsWith(&quot;start --all&quot;);</span>
+<span class="nc" id="L478">        assertThat(Files.exists(installed.restartRecord())).isEqualTo(owed);</span>
+<span class="nc" id="L479">        assertThat(temporaryDirectory.resolve(&quot;user/Library/LaunchAgents/ch.fmartin.symphony-trello.plist&quot;))</span>
+<span class="nc" id="L480">                .content()</span>
+<span class="nc" id="L481">                .contains(&quot;&lt;string&gt;start&lt;/string&gt;&quot;, &quot;&lt;string&gt;--all&lt;/string&gt;&quot;)</span>
+                // Without this key, launchd ends the workers and the card helper with the start command.
+<span class="nc" id="L483">                .containsIgnoringWhitespaces(&quot;&lt;key&gt;AbandonProcessGroup&lt;/key&gt;&lt;true/&gt;&quot;);</span>
+<span class="nc" id="L484">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void failedRestartKeepsTheBoardForTheNextRun(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L490">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L491">        installed.environment().put(&quot;SYMPHONY_FAKE_START_STATUS&quot;, &quot;1&quot;);</span>
+
+        // when
+<span class="nc" id="L494">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L497">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L498">        assertThat(update.output()).contains(&quot;start --workflow '&quot; + installed.runningWorkflow() + &quot;'&quot;);</span>
+<span class="nc" id="L499">        assertThat(installed.restartRecord())</span>
+<span class="nc" id="L500">                .hasContent(installed.runningWorkflow().toString());</span>
+<span class="nc" id="L501">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void boardsWithTheSameWorkflowFileNameAreToldApartByTheStartRecord(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L507">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L508">        Path other = installed.home().resolve(&quot;config/other/WORKFLOW.running.md&quot;);</span>
+<span class="nc" id="L509">        installed.connect(other, installed.runningWorkflow());</span>
+<span class="nc" id="L510">        Files.delete(installed.runningPid());</span>
+<span class="nc" id="L511">        installed.recordWorker(other, StartRecordFormat.WORKFLOW_AND_ENV);</span>
+
+        // when
+<span class="nc" id="L514">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L517">        update.assertSuccess();</span>
+<span class="nc" id="L518">        assertThat(installed.workerRequests()).containsExactly(&quot;stop&quot;, &quot;start --workflow &quot; + other);</span>
+<span class="nc" id="L519">    }</span>
+
+    @CsvSource({
+        &quot;POSIX, WORKFLOW_ONLY&quot;,
+        &quot;POSIX, WORKFLOW_AND_ENV&quot;,
+        &quot;POWERSHELL, WORKFLOW_ONLY&quot;,
+        &quot;POWERSHELL, WORKFLOW_AND_ENV&quot;
+    })
+    @ParameterizedTest
+    void workerThatEndedOnItsOwnIsRestartedForEveryStartRecordFormat(Installer installer, StartRecordFormat format)
+            throws Exception {
+        // given
+<span class="nc" id="L531">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L532">        Files.delete(installed.runningPid());</span>
+<span class="nc" id="L533">        Path pidFile = installed.recordWorker(installed.runningWorkflow(), format);</span>
+
+        // when
+<span class="nc" id="L536">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L539">        update.assertSuccess();</span>
+<span class="nc" id="L540">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L541">                .containsExactly(&quot;stop&quot;, &quot;start --workflow &quot; + installed.runningWorkflow());</span>
+<span class="nc" id="L542">        assertThat(pidFile).doesNotExist();</span>
+<span class="nc" id="L543">    }</span>
+
+    /// A live process cannot be inspected from PowerShell outside Windows, so
+    /// `InstallerScriptLifecycleTest` covers `install.ps1`.
+    @EnumSource(StartRecordFormat.class)
+    @ParameterizedTest
+    void posixRunningWorkerIsStoppedAndRestartedForEveryStartRecordFormat(StartRecordFormat format) throws Exception {
+        // given
+<span class="nc" id="L551">        InstalledApp installed = installedApp(Installer.POSIX);</span>
+<span class="nc" id="L552">        Files.delete(installed.runningPid());</span>
+<span class="nc" id="L553">        Path pidFile = installed.recordWorker(installed.runningWorkflow(), format);</span>
+<span class="nc" id="L554">        run(installed.environment(), &quot;bash&quot;, &quot;-c&quot;, installed.lateWorker(installed.runningWorkflow(), pidFile))</span>
+<span class="nc" id="L555">                .assertSuccess();</span>
+<span class="nc" id="L556">        long worker = Long.parseLong(Files.readString(pidFile).strip());</span>
+        // Like the CLI, which returns only after the worker has ended.
+<span class="nc" id="L558">        installed</span>
+<span class="nc" id="L559">                .environment()</span>
+<span class="nc" id="L560">                .put(</span>
+                        &quot;SYMPHONY_FAKE_AFTER_STOP&quot;,
+                        &quot;kill -KILL %1$d; while [[ -n \&quot;$(tr -d '\\0' 2&gt;/dev/null &lt;/proc/%1$d/cmdline)\&quot; ]]; do sleep 0.05; done&quot;
+<span class="nc" id="L563">                                .formatted(worker));</span>
+
+        // when
+<span class="nc" id="L566">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L569">        update.assertSuccess();</span>
+<span class="nc" id="L570">        assertThat(processStopsWithin(worker, 10)).as(&quot;the worker has stopped&quot;).isTrue();</span>
+<span class="nc" id="L571">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L572">                .containsExactly(&quot;stop&quot;, &quot;start --workflow &quot; + installed.runningWorkflow());</span>
+<span class="nc" id="L573">        assertThat(pidFile).doesNotExist();</span>
+<span class="nc" id="L574">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void updateSaysWhenItCannotTellWhichBoardAWorkerRecordBelongsTo(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L580">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L581">        installed.connect(installed.home().resolve(&quot;config/other/WORKFLOW.running.md&quot;), installed.runningWorkflow());</span>
+
+        // when
+<span class="nc" id="L584">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L587">        update.assertSuccess();</span>
+<span class="nc" id="L588">        assertThat(normalizedWhitespace(update.output()))</span>
+<span class="nc" id="L589">                .contains(&quot;the update cannot restart it. Start its board yourself: &quot; + installed.runningPid());</span>
+<span class="nc" id="L590">        assertThat(installed.workerRequests()).containsExactly(&quot;stop&quot;);</span>
+<span class="nc" id="L591">    }</span>
+
+    /// The lock and the set-aside app get their names from the prefix.
+    @CsvSource({&quot;POSIX, app/&quot;, &quot;POSIX, app//.&quot;, &quot;POSIX, config/../app&quot;, &quot;POWERSHELL, app/&quot;, &quot;POWERSHELL, app//.&quot;})
+    @ParameterizedTest
+    void otherSpellingOfThePrefixFinishesTheSameInterruptedUpdate(Installer installer, String spelling)
+            throws Exception {
+        // given
+<span class="nc" id="L599">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L600">        Files.move(installed.appHome(), installed.appHome().resolveSibling(&quot;.app.symphony-previous&quot;));</span>
+
+        // when
+<span class="nc" id="L603">        ProcessResult retry = installed.update(&quot;--prefix&quot;, installed.home() + &quot;/&quot; + spelling);</span>
+
+        // then
+<span class="nc" id="L606">        retry.assertSuccess();</span>
+<span class="nc" id="L607">        assertThat(retry.output()).contains(&quot;Restored the app that an interrupted update left aside&quot;);</span>
+<span class="nc" id="L608">        assertThat(installed.runnableApp()).hasContent(&quot;placeholder app\n&quot;);</span>
+<span class="nc" id="L609">        assertThat(installed.leftovers()).isEmpty();</span>
+<span class="nc" id="L610">    }</span>
+
+    @Test
+    void posixInterruptedUpdateIsNotFinishedInASiblingPrefix() throws Exception {
+        // given
+<span class="nc" id="L615">        InstalledApp installed = installedApp(Installer.POSIX);</span>
+<span class="nc" id="L616">        Path apps = Files.createDirectory(temporaryDirectory.resolve(&quot;apps&quot;));</span>
+<span class="nc" id="L617">        Path app = Files.move(installed.appHome(), apps.resolve(&quot;first&quot;));</span>
+<span class="nc" id="L618">        installed.afterFirstAppMove(&quot;kill -KILL \&quot;$PPID\&quot;&quot;);</span>
+<span class="nc" id="L619">        ProcessResult killed = installed.update(&quot;--prefix&quot;, app + &quot;/&quot;);</span>
+<span class="nc" id="L620">        Files.delete(installed.fakeBin().resolve(&quot;mv&quot;));</span>
+
+        // when
+<span class="nc" id="L623">        ProcessResult sibling = installed.update(&quot;--prefix&quot;, apps.resolve(&quot;second&quot;) + &quot;/&quot;);</span>
+<span class="nc" id="L624">        ProcessResult retry = installed.update(&quot;--prefix&quot;, app + &quot;/&quot;);</span>
+
+        // then
+<span class="nc" id="L627">        assertThat(killed.exitCode()).as(killed.output()).isNotZero();</span>
+<span class="nc" id="L628">        sibling.assertSuccess();</span>
+<span class="nc" id="L629">        assertThat(sibling.output()).doesNotContain(&quot;Restored the app&quot;);</span>
+<span class="nc" id="L630">        retry.assertSuccess();</span>
+<span class="nc" id="L631">        assertThat(retry.output()).contains(&quot;Restored the app that an interrupted update left aside&quot;);</span>
+<span class="nc" id="L632">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void directoryCreatedLateAtTheSetAsidePathIsKept(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L638">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L639">        Path late = installed.home().resolve(&quot;.app.symphony-previous&quot;);</span>
+<span class="nc" id="L640">        installed.environment().put(&quot;SYMPHONY_FAKE_DURING_DOWNLOAD&quot;, createNotes(late));</span>
+
+        // when
+<span class="nc" id="L643">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L646">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L647">        assertThat(normalizedWhitespace(update.output()))</span>
+<span class="nc" id="L648">                .contains(&quot;move or rename it, then rerun the installer: &quot; + late);</span>
+<span class="nc" id="L649">        assertThat(late).isDirectoryContaining(&quot;glob:**/notes.txt&quot;);</span>
+<span class="nc" id="L650">        assertThat(installed.runnableApp()).hasContent(OLD_APP);</span>
+<span class="nc" id="L651">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L652">                .containsExactly(&quot;stop&quot;, &quot;start --workflow &quot; + installed.runningWorkflow());</span>
+<span class="nc" id="L653">        assertThat(installed.restartRecord()).doesNotExist();</span>
+<span class="nc" id="L654">    }</span>
+
+    @Test
+    void posixDirectoryCreatedLateAtTheAppPathKeepsThePreviousApp() throws Exception {
+        // given
+<span class="nc" id="L659">        InstalledApp installed = installedApp(Installer.POSIX);</span>
+<span class="nc" id="L660">        installed.afterFirstAppMove(createNotes(installed.appHome()));</span>
+
+        // when
+<span class="nc" id="L663">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L666">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L667">        assertThat(update.output()).contains(&quot;cannot put the previous app back&quot;);</span>
+<span class="nc" id="L668">        assertThat(installed.appHome()).isDirectoryContaining(&quot;glob:**/notes.txt&quot;);</span>
+<span class="nc" id="L669">        assertThat(installed.home().resolve(&quot;.app.symphony-previous/target/quarkus-app/quarkus-run.jar&quot;))</span>
+<span class="nc" id="L670">                .hasContent(OLD_APP);</span>
+
+        // when
+<span class="nc" id="L673">        Files.delete(installed.fakeBin().resolve(&quot;mv&quot;));</span>
+<span class="nc" id="L674">        ProcessResult next = installed.update();</span>
+
+        // then
+<span class="nc" id="L677">        installed.assertRefusedWithBothApps(next);</span>
+<span class="nc" id="L678">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void directoryInPlaceOfAnInterruptedUpdateKeepsThePreviousAppUntilItIsMovedAway(Installer installer)
+            throws Exception {
+        // given
+<span class="nc" id="L685">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L686">        Files.move(installed.appHome(), installed.appHome().resolveSibling(&quot;.app.symphony-previous&quot;));</span>
+<span class="nc" id="L687">        Files.writeString(Files.createDirectory(installed.appHome()).resolve(&quot;notes.txt&quot;), &quot;keep\n&quot;);</span>
+
+        // when
+<span class="nc" id="L690">        ProcessResult blocked = installed.update();</span>
+
+        // then
+<span class="nc" id="L693">        installed.assertRefusedWithBothApps(blocked);</span>
+
+        // when
+<span class="nc" id="L696">        Files.move(installed.appHome(), installed.appHome().resolveSibling(&quot;notes&quot;));</span>
+<span class="nc" id="L697">        ProcessResult next = installed.update();</span>
+
+        // then
+<span class="nc" id="L700">        next.assertSuccess();</span>
+<span class="nc" id="L701">        assertThat(next.output()).contains(&quot;Restored the app that an interrupted update left aside&quot;);</span>
+<span class="nc" id="L702">        assertThat(installed.runnableApp()).hasContent(&quot;placeholder app\n&quot;);</span>
+<span class="nc" id="L703">        assertThat(installed.leftovers()).isEmpty();</span>
+<span class="nc" id="L704">    }</span>
+
+    @CsvSource({&quot;POSIX, true&quot;, &quot;POSIX, false&quot;, &quot;POWERSHELL, true&quot;, &quot;POWERSHELL, false&quot;})
+    @ParameterizedTest
+    void directoryThatAppearsAtTheAppPathDuringTheDownloadIsLeftAlone(Installer installer, boolean freshInstall)
+            throws Exception {
+        // given
+<span class="nc" id="L711">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L712">        Path movedApp = temporaryDirectory.resolve(&quot;moved-app&quot;);</span>
+<span class="nc" id="L713">        String replaceApp = &quot;mv %s %s &amp;&amp; %s&quot;</span>
+<span class="nc" id="L714">                .formatted(</span>
+<span class="nc" id="L715">                        shellQuote(installed.appHome().toString()),</span>
+<span class="nc" id="L716">                        shellQuote(movedApp.toString()),</span>
+<span class="nc" id="L717">                        createNotes(installed.appHome()));</span>
+<span class="nc bnc" id="L718" title="All 2 branches missed.">        if (freshInstall) {</span>
+<span class="nc" id="L719">            Files.move(installed.appHome(), movedApp);</span>
+<span class="nc" id="L720">            Files.delete(installed.runningPid());</span>
+        }
+<span class="nc" id="L722">        installed</span>
+<span class="nc" id="L723">                .environment()</span>
+<span class="nc bnc" id="L724" title="All 2 branches missed.">                .put(&quot;SYMPHONY_FAKE_DURING_DOWNLOAD&quot;, freshInstall ? createNotes(installed.appHome()) : replaceApp);</span>
+
+        // when
+<span class="nc" id="L727">        ProcessResult install = installed.update();</span>
+
+        // then
+<span class="nc" id="L730">        assertThat(install.exitCode()).as(install.output()).isNotZero();</span>
+<span class="nc" id="L731">        assertThat(normalizedWhitespace(install.output()))</span>
+<span class="nc" id="L732">                .contains(&quot;move or rename it, then rerun the installer: &quot; + installed.appHome());</span>
+<span class="nc" id="L733">        assertThat(installed.appHome().toFile().list()).containsExactly(&quot;notes.txt&quot;);</span>
+<span class="nc" id="L734">        assertThat(installed.workerRequests()).isEmpty();</span>
+<span class="nc" id="L735">        assertThat(installed.leftovers()).isEmpty();</span>
+<span class="nc" id="L736">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void checkoutThatAppearsAtTheAppPathDuringTheBuildIsLeftAlone(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L742">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L743">        Files.move(installed.appHome(), temporaryDirectory.resolve(&quot;moved-app&quot;));</span>
+<span class="nc" id="L744">        Files.delete(installed.runningPid());</span>
+<span class="nc" id="L745">        Path source = createPowerShellSourceRepository(temporaryDirectory);</span>
+<span class="nc" id="L746">        Path wrapper = source.resolve(installer.mavenWrapper);</span>
+<span class="nc" id="L747">        Files.writeString(</span>
+                wrapper,
+                &quot;\n%s &amp;&amp; mkdir %s\n&quot;
+<span class="nc" id="L750">                        .formatted(</span>
+<span class="nc" id="L751">                                createNotes(installed.appHome()),</span>
+<span class="nc" id="L752">                                shellQuote(installed.appHome().resolve(&quot;.git&quot;).toString())),</span>
+                StandardOpenOption.APPEND);
+<span class="nc" id="L754">        run(Map.of(), &quot;git&quot;, &quot;-C&quot;, source.toString(), &quot;commit&quot;, &quot;-qam&quot;, &quot;Create a checkout&quot;)</span>
+<span class="nc" id="L755">                .assertSuccess();</span>
+<span class="nc" id="L756">        installed.environment().put(&quot;SYMPHONY_TRELLO_REPO_URL&quot;, source.toString());</span>
+<span class="nc" id="L757">        installed.environment().put(&quot;SYMPHONY_TRELLO_REF&quot;, &quot;main&quot;);</span>
+
+        // when
+<span class="nc" id="L760">        ProcessResult install = installed.update();</span>
+
+        // then
+<span class="nc" id="L763">        assertThat(install.exitCode()).as(install.output()).isNotZero();</span>
+<span class="nc" id="L764">        assertThat(normalizedWhitespace(install.output()))</span>
+<span class="nc" id="L765">                .contains(&quot;move or rename it, then rerun the installer: &quot; + installed.appHome());</span>
+<span class="nc" id="L766">        assertThat(installed.appHome().toFile().list()).containsExactlyInAnyOrder(&quot;.git&quot;, &quot;notes.txt&quot;);</span>
+<span class="nc" id="L767">        assertThat(installed.leftovers()).isEmpty();</span>
+<span class="nc" id="L768">    }</span>
+
+    /// A deletion can remove the mark of the installer first and then stop at a file that is in use.
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void unfinishedCleanupFailsNeitherThisUpdateNorTheNextOne(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L775">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L776">        installed.stopDeletionsOfReplacedAppsHalfway();</span>
+
+        // when
+<span class="nc" id="L779">        ProcessResult update = installed.update();</span>
+<span class="nc" id="L780">        ProcessResult next = installed.update();</span>
+
+        // then
+<span class="nc" id="L783">        update.assertSuccess();</span>
+<span class="nc" id="L784">        assertThat(update.output()).contains(&quot;Could not remove the replaced app&quot;);</span>
+<span class="nc" id="L785">        next.assertSuccess();</span>
+<span class="nc" id="L786">        assertThat(installed.runnableApp()).hasContent(&quot;placeholder app\n&quot;);</span>
+<span class="nc" id="L787">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void workerStartedWhileTheCardHelperStopsKeepsRunning(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L793">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L794">        installed.runCardHelper();</span>
+<span class="nc" id="L795">        Path latePid = installed.home().resolve(&quot;worker-state/WORKFLOW.stopped.md.bbbbbbbbbbbb.pid&quot;);</span>
+<span class="nc" id="L796">        installed.startLateWorkerWhen(&quot;SYMPHONY_FAKE_AFTER_CARD_HELPER_STOP&quot;, installed.stoppedWorkflow(), latePid);</span>
+
+        // when
+<span class="nc" id="L799">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L802">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L803">        assertThat(update.output()).contains(&quot;a managed worker started during this update&quot;);</span>
+<span class="nc" id="L804">        assertThat(latePid).exists();</span>
+<span class="nc" id="L805">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L806">                .containsExactly(</span>
+                        &quot;card-helper stop --all&quot;,
+                        &quot;stop&quot;,
+<span class="nc" id="L809">                        &quot;start --workflow &quot; + installed.runningWorkflow(),</span>
+                        &quot;card-helper start --all&quot;);
+<span class="nc" id="L811">        assertThat(installed.runnableApp()).hasContent(OLD_APP);</span>
+<span class="nc" id="L812">    }</span>
+
+    /// Version 1.2.0 has no card helper, but a newer version can have left the directory of one.
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void previousVersionWithoutACardHelperIsUpdated(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L819">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L820">        Files.createDirectories(installed.home().resolve(&quot;worker-state/card-helper&quot;));</span>
+<span class="nc" id="L821">        installed.useCommandWithoutCardHelper();</span>
+
+        // when
+<span class="nc" id="L824">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L827">        update.assertSuccess();</span>
+<span class="nc" id="L828">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L829">                .containsExactly(&quot;stop&quot;, &quot;card-helper start --all&quot;, &quot;start --workflow &quot; + installed.runningWorkflow());</span>
+<span class="nc" id="L830">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void boardsOfASelectedManifestAreRestarted(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L836">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L837">        Path manifest = temporaryDirectory.resolve(&quot;selected-boards.json&quot;);</span>
+<span class="nc" id="L838">        Files.move(installed.home().resolve(&quot;config/connected-boards.json&quot;), manifest);</span>
+<span class="nc" id="L839">        installed.environment().put(&quot;SYMPHONY_TRELLO_MANIFEST&quot;, manifest.toString());</span>
+
+        // when
+<span class="nc" id="L842">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L845">        update.assertSuccess();</span>
+<span class="nc" id="L846">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L847">                .containsExactly(&quot;stop&quot;, &quot;start --workflow &quot; + installed.runningWorkflow());</span>
+<span class="nc" id="L848">    }</span>
+
+    @Test
+    void posixFailedRewriteOfTheRestartRecordKeepsTheOldOne() throws Exception {
+        // given
+<span class="nc" id="L853">        assumeTrue(Files.exists(Path.of(&quot;/dev/full&quot;)));</span>
+<span class="nc" id="L854">        InstalledApp installed = installedApp(Installer.POSIX);</span>
+<span class="nc" id="L855">        String owed = &quot;/another/manifest/WORKFLOW.owed.md&quot;;</span>
+<span class="nc" id="L856">        Files.writeString(installed.restartRecord(), owed + &quot;\n&quot;);</span>
+<span class="nc" id="L857">        installed.fillTheDiskAfterTheFirstStart();</span>
+
+        // when
+<span class="nc" id="L860">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L863">        assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L864">        assertThat(update.output()).contains(&quot;cannot update the list of boards to start again&quot;);</span>
+<span class="nc" id="L865">        assertThat(installed.restartRecord()).isRegularFile().hasContent(installed.runningWorkflow() + &quot;\n&quot; + owed);</span>
+
+        // when
+<span class="nc" id="L868">        Files.delete(installed.fakeBin().resolve(&quot;mktemp&quot;));</span>
+<span class="nc" id="L869">        ProcessResult retry = installed.update();</span>
+
+        // then
+<span class="nc" id="L872">        retry.assertSuccess();</span>
+<span class="nc" id="L873">        assertThat(installed.restartRecord()).hasContent(owed);</span>
+<span class="nc" id="L874">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void updateWithAnotherManifestKeepsTheBoardsThatAnInterruptedOneOwes(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L880">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L881">        Path owed = installed.home().resolve(&quot;config/WORKFLOW.owed.md&quot;);</span>
+<span class="nc" id="L882">        Path manifest = Files.writeString(</span>
+<span class="nc" id="L883">                temporaryDirectory.resolve(&quot;selected-boards.json&quot;),</span>
+<span class="nc" id="L884">                &quot;{\&quot;boards\&quot;:[{\&quot;workflowPath\&quot;:\&quot;%s\&quot;}]}&quot;.formatted(owed));</span>
+<span class="nc" id="L885">        Path pidFile = installed.recordWorker(owed, StartRecordFormat.WORKFLOW_ONLY);</span>
+<span class="nc" id="L886">        installed.environment().put(&quot;SYMPHONY_TRELLO_MANIFEST&quot;, manifest.toString());</span>
+<span class="nc" id="L887">        installed.environment().put(&quot;SYMPHONY_FAKE_KILL_AFTER_STOP&quot;, &quot;1&quot;);</span>
+<span class="nc" id="L888">        ProcessResult killed = installed.update();</span>
+<span class="nc" id="L889">        installed.environment().remove(&quot;SYMPHONY_FAKE_KILL_AFTER_STOP&quot;);</span>
+<span class="nc" id="L890">        Files.delete(pidFile);</span>
+
+        // when
+<span class="nc" id="L893">        installed.environment().remove(&quot;SYMPHONY_TRELLO_MANIFEST&quot;);</span>
+<span class="nc" id="L894">        ProcessResult other = installed.update();</span>
+
+        // then
+<span class="nc" id="L897">        assertThat(killed.exitCode()).as(killed.output()).isNotZero();</span>
+<span class="nc" id="L898">        other.assertSuccess();</span>
+<span class="nc" id="L899">        assertThat(installed.restartRecord()).hasContent(owed.toString());</span>
+
+        // when
+<span class="nc" id="L902">        installed.environment().put(&quot;SYMPHONY_TRELLO_MANIFEST&quot;, manifest.toString());</span>
+<span class="nc" id="L903">        ProcessResult retry = installed.update();</span>
+
+        // then
+<span class="nc" id="L906">        retry.assertSuccess();</span>
+<span class="nc" id="L907">        assertThat(installed.workerRequests())</span>
+<span class="nc" id="L908">                .containsExactly(&quot;stop&quot;, &quot;stop&quot;, &quot;start --workflow &quot; + installed.runningWorkflow(), &quot;start --all&quot;);</span>
+<span class="nc" id="L909">        assertThat(installed.restartRecord()).doesNotExist();</span>
+<span class="nc" id="L910">    }</span>
+
+    /// The first start after an update from 1.x moves a board to a managed copy of its workflow.
+    @CsvSource({&quot;POSIX, false&quot;, &quot;POSIX, true&quot;, &quot;POWERSHELL, false&quot;, &quot;POWERSHELL, true&quot;})
+    @ParameterizedTest
+    void boardThatMovedToAManagedCopyBeforeItsStartFailedIsRestarted(Installer installer, boolean allBoardsRan)
+            throws Exception {
+        // given
+<span class="nc" id="L918">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L919">        Path external = temporaryDirectory.resolve(&quot;WORKFLOW.external.md&quot;);</span>
+<span class="nc" id="L920">        Path managed = installed.home().resolve(&quot;config/WORKFLOW.queue.md&quot;);</span>
+<span class="nc" id="L921">        Path manifest = installed.home().resolve(&quot;config/connected-boards.json&quot;);</span>
+<span class="nc" id="L922">        Files.delete(installed.runningPid());</span>
+<span class="nc" id="L923">        installed.recordWorker(external, StartRecordFormat.WORKFLOW_ONLY);</span>
+<span class="nc bnc" id="L924" title="All 2 branches missed.">        String boards = allBoardsRan</span>
+<span class="nc" id="L925">                ? &quot;{\&quot;boards\&quot;:[{\&quot;workflowPath\&quot;:\&quot;%s\&quot;}]}&quot;</span>
+<span class="nc" id="L926">                : &quot;{\&quot;boards\&quot;:[{\&quot;workflowPath\&quot;:\&quot;%s\&quot;},{\&quot;workflowPath\&quot;:\&quot;&quot; + installed.stoppedWorkflow() + &quot;\&quot;}]}&quot;;</span>
+<span class="nc" id="L927">        Files.writeString(manifest, boards.formatted(external));</span>
+<span class="nc" id="L928">        installed</span>
+<span class="nc" id="L929">                .environment()</span>
+<span class="nc" id="L930">                .put(</span>
+                        &quot;SYMPHONY_FAKE_DURING_START&quot;,
+                        &quot;echo %s &gt;&gt;%s; echo %s &gt;%s; exit 1&quot;
+<span class="nc" id="L933">                                .formatted(</span>
+<span class="nc" id="L934">                                        shellQuote(managed.toString()),</span>
+<span class="nc" id="L935">                                        shellQuote(installed.restartRecord().toString()),</span>
+<span class="nc" id="L936">                                        shellQuote(boards.formatted(managed)),</span>
+<span class="nc" id="L937">                                        shellQuote(manifest.toString())));</span>
+<span class="nc" id="L938">        ProcessResult failed = installed.update();</span>
+<span class="nc" id="L939">        installed.environment().remove(&quot;SYMPHONY_FAKE_DURING_START&quot;);</span>
+<span class="nc" id="L940">        Files.writeString(installed.log(), &quot;&quot;);</span>
+
+        // when
+<span class="nc" id="L943">        ProcessResult retry = installed.update();</span>
+
+        // then
+<span class="nc" id="L946">        assertThat(failed.exitCode()).as(failed.output()).isNotZero();</span>
+<span class="nc" id="L947">        retry.assertSuccess();</span>
+<span class="nc" id="L948">        assertThat(installed.workerRequests())</span>
+<span class="nc bnc" id="L949" title="All 2 branches missed.">                .containsExactly(allBoardsRan ? &quot;start --all&quot; : &quot;start --workflow &quot; + managed);</span>
+<span class="nc" id="L950">    }</span>
+
+    @EnumSource(Installer.class)
+    @ParameterizedTest
+    void boardThatIsDisconnectedDuringTheUpdateLeavesTheRecord(Installer installer) throws Exception {
+        // given
+<span class="nc" id="L956">        InstalledApp installed = installedApp(installer);</span>
+<span class="nc" id="L957">        installed</span>
+<span class="nc" id="L958">                .environment()</span>
+<span class="nc" id="L959">                .put(</span>
+                        &quot;SYMPHONY_FAKE_AFTER_STOP&quot;,
+                        &quot;echo '{\&quot;boards\&quot;:[]}' &gt;&quot;
+<span class="nc" id="L962">                                + shellQuote(installed</span>
+<span class="nc" id="L963">                                        .home()</span>
+<span class="nc" id="L964">                                        .resolve(&quot;config/connected-boards.json&quot;)</span>
+<span class="nc" id="L965">                                        .toString()));</span>
+
+        // when
+<span class="nc" id="L968">        ProcessResult update = installed.update();</span>
+
+        // then
+<span class="nc" id="L971">        update.assertSuccess();</span>
+<span class="nc" id="L972">        assertThat(installed.workerRequests()).containsExactly(&quot;stop&quot;);</span>
+<span class="nc" id="L973">        assertThat(installed.restartRecord()).doesNotExist();</span>
+<span class="nc" id="L974">    }</span>
+
+    /// Mounts need privileges, so a prepared mount table stands in for the one of the kernel.
+    @CsvSource({&quot;app/user data, true&quot;, &quot;app, true&quot;, &quot;app-other, false&quot;})
+    @ParameterizedTest
+    void posixUpdateRefusesOnlyAMountBelowTheApp(String mount, boolean refused) throws Exception {
+        // given
+<span class="nc" id="L981">        InstalledApp installed = installedApp(Installer.POSIX);</span>
+<span class="nc" id="L982">        Path mounts = Files.writeString(</span>
+<span class="nc" id="L983">                temporaryDirectory.resolve(&quot;mountinfo&quot;),</span>
+                &quot;22 1 0:21 / / rw - ext4 /dev/sda1 rw\n36 22 0:50 / %s rw - tmpfs tmpfs rw\n&quot;
+<span class="nc" id="L985">                        .formatted(installed.home().resolve(mount).toString().replace(&quot; &quot;, &quot;\\040&quot;)));</span>
+<span class="nc" id="L986">        Path script = Files.writeString(</span>
+<span class="nc" id="L987">                temporaryDirectory.resolve(&quot;install-with-mounts.sh&quot;),</span>
+<span class="nc" id="L988">                Files.readString(installed.script()).replace(&quot;/proc/self/mountinfo&quot;, shellQuote(mounts.toString())));</span>
+
+        // when
+<span class="nc" id="L991">        ProcessResult update = installed.withScript(script).update();</span>
+
+        // then
+<span class="nc bnc" id="L994" title="All 2 branches missed.">        assertThat(update.exitCode() != 0).as(update.output()).isEqualTo(refused);</span>
+<span class="nc" id="L995">        assertThat(update.output()</span>
+<span class="nc" id="L996">                        .contains(&quot;unmount this path, then rerun the installer: &quot;</span>
+<span class="nc" id="L997">                                + installed.home().resolve(mount)))</span>
+<span class="nc" id="L998">                .as(update.output())</span>
+<span class="nc" id="L999">                .isEqualTo(refused);</span>
+<span class="nc bnc" id="L1000" title="All 2 branches missed.">        assertThat(installed.runnableApp()).hasContent(refused ? OLD_APP : &quot;placeholder app\n&quot;);</span>
+<span class="nc" id="L1001">    }</span>
+
+    private static String createNotes(Path directory) {
+<span class="nc" id="L1004">        return &quot;mkdir -p %1$s &amp;&amp; echo keep &gt;%1$s/notes.txt&quot;.formatted(shellQuote(directory.toString()));</span>
+    }
+
+    private static String shellCommand(List&lt;String&gt; command) {
+<span class="nc" id="L1008">        return String.join(</span>
+<span class="nc" id="L1009">                &quot; &quot;, command.stream().map(InstallerScriptFixture::shellQuote).toList());</span>
+    }
+
+    private static String normalizedWhitespace(String output) {
+<span class="nc" id="L1013">        return output.replaceAll(&quot;\\s+&quot;, &quot; &quot;);</span>
+    }
+
+    private InstalledApp installedApp(Installer installer) throws Exception {
+<span class="nc" id="L1017">        assumeFalse(isWindows());</span>
+<span class="nc" id="L1018">        assumeTrue(commandExists(&quot;bash&quot;));</span>
+<span class="nc" id="L1019">        assumeTrue(commandExists(&quot;git&quot;));</span>
+<span class="nc bnc" id="L1020" title="All 2 branches missed.">        List&lt;String&gt; launcher = installer == Installer.POSIX ? List.of(&quot;bash&quot;) : powershellCommand();</span>
+<span class="nc" id="L1021">        assumeFalse(launcher.isEmpty());</span>
+<span class="nc bnc" id="L1022" title="All 2 branches missed.">        Path assets = createReleaseAssets(temporaryDirectory, NEW_VERSION, false, installer == Installer.POWERSHELL);</span>
+<span class="nc bnc" id="L1023" title="All 2 branches missed.">        Path script = installer == Installer.POSIX</span>
+<span class="nc" id="L1024">                ? Path.of(&quot;install.sh&quot;).toAbsolutePath()</span>
+<span class="nc" id="L1025">                : withoutWindowsAutostart(powershellInstallerDownloadingFrom(temporaryDirectory, assets));</span>
+<span class="nc" id="L1026">        Path home = temporaryDirectory.resolve(&quot;interrupted-home&quot;);</span>
+<span class="nc" id="L1027">        Path app = home.resolve(&quot;app&quot;);</span>
+<span class="nc" id="L1028">        Path bin = Files.createDirectories(temporaryDirectory.resolve(&quot;interrupted-bin&quot;));</span>
+<span class="nc" id="L1029">        Path fakeBin = Files.createDirectories(temporaryDirectory.resolve(&quot;interrupted-tools&quot;));</span>
+<span class="nc" id="L1030">        Path log = Files.createFile(temporaryDirectory.resolve(&quot;worker-requests.log&quot;));</span>
+<span class="nc" id="L1031">        Files.createDirectories(app.resolve(&quot;target/quarkus-app&quot;));</span>
+<span class="nc" id="L1032">        Files.writeString(app.resolve(&quot;target/quarkus-app/quarkus-run.jar&quot;), OLD_APP);</span>
+<span class="nc" id="L1033">        Files.writeString(app.resolve(&quot;.symphony-trello-install&quot;), &quot;installer-managed archive\n&quot;);</span>
+<span class="nc" id="L1034">        writeFakeTools(fakeBin);</span>
+<span class="nc" id="L1035">        writeExecutable(bin.resolve(&quot;symphony-trello&quot;), &quot;&quot;&quot;</span>
+                #!/usr/bin/env bash
+                java TrelloBoardSetupMain &quot;$@&quot;
+                status=$?
+                if [[ &quot;$1&quot; == stop &amp;&amp; -n &quot;${SYMPHONY_FAKE_KILL_AFTER_STOP:-}&quot; ]]; then
+                  # The installer stops workers in a subshell, and its own PID is in the lock.
+                  installer=&quot;$(readlink &quot;$SYMPHONY_HOME/.app.symphony-lock&quot;)&quot;
+                  kill -KILL &quot;${installer%%-*}&quot; &quot;$PPID&quot;
+                fi
+                exit &quot;$status&quot;
+                &quot;&quot;&quot;);
+<span class="nc" id="L1046">        Files.writeString(bin.resolve(&quot;symphony-trello.ps1&quot;), &quot;&quot;&quot;</span>
+                &amp; java TrelloBoardSetupMain @args
+                # This file runs in the process of the installer, so it can end it.
+                if ($args[0] -eq 'stop' -and $env:SYMPHONY_FAKE_KILL_AFTER_STOP) { [Environment]::Exit(9) }
+                exit $LASTEXITCODE
+                &quot;&quot;&quot;);
+
+<span class="nc" id="L1053">        Map&lt;String, String&gt; environment = new LinkedHashMap&lt;&gt;(nonWindowsPowerShellEnvironment());</span>
+<span class="nc" id="L1054">        environment.put(&quot;PATH&quot;, fakeBin + File.pathSeparator + System.getenv(&quot;PATH&quot;));</span>
+<span class="nc" id="L1055">        environment.put(</span>
+                &quot;HOME&quot;,
+<span class="nc" id="L1057">                Files.createDirectories(temporaryDirectory.resolve(&quot;user&quot;)).toString());</span>
+<span class="nc" id="L1058">        environment.put(&quot;SYMPHONY_HOME&quot;, home.toString());</span>
+        // A state home that is not next to the config directory is stopped in place.
+<span class="nc" id="L1060">        environment.put(</span>
+<span class="nc" id="L1061">                &quot;SYMPHONY_TRELLO_STATE_HOME&quot;, home.resolve(&quot;worker-state&quot;).toString());</span>
+<span class="nc" id="L1062">        environment.put(&quot;SYMPHONY_FAKE_LOG&quot;, log.toString());</span>
+<span class="nc" id="L1063">        environment.put(&quot;SYMPHONY_FAKE_ARCHIVE_CHECKSUM&quot;, releaseArchiveChecksum(assets));</span>
+<span class="nc" id="L1064">        environment.put(&quot;SYMPHONY_TRELLO_VERSION&quot;, NEW_VERSION);</span>
+<span class="nc" id="L1065">        environment.put(</span>
+<span class="nc" id="L1066">                &quot;SYMPHONY_TRELLO_RELEASE_BASE_URL&quot;, assets.toUri().toString().replaceFirst(&quot;/$&quot;, &quot;&quot;));</span>
+<span class="nc" id="L1067">        var installed =</span>
+                new InstalledApp(installer, launcher, script, assets, home, app, bin, fakeBin, log, environment);
+<span class="nc" id="L1069">        Files.createDirectories(home.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L1070">        Files.createDirectories(home.resolve(&quot;worker-state&quot;));</span>
+<span class="nc" id="L1071">        installed.connect(installed.stoppedWorkflow(), installed.runningWorkflow());</span>
+<span class="nc" id="L1072">        Files.writeString(installed.runningPid(), &quot;999999999\n&quot;);</span>
+<span class="nc" id="L1073">        Files.writeString(installed.workerLog(), WORKER_LOG);</span>
+<span class="nc" id="L1074">        return installed;</span>
+    }
+
+    /// Windows autostart needs Windows APIs, while the worker restart after it is the same everywhere.
+    private static Path withoutWindowsAutostart(Path script) throws IOException {
+<span class="nc" id="L1079">        String function = &quot;function Enable-WindowsAutostart {&quot;;</span>
+<span class="nc" id="L1080">        String content = Files.readString(script);</span>
+<span class="nc" id="L1081">        assertThat(content).containsOnlyOnce(function);</span>
+<span class="nc" id="L1082">        Files.writeString(</span>
+                script,
+<span class="nc" id="L1084">                content.replace(function, function + &quot; return $true }\nfunction Enable-UnusedWindowsAutostart {&quot;));</span>
+<span class="nc" id="L1085">        return script;</span>
+    }
+
+    private static void writeFakeTools(Path fakeBin) throws IOException {
+<span class="nc" id="L1089">        writeExecutable(fakeBin.resolve(&quot;javac&quot;), &quot;#!/usr/bin/env bash\necho 'javac 25.0.1'\n&quot;);</span>
+        // Without a service manager the installer starts workers itself, which the log then shows.
+<span class="nc" id="L1091">        writeExecutable(fakeBin.resolve(&quot;systemctl&quot;), &quot;#!/usr/bin/env bash\nexit 1\n&quot;);</span>
+<span class="nc" id="L1092">        writeExecutable(fakeBin.resolve(&quot;java&quot;), &quot;&quot;&quot;</span>
+                #!/usr/bin/env bash
+                if [[ &quot;${1:-}&quot; == -version ]]; then
+                  echo 'openjdk version &quot;25.0.1&quot; 2026-04-21' &gt;&amp;2
+                  exit 0
+                fi
+                if [[ &quot;${1:-}&quot; == *Sha3File.java ]]; then
+                  eval &quot;${SYMPHONY_FAKE_DURING_DOWNLOAD:-}&quot;
+                  echo &quot;$SYMPHONY_FAKE_ARCHIVE_CHECKSUM&quot;
+                  exit 0
+                fi
+                while [[ $# -gt 0 &amp;&amp; &quot;$1&quot; != *TrelloBoardSetupMain ]]; do shift; done
+                shift
+                requests_home=&quot;${SYMPHONY_TRELLO_STATE_HOME:-}-card-requests/installation-replies&quot;
+                case &quot;${1:-}&quot; in
+                --version) echo 'symphony-trello 1.0.0' ;;
+                migrate-workflows)
+                  if [[ &quot;${2:-}&quot; == --help ]]; then
+                    echo 'Usage: symphony-trello migrate-workflows'
+                  elif [[ -n &quot;${SYMPHONY_FAKE_MIGRATION_FAILURE:-}&quot; ]]; then
+                    exit 2
+                  fi
+                  ;;
+                stop)
+                  request=stop config=&quot;$SYMPHONY_HOME/config&quot; state=&quot;$SYMPHONY_TRELLO_STATE_HOME&quot;
+                  shift
+                  while [[ $# -gt 0 ]]; do
+                    case &quot;$1&quot; in
+                    --config-dir) config=&quot;$2&quot; ;;
+                    --state-home) state=&quot;$2&quot; ;;
+                    esac
+                    shift 2
+                  done
+                  request+=&quot;${SYMPHONY_TRELLO_INSTALLER_UPDATE:+ update=$SYMPHONY_TRELLO_INSTALLER_UPDATE}&quot;
+                  request+=&quot;${SYMPHONY_TRELLO_MANIFEST:+ manifest=$SYMPHONY_TRELLO_MANIFEST}&quot;
+                  echo &quot;$request&quot; &gt;&gt;&quot;$SYMPHONY_FAKE_LOG&quot;
+                  rm -f &quot;$state&quot;/*.pid
+                  # Like the CLI, which settles the boards that someone stops by hand.
+                  [[ &quot;${SYMPHONY_TRELLO_INSTALLER_UPDATE:-}&quot; == stop ]] || rm -f &quot;$config/update-restart-workflows.txt&quot;
+                  eval &quot;${SYMPHONY_FAKE_AFTER_STOP:-}&quot;
+                  ;;
+                start)
+                  echo &quot;$*&quot; &gt;&gt;&quot;$SYMPHONY_FAKE_LOG&quot;
+                  eval &quot;${SYMPHONY_FAKE_DURING_START:-}&quot;
+                  exit &quot;${SYMPHONY_FAKE_START_STATUS:-0}&quot;
+                  ;;
+                card-helper)
+                  if [[ &quot;$2&quot; == --help ]]; then
+                    echo 'Usage: symphony-trello card-helper [-h] [COMMAND]'
+                    exit 0
+                  fi
+                  echo &quot;$1 $2 $3&quot; &gt;&gt;&quot;$SYMPHONY_FAKE_LOG&quot;
+                  [[ &quot;${SYMPHONY_FAKE_CARD_HELPER_FAILURE:-}&quot; != &quot;$2&quot; ]] || exit 1
+                  if [[ &quot;$2&quot; == stop ]]; then
+                    from=ready to=stopped
+                  else
+                    from=stopped to=ready
+                  fi
+                  [[ ! -f &quot;$requests_home/$from.json&quot; ]] || mv &quot;$requests_home/$from.json&quot; &quot;$requests_home/$to.json&quot;
+                  [[ &quot;$2&quot; != stop ]] || eval &quot;${SYMPHONY_FAKE_AFTER_CARD_HELPER_STOP:-}&quot;
+                  ;;
+                esac
+                &quot;&quot;&quot;);
+<span class="nc" id="L1155">    }</span>
+
+<span class="nc" id="L1157">    private enum Installer {</span>
+<span class="nc" id="L1158">        POSIX(&quot;mvnw&quot;),</span>
+<span class="nc" id="L1159">        POWERSHELL(&quot;mvnw.cmd&quot;);</span>
+
+        private final String mavenWrapper;
+
+<span class="nc" id="L1163">        Installer(String mavenWrapper) {</span>
+<span class="nc" id="L1164">            this.mavenWrapper = mavenWrapper;</span>
+<span class="nc" id="L1165">        }</span>
+    }
+
+    /// The start records that `start` left next to a PID file, by version of the command.
+<span class="nc" id="L1169">    private enum StartRecordFormat {</span>
+<span class="nc" id="L1170">        WORKFLOW_ONLY,</span>
+<span class="nc" id="L1171">        WORKFLOW_AND_ENV</span>
+    }
+
+<span class="nc" id="L1174">    private record InstalledApp(</span>
+            Installer installer,
+            List&lt;String&gt; launcher,
+            Path script,
+            Path assets,
+            Path home,
+            Path appHome,
+            Path binDirectory,
+            Path fakeBin,
+            Path log,
+            Map&lt;String, String&gt; environment) {
+        ProcessResult update(String... options) throws Exception {
+<span class="nc" id="L1186">            List&lt;String&gt; command = updateCommand(launcher.toArray(String[]::new));</span>
+<span class="nc" id="L1187">            command.addAll(List.of(options));</span>
+<span class="nc" id="L1188">            return run(environment, command.toArray(String[]::new));</span>
+        }
+
+        List&lt;String&gt; updateCommand(String... interpreter) {
+<span class="nc" id="L1192">            List&lt;String&gt; command = new ArrayList&lt;&gt;(List.of(interpreter));</span>
+<span class="nc bnc" id="L1193" title="All 2 branches missed.">            if (installer == Installer.POWERSHELL) {</span>
+<span class="nc" id="L1194">                command.addAll(List.of(&quot;-NoProfile&quot;, &quot;-File&quot;));</span>
+            }
+<span class="nc" id="L1196">            command.addAll(List.of(</span>
+<span class="nc" id="L1197">                    script.toString(), &quot;--no-onboard&quot;, &quot;--no-update-path&quot;, &quot;--bin-dir&quot;, binDirectory.toString()));</span>
+<span class="nc" id="L1198">            return command;</span>
+        }
+
+        void connect(Path firstWorkflow, Path secondWorkflow) throws IOException {
+<span class="nc" id="L1202">            Files.writeString(</span>
+<span class="nc" id="L1203">                    home.resolve(&quot;config/connected-boards.json&quot;), &quot;&quot;&quot;</span>
+                    {&quot;boards&quot;:[{&quot;workflowPath&quot;:&quot;%s&quot;},{&quot;workflowPath&quot;:&quot;%s&quot;}]}
+<span class="nc" id="L1205">                    &quot;&quot;&quot;.formatted(firstWorkflow, secondWorkflow));</span>
+<span class="nc" id="L1206">        }</span>
+
+        /// Records a worker that has ended, with the names and the start record of the command itself.
+        Path recordWorker(Path workflow, StartRecordFormat format) throws IOException {
+<span class="nc" id="L1210">            var store = new ManagedProcessStore(home.resolve(&quot;worker-state&quot;));</span>
+<span class="nc" id="L1211">            store.recordStartAttempt(workflow, home.resolve(&quot;config/.env&quot;));</span>
+<span class="nc" id="L1212">            ManagedProcessStore.ManagedProcessFiles files = store.files(workflow);</span>
+<span class="nc bnc" id="L1213" title="All 2 branches missed.">            if (format == StartRecordFormat.WORKFLOW_ONLY) {</span>
+<span class="nc" id="L1214">                Files.writeString(files.workflowPathFile(), workflow.toString());</span>
+            }
+<span class="nc" id="L1216">            return Files.writeString(files.pidFile(), &quot;999999999\n&quot;);</span>
+        }
+
+        void assertRefusedWithBothApps(ProcessResult update) {
+<span class="nc" id="L1220">            Path previous = appHome.resolveSibling(&quot;.app.symphony-previous&quot;);</span>
+<span class="nc" id="L1221">            assertThat(update.exitCode()).as(update.output()).isNotZero();</span>
+<span class="nc" id="L1222">            assertThat(normalizedWhitespace(update.output()))</span>
+<span class="nc" id="L1223">                    .contains(</span>
+                            &quot;this path is not an app of this installer: &quot; + appHome,
+                            &quot;The previous app is kept at: &quot; + previous);
+<span class="nc" id="L1226">            assertThat(appHome.toFile().list()).containsExactly(&quot;notes.txt&quot;);</span>
+<span class="nc" id="L1227">            assertThat(previous.resolve(&quot;target/quarkus-app/quarkus-run.jar&quot;)).hasContent(OLD_APP);</span>
+<span class="nc" id="L1228">        }</span>
+
+        /// Leaves the registration and the readiness record of a running card helper.
+        void runCardHelper() throws IOException {
+<span class="nc" id="L1232">            Files.createDirectories(home.resolve(&quot;worker-state/card-helper/installation&quot;));</span>
+<span class="nc" id="L1233">            Path replies = Files.createDirectories(home.resolve(&quot;worker-state-card-requests/installation-replies&quot;));</span>
+            // The PowerShell container sees only its own processes, and the first one is the installer.
+<span class="nc bnc" id="L1235" title="All 2 branches missed.">            long pid = installer == Installer.POSIX ? ProcessHandle.current().pid() : 1;</span>
+<span class="nc" id="L1236">            Files.writeString(replies.resolve(&quot;ready.json&quot;), &quot;{\&quot;pid\&quot;:%d}&quot;.formatted(pid));</span>
+<span class="nc" id="L1237">        }</span>
+
+        void startLateWorkerWhen(String hook) {
+<span class="nc" id="L1240">            startLateWorkerWhen(hook, runningWorkflow(), runningPid());</span>
+<span class="nc" id="L1241">        }</span>
+
+        void startLateWorkerWhen(String hook, Path workflow, Path pidFile) {
+<span class="nc" id="L1244">            environment.put(hook, lateWorker(workflow, pidFile));</span>
+<span class="nc" id="L1245">        }</span>
+
+        /// Starts a process that looks like a worker of this app and board, and records its PID the
+        /// way `start` does.
+        String lateWorker(Path workflow, Path pidFile) {
+<span class="nc" id="L1250">            return &quot;bash -c 'sleep 60; :' worker %s %s %s &gt;/dev/null 2&gt;&amp;1 &amp; echo $! &gt;%s&quot;</span>
+<span class="nc" id="L1251">                    .formatted(</span>
+<span class="nc" id="L1252">                            shellQuote(&quot;-Dsymphony.trello.managed.app_home=&quot; + appHome),</span>
+<span class="nc" id="L1253">                            shellQuote(runnableApp().toString()),</span>
+<span class="nc" id="L1254">                            shellQuote(workflow.toString()),</span>
+<span class="nc" id="L1255">                            shellQuote(pidFile.toString()));</span>
+        }
+
+        /// Runs a command right after `install.sh` renamed the installed app.
+        void afterFirstAppMove(String command) throws IOException {
+<span class="nc" id="L1260">            environment.put(&quot;SYMPHONY_FAKE_AFTER_FIRST_APP_MOVE&quot;, command);</span>
+<span class="nc" id="L1261">            writeExecutable(fakeBin.resolve(&quot;mv&quot;), &quot;&quot;&quot;</span>
+                    #!/usr/bin/env bash
+                    PATH=&quot;${PATH#*:}&quot; mv &quot;$@&quot; || exit
+                    [[ &quot;$*&quot; != *symphony-previous ]] || eval &quot;$SYMPHONY_FAKE_AFTER_FIRST_APP_MOVE&quot;
+                    &quot;&quot;&quot;);
+<span class="nc" id="L1266">        }</span>
+
+        /// Every write to a new restart record fails once a worker started, like on a full disk.
+        void fillTheDiskAfterTheFirstStart() throws IOException {
+<span class="nc" id="L1270">            writeExecutable(fakeBin.resolve(&quot;mktemp&quot;), &quot;&quot;&quot;</span>
+                    #!/usr/bin/env bash
+                    export PATH=&quot;${PATH#*:}&quot;
+                    if [[ &quot;$*&quot; == *update-restart-workflows* ]] &amp;&amp; grep -q '^start' &quot;$SYMPHONY_FAKE_LOG&quot;; then
+                      record=&quot;$(mktemp -u &quot;$@&quot;)&quot;
+                      ln -s /dev/full &quot;$record&quot;
+                      echo &quot;$record&quot;
+                      exit
+                    fi
+                    exec mktemp &quot;$@&quot;
+                    &quot;&quot;&quot;);
+<span class="nc" id="L1281">        }</span>
+
+        void stopDeletionsOfReplacedAppsHalfway() throws IOException {
+<span class="nc" id="L1284">            writeExecutable(fakeBin.resolve(&quot;rm&quot;), &quot;&quot;&quot;</span>
+                    #!/usr/bin/env bash
+                    export PATH=&quot;${PATH#*:}&quot;
+                    if [[ &quot;$*&quot; == *symphony-previous* || &quot;$*&quot; == *symphony-removed* ]]; then
+                      find &quot;${@: -1}&quot; -maxdepth 2 -name .symphony-trello-install -delete
+                      echo 'rm: a file is in use' &gt;&amp;2
+                      exit 1
+                    fi
+                    exec rm &quot;$@&quot;
+                    &quot;&quot;&quot;);
+<span class="nc bnc" id="L1294" title="All 2 branches missed.">            if (installer == Installer.POWERSHELL) {</span>
+<span class="nc" id="L1295">                Files.writeString(script, withPowerShellPrelude(Files.readString(script), &quot;&quot;&quot;</span>
+                        function Remove-Item {
+                          [CmdletBinding()] param([string[]]$LiteralPath, [switch]$Recurse, [switch]$Force)
+                          if ($Recurse -and &quot;$LiteralPath&quot; -match 'symphony-(previous|removed)') {
+                            Get-ChildItem -LiteralPath $LiteralPath -Recurse -Depth 1 -Force -Filter .symphony-trello-install |
+                              Microsoft.PowerShell.Management\\Remove-Item -Force
+                            throw 'a file is in use'
+                          }
+                          Microsoft.PowerShell.Management\\Remove-Item @PSBoundParameters
+                        }
+                        &quot;&quot;&quot;));
+            }
+<span class="nc" id="L1307">        }</span>
+
+        /// Replaces the installed command with one that treats `card-helper` like version 1.2.0.
+        void useCommandWithoutCardHelper() throws IOException {
+<span class="nc" id="L1311">            writeExecutable(binDirectory.resolve(&quot;symphony-trello&quot;), &quot;&quot;&quot;</span>
+                    #!/usr/bin/env bash
+                    if [[ &quot;$1 $2&quot; == 'card-helper --help' ]]; then
+                      echo 'Usage: symphony-trello [-hV] [COMMAND]'
+                    elif [[ &quot;$1&quot; == card-helper ]]; then
+                      echo &quot;Unknown option: '--all'&quot; &gt;&amp;2
+                      exit 2
+                    else
+                      exec java TrelloBoardSetupMain &quot;$@&quot;
+                    fi
+                    &quot;&quot;&quot;);
+<span class="nc" id="L1322">            Files.writeString(binDirectory.resolve(&quot;symphony-trello.ps1&quot;), &quot;&quot;&quot;</span>
+                    &amp; bash (Join-Path $PSScriptRoot symphony-trello) @args
+                    exit $LASTEXITCODE
+                    &quot;&quot;&quot;);
+<span class="nc" id="L1326">        }</span>
+
+        InstalledApp withScript(Path other) {
+<span class="nc" id="L1329">            return new InstalledApp(</span>
+                    installer, launcher, other, assets, home, appHome, binDirectory, fakeBin, log, environment);
+        }
+
+        Path archive() {
+<span class="nc" id="L1334">            return assets.resolve(</span>
+<span class="nc bnc" id="L1335" title="All 2 branches missed.">                    &quot;symphony-trello-&quot; + NEW_VERSION + (installer == Installer.POSIX ? &quot;.tar.gz&quot; : &quot;.zip&quot;));</span>
+        }
+
+        Path runnableApp() {
+<span class="nc" id="L1339">            return appHome.resolve(&quot;target/quarkus-app/quarkus-run.jar&quot;);</span>
+        }
+
+        Path runningWorkflow() {
+<span class="nc" id="L1343">            return home.resolve(&quot;config/WORKFLOW.running.md&quot;);</span>
+        }
+
+        Path stoppedWorkflow() {
+<span class="nc" id="L1347">            return home.resolve(&quot;config/WORKFLOW.stopped.md&quot;);</span>
+        }
+
+        Path runningPid() {
+<span class="nc" id="L1351">            return home.resolve(&quot;worker-state/WORKFLOW.running.md.aaaaaaaaaaaa.pid&quot;);</span>
+        }
+
+        Path workerLog() {
+<span class="nc" id="L1355">            return home.resolve(&quot;worker-state/WORKFLOW.running.md.aaaaaaaaaaaa.log&quot;);</span>
+        }
+
+        Path restartRecord() {
+<span class="nc" id="L1359">            return home.resolve(&quot;config&quot;).resolve(RECORD_NAME);</span>
+        }
+
+        Path lock() {
+<span class="nc" id="L1363">            return home.resolve(&quot;.app.symphony-lock&quot;);</span>
+        }
+
+        List&lt;String&gt; workerRequests() throws IOException {
+<span class="nc" id="L1367">            return Files.readAllLines(log);</span>
+        }
+
+        /// Staging and set-aside directories that an update must not leave next to the app.
+        List&lt;Path&gt; leftovers() throws IOException {
+<span class="nc" id="L1372">            List&lt;Path&gt; found = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L1373">            try (var entries = Files.newDirectoryStream(home, &quot;.*symphony*&quot;)) {</span>
+<span class="nc" id="L1374">                entries.forEach(found::add);</span>
+            }
+<span class="nc" id="L1376">            return found;</span>
+        }
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

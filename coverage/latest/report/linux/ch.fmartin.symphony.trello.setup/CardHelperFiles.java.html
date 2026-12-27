@@ -1,0 +1,328 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>CardHelperFiles.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">CardHelperFiles.java</span></div><h1>CardHelperFiles.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import ch.fmartin.symphony.trello.Sha3;
+import java.io.IOException;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+
+/// The client writes requests only. Replies and helper state are separate so a client cannot
+/// forge a response or replace the running helper's identity through its write grant. Everything the
+/// client may read lives outside runtime state: Codex sandboxes do not reopen a readable directory
+/// beneath a denied one, so the client's profile can only deny runtime state as a whole that way.
+<span class="nc" id="L32">record CardHelperFiles(Path root) {</span>
+    private static final String REQUEST_SUFFIX = &quot;.request&quot;;
+    private static final String RESPONSE_SUFFIX = &quot;.response&quot;;
+    static final String REQUEST_GLOB = &quot;*&quot; + REQUEST_SUFFIX;
+    static final String RESPONSE_GLOB = &quot;*&quot; + RESPONSE_SUFFIX;
+<span class="nc" id="L37">    private static final Set&lt;PosixFilePermission&gt; OWNER_DIRECTORY = PosixFilePermissions.fromString(&quot;rwx------&quot;);</span>
+
+<span class="nc" id="L39">    private static final Set&lt;AclEntryPermission&gt; TRANSPORT_READ = Set.of(</span>
+            AclEntryPermission.READ_DATA, AclEntryPermission.READ_NAMED_ATTRS,
+            AclEntryPermission.READ_ATTRIBUTES, AclEntryPermission.READ_ACL,
+            AclEntryPermission.EXECUTE, AclEntryPermission.SYNCHRONIZE);
+<span class="nc" id="L43">    private static final Set&lt;AclEntryPermission&gt; REQUEST_ACCESS = requestAccess();</span>
+
+    /// One configuration and manifest has one identity, however its directory is spelled. Every
+    /// spelling therefore meets at the same process lock and the same transport directories.
+    static CardHelperFiles from(LocalWorkerPaths paths) {
+<span class="nc" id="L48">        return identifiedBy(resolve(paths));</span>
+    }
+
+    /// The files of an installation whose paths were resolved when its helper started.
+    static CardHelperFiles identifiedBy(LocalWorkerPaths resolved) {
+<span class="nc" id="L53">        String identity = resolved.configDir().toString();</span>
+<span class="nc bnc" id="L54" title="All 2 branches missed.">        if (!resolved.usesDefaultManifest()) {</span>
+<span class="nc" id="L55">            identity += &quot;\n&quot; + resolved.manifestPath();</span>
+        }
+<span class="nc" id="L57">        String installation = Sha3.sha3_256(identity);</span>
+<span class="nc" id="L58">        return new CardHelperFiles(resolved.stateHome().resolve(&quot;card-helper&quot;).resolve(installation));</span>
+    }
+
+    /// The config directory and manifest without links. A manifest keeps its own name, because
+    /// replacing a manifest replaces a link in its place. The config directory is resolved only once:
+    /// a link that changes meanwhile must not combine one configuration with another one's manifest.
+    static LocalWorkerPaths resolve(LocalWorkerPaths paths) {
+<span class="nc" id="L65">        Path config = resolve(paths.configDir());</span>
+<span class="nc" id="L66">        Path manifest = paths.manifestPath();</span>
+<span class="nc" id="L67">        Path directory = manifest.resolve(&quot;..&quot;).normalize();</span>
+<span class="nc bnc" id="L68" title="All 2 branches missed.">        if (directory.equals(paths.configDir())) {</span>
+<span class="nc" id="L69">            directory = config;</span>
+<span class="nc bnc" id="L70" title="All 2 branches missed.">        } else if (directory.startsWith(paths.configDir())) {</span>
+<span class="nc" id="L71">            directory = resolve(config.resolve(paths.configDir().relativize(directory)));</span>
+        } else {
+<span class="nc" id="L73">            directory = resolve(directory);</span>
+        }
+<span class="nc" id="L75">        return new LocalWorkerPaths(paths.appHome(), config, paths.workspaceRoot(), paths.stateHome())</span>
+<span class="nc" id="L76">                .withManifestPath(directory.resolve(PathNames.fileName(manifest)));</span>
+    }
+
+    /// Resolves the nearest existing ancestor and keeps the rest, so that a removed config directory
+    /// keeps its identity and a restricted client needs to resolve only the readable part. A link
+    /// without a target keeps its own name, because its text can name an unrelated directory.
+    private static Path resolve(Path path) {
+        try {
+<span class="nc" id="L84">            return path.toRealPath();</span>
+<span class="nc" id="L85">        } catch (IOException unresolvable) {</span>
+<span class="nc" id="L86">            Path parent = path.getParent();</span>
+<span class="nc bnc" id="L87" title="All 2 branches missed.">            return parent == null ? path : resolve(parent).resolve(PathNames.fileName(path));</span>
+        }
+    }
+
+    Path requests() {
+<span class="nc" id="L92">        Path state = root.resolve(&quot;../..&quot;).normalize();</span>
+<span class="nc" id="L93">        return state.resolveSibling(PathNames.fileName(state) + &quot;-card-requests&quot;)</span>
+<span class="nc" id="L94">                .resolve(root.getFileName());</span>
+    }
+
+    Path submissions() {
+<span class="nc" id="L98">        return requests().resolveSibling(root.getFileName() + &quot;-submissions&quot;);</span>
+    }
+
+    Path submission(UUID id) {
+<span class="nc" id="L102">        return submissions().resolve(id + REQUEST_SUFFIX);</span>
+    }
+
+    /// The only helper files a restricted client may read: readiness and responses.
+    Path replies() {
+<span class="nc" id="L107">        return requests().resolveSibling(root.getFileName() + &quot;-replies&quot;);</span>
+    }
+
+    Path responses() {
+<span class="nc" id="L111">        return replies().resolve(&quot;responses&quot;);</span>
+    }
+
+    Path privateState() {
+<span class="nc" id="L115">        return root.resolve(&quot;private&quot;);</span>
+    }
+
+    Path ready() {
+<span class="nc" id="L119">        return replies().resolve(&quot;ready.json&quot;);</span>
+    }
+
+    Path processLock() {
+<span class="nc" id="L123">        return privateState().resolve(&quot;helper.lock&quot;);</span>
+    }
+
+    /// The readiness record's modification time is the helper's heartbeat. Clients may read it
+    /// but cannot write it, and its content stays unchanged so stop can still match the record.
+    void recordHeartbeat(long epochMillis) throws IOException {
+<span class="nc" id="L129">        Files.setLastModifiedTime(ready(), FileTime.fromMillis(epochMillis));</span>
+<span class="nc" id="L130">    }</span>
+
+    boolean heartbeatStale(long nowEpochMillis) throws IOException {
+<span class="nc" id="L133">        long age = nowEpochMillis</span>
+<span class="nc" id="L134">                - Files.getLastModifiedTime(ready(), LinkOption.NOFOLLOW_LINKS).toMillis();</span>
+<span class="nc bnc" id="L135" title="All 2 branches missed.">        return age &gt; CardHelperProtocol.HEARTBEAT_STALE_AFTER.toMillis();</span>
+    }
+
+    void removeStoppedReadiness(CardHelperProtocol.Ready stopped) throws IOException {
+        // The helper holds this lock before publishing readiness. A restart must retain its record.
+<span class="nc" id="L140">        try (var channel = FileChannel.open(processLock(), StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);</span>
+<span class="nc" id="L141">                var lock = channel.tryLock()) {</span>
+<span class="nc bnc" id="L142" title="All 2 branches missed.">            if (lock != null</span>
+<span class="nc bnc" id="L143" title="All 2 branches missed.">                    &amp;&amp; !Files.notExists(ready(), LinkOption.NOFOLLOW_LINKS)</span>
+<span class="nc bnc" id="L144" title="All 2 branches missed.">                    &amp;&amp; stopped.equals(CardHelperProtocol.read(</span>
+<span class="nc" id="L145">                            CardHelperProtocol.json(),</span>
+<span class="nc" id="L146">                            read(ready(), CardHelperProtocol.MAX_REQUEST_BYTES),</span>
+                            CardHelperProtocol.Ready.class))) {
+<span class="nc" id="L148">                Files.delete(ready());</span>
+            }
+<span class="nc" id="L150">        } catch (NoSuchFileException | OverlappingFileLockException ignored) {</span>
+            // Graceful shutdown already removed readiness, or another helper owns the lock.
+<span class="nc" id="L152">            return;</span>
+<span class="nc" id="L153">        }</span>
+<span class="nc" id="L154">    }</span>
+
+    /// A helper takes this lock before it publishes readiness and the operating system releases it
+    /// when the helper ends, so a free lock proves that no helper runs for this installation.
+    boolean helperHoldsLock() throws IOException {
+<span class="nc" id="L159">        try (var channel = FileChannel.open(processLock(), StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);</span>
+<span class="nc" id="L160">                var lock = channel.tryLock()) {</span>
+<span class="nc bnc" id="L161" title="All 2 branches missed.">            return lock == null;</span>
+<span class="nc" id="L162">        } catch (NoSuchFileException neverStarted) {</span>
+<span class="nc" id="L163">            return false;</span>
+<span class="nc" id="L164">        } catch (OverlappingFileLockException heldByThisProcess) {</span>
+<span class="nc" id="L165">            return true;</span>
+        }
+    }
+
+    Path request(UUID id) {
+<span class="nc" id="L170">        return requests().resolve(id + REQUEST_SUFFIX);</span>
+    }
+
+    Path response(UUID id) {
+<span class="nc" id="L174">        return responses().resolve(id + RESPONSE_SUFFIX);</span>
+    }
+
+    Path claimed(UUID id) {
+<span class="nc" id="L178">        return privateState().resolve(id + REQUEST_SUFFIX);</span>
+    }
+
+    static UUID requestId(Path file) {
+<span class="nc" id="L182">        String name = PathNames.fileName(file);</span>
+<span class="nc bnc" id="L183" title="All 2 branches missed.">        if (!name.endsWith(REQUEST_SUFFIX)) {</span>
+<span class="nc" id="L184">            throw new IllegalArgumentException(&quot;cannot read helper request name: expected a UUID request filename&quot;);</span>
+        }
+<span class="nc" id="L186">        String value = name.substring(0, name.length() - REQUEST_SUFFIX.length());</span>
+<span class="nc" id="L187">        UUID id = UUID.fromString(value);</span>
+<span class="nc bnc" id="L188" title="All 2 branches missed.">        if (!id.toString().equals(value)) {</span>
+<span class="nc" id="L189">            throw new IllegalArgumentException(&quot;cannot read helper request name: expected a canonical UUID&quot;);</span>
+        }
+<span class="nc" id="L191">        return id;</span>
+    }
+
+    void initialize(Path trustedConfig) throws IOException {
+<span class="nc" id="L195">        UserPrincipal owner = Files.getOwner(trustedConfig);</span>
+<span class="nc" id="L196">        Path helperHome = PathNames.requireParent(root);</span>
+<span class="nc" id="L197">        Path stateHome = PathNames.requireParent(helperHome);</span>
+<span class="nc" id="L198">        Files.createDirectories(stateHome);</span>
+<span class="nc bnc" id="L199" title="All 2 branches missed.">        if (!Files.isDirectory(stateHome, LinkOption.NOFOLLOW_LINKS)</span>
+<span class="nc bnc" id="L200" title="All 2 branches missed.">                || !Files.getOwner(stateHome, LinkOption.NOFOLLOW_LINKS).equals(owner)) {</span>
+<span class="nc" id="L201">            throw new IOException(</span>
+                    &quot;cannot use card helper state: expected an unlinked directory owned by the config owner&quot;);
+        }
+<span class="nc bnc" id="L204" title="All 2 branches missed.">        if (Files.getFileStore(stateHome).supportsFileAttributeView(&quot;posix&quot;)) {</span>
+<span class="nc" id="L205">            Set&lt;PosixFilePermission&gt; permissions = Files.getPosixFilePermissions(stateHome, LinkOption.NOFOLLOW_LINKS);</span>
+<span class="nc bnc" id="L206" title="All 2 branches missed.">            if (permissions.contains(PosixFilePermission.GROUP_WRITE)</span>
+<span class="nc bnc" id="L207" title="All 2 branches missed.">                    || permissions.contains(PosixFilePermission.OTHERS_WRITE)) {</span>
+<span class="nc" id="L208">                throw new IOException(&quot;cannot use card helper state: remove write permissions for other users&quot;);</span>
+            }
+        }
+<span class="nc" id="L211">        List&lt;Path&gt; directories = List.of(</span>
+                helperHome,
+                root,
+<span class="nc" id="L214">                PathNames.requireParent(requests()),</span>
+<span class="nc" id="L215">                requests(),</span>
+<span class="nc" id="L216">                submissions(),</span>
+<span class="nc" id="L217">                replies(),</span>
+<span class="nc" id="L218">                responses(),</span>
+<span class="nc" id="L219">                privateState());</span>
+<span class="nc bnc" id="L220" title="All 2 branches missed.">        if (Files.getFileStore(stateHome).supportsFileAttributeView(&quot;posix&quot;)) {</span>
+<span class="nc bnc" id="L221" title="All 2 branches missed.">            for (Path directory : directories) {</span>
+<span class="nc" id="L222">                createPrivatePosixDirectory(directory, owner);</span>
+<span class="nc" id="L223">            }</span>
+<span class="nc bnc" id="L224" title="All 2 branches missed.">        } else if (Files.getFileStore(stateHome).supportsFileAttributeView(&quot;acl&quot;)) {</span>
+<span class="nc" id="L225">            List&lt;Path&gt; missing = new ArrayList&lt;&gt;();</span>
+<span class="nc bnc" id="L226" title="All 2 branches missed.">            for (Path directory : directories) {</span>
+<span class="nc bnc" id="L227" title="All 2 branches missed.">                if (Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {</span>
+<span class="nc" id="L228">                    requireDirectoryPermissions(directory, owner, transportPermissions(directory));</span>
+                } else {
+<span class="nc" id="L230">                    missing.add(directory);</span>
+                }
+<span class="nc" id="L232">            }</span>
+<span class="nc" id="L233">            WindowsPrivateDirectories.create(missing, owner);</span>
+<span class="nc bnc" id="L234" title="All 2 branches missed.">            for (Path directory : directories) {</span>
+<span class="nc" id="L235">                requireDirectoryPermissions(directory, owner, transportPermissions(directory));</span>
+<span class="nc" id="L236">            }</span>
+<span class="nc" id="L237">        } else {</span>
+<span class="nc" id="L238">            throw new IOException(</span>
+                    &quot;cannot create card helper directory: owner-only filesystem permissions are required&quot;);
+        }
+<span class="nc" id="L241">    }</span>
+
+    private static void createPrivatePosixDirectory(Path path, UserPrincipal owner) throws IOException {
+        try {
+<span class="nc" id="L245">            Files.createDirectory(path, PosixFilePermissions.asFileAttribute(OWNER_DIRECTORY));</span>
+<span class="nc" id="L246">        } catch (FileAlreadyExistsException ignored) {</span>
+            // Existing state must meet the same ownership and permission requirements.
+<span class="nc" id="L248">        }</span>
+<span class="nc" id="L249">        requireDirectoryPermissions(path, owner, Set.of());</span>
+<span class="nc" id="L250">    }</span>
+
+    private Set&lt;AclEntryPermission&gt; transportPermissions(Path directory) {
+<span class="nc bnc" id="L253" title="All 2 branches missed.">        if (directory.equals(requests())) {</span>
+<span class="nc" id="L254">            return REQUEST_ACCESS;</span>
+        }
+<span class="nc bnc" id="L256" title="All 4 branches missed.">        if (directory.equals(replies()) || directory.equals(responses())) {</span>
+<span class="nc" id="L257">            return TRANSPORT_READ;</span>
+        }
+<span class="nc" id="L259">        return Set.of();</span>
+    }
+
+    private static Set&lt;AclEntryPermission&gt; requestAccess() {
+<span class="nc" id="L263">        Set&lt;AclEntryPermission&gt; permissions = new HashSet&lt;&gt;(TRANSPORT_READ);</span>
+<span class="nc" id="L264">        permissions.addAll(Set.of(</span>
+                AclEntryPermission.WRITE_DATA,
+                AclEntryPermission.APPEND_DATA,
+                AclEntryPermission.WRITE_NAMED_ATTRS,
+                AclEntryPermission.WRITE_ATTRIBUTES,
+                AclEntryPermission.DELETE,
+                AclEntryPermission.DELETE_CHILD));
+<span class="nc" id="L271">        return Set.copyOf(permissions);</span>
+    }
+
+    private static void requireDirectoryPermissions(
+            Path path, UserPrincipal owner, Set&lt;AclEntryPermission&gt; transportPermissions) throws IOException {
+<span class="nc bnc" id="L276" title="All 2 branches missed.">        if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)</span>
+<span class="nc bnc" id="L277" title="All 2 branches missed.">                || !Files.getOwner(path, LinkOption.NOFOLLOW_LINKS).equals(owner)) {</span>
+<span class="nc" id="L278">            throw new IOException(</span>
+                    &quot;cannot use card helper directory: expected an unlinked directory owned by the config owner&quot;);
+        }
+<span class="nc bnc" id="L281" title="All 2 branches missed.">        if (Files.getFileStore(path).supportsFileAttributeView(&quot;posix&quot;)) {</span>
+<span class="nc bnc" id="L282" title="All 2 branches missed.">            if (!OWNER_DIRECTORY.containsAll(Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS))) {</span>
+<span class="nc" id="L283">                throw new IOException(&quot;cannot use card helper directory: remove permissions for other users&quot;);</span>
+            }
+<span class="nc" id="L285">            return;</span>
+        }
+<span class="nc" id="L287">        AclFileAttributeView view =</span>
+<span class="nc" id="L288">                Files.getFileAttributeView(path, AclFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);</span>
+<span class="nc bnc" id="L289" title="All 2 branches missed.">        if (view == null) {</span>
+<span class="nc" id="L290">            throw new IOException(&quot;cannot use card helper directory: owner-only filesystem permissions are required&quot;);</span>
+        }
+<span class="nc bnc" id="L292" title="All 2 branches missed.">        for (AclEntry entry : view.getAcl()) {</span>
+<span class="nc bnc" id="L293" title="All 2 branches missed.">            if (entry.type() == AclEntryType.ALLOW</span>
+<span class="nc bnc" id="L294" title="All 2 branches missed.">                    &amp;&amp; !entry.principal().equals(owner)</span>
+<span class="nc bnc" id="L295" title="All 2 branches missed.">                    &amp;&amp; !transportPermissions.containsAll(entry.permissions())) {</span>
+<span class="nc" id="L296">                throw new IOException(&quot;cannot use card helper directory: remove access grants for other users&quot;);</span>
+            }
+<span class="nc" id="L298">        }</span>
+<span class="nc" id="L299">    }</span>
+
+    static byte[] read(Path path, int limit) throws IOException {
+<span class="nc bnc" id="L302" title="All 2 branches missed.">        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {</span>
+<span class="nc" id="L303">            throw new IOException(&quot;cannot read card helper message: expected a regular file without links&quot;);</span>
+        }
+<span class="nc" id="L305">        try (var channel = Files.newByteChannel(path, Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS));</span>
+<span class="nc" id="L306">                var input = Channels.newInputStream(channel)) {</span>
+<span class="nc" id="L307">            byte[] bytes = input.readNBytes(limit + 1);</span>
+<span class="nc bnc" id="L308" title="All 2 branches missed.">            if (bytes.length &gt; limit) {</span>
+<span class="nc" id="L309">                throw new IOException(&quot;cannot read card helper message: message exceeds the size limit&quot;);</span>
+            }
+<span class="nc" id="L311">            return bytes;</span>
+        }
+    }
+
+    static void publish(Path stagingDirectory, Path destination, byte[] bytes, int limit) throws IOException {
+<span class="nc bnc" id="L316" title="All 2 branches missed.">        if (bytes.length &gt; limit) {</span>
+<span class="nc" id="L317">            throw new IOException(&quot;cannot publish card helper message: message exceeds the size limit&quot;);</span>
+        }
+<span class="nc" id="L319">        Path temporary = Files.createTempFile(stagingDirectory, &quot;.message-&quot;, &quot;.tmp&quot;);</span>
+        try {
+<span class="nc" id="L321">            Files.write(temporary, bytes, StandardOpenOption.TRUNCATE_EXISTING);</span>
+<span class="nc" id="L322">            AtomicFiles.replace(temporary, destination);</span>
+        } finally {
+<span class="nc" id="L324">            Files.deleteIfExists(temporary);</span>
+        }
+<span class="nc" id="L326">    }</span>
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

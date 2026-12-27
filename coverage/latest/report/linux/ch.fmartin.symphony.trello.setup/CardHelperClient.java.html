@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>CardHelperClient.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">CardHelperClient.java</span></div><h1>CardHelperClient.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import ch.fmartin.symphony.trello.time.ApplicationClock;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.StandardWatchEventKinds;
+import java.nio.file.WatchService;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import org.jspecify.annotations.Nullable;
+import tools.jackson.databind.ObjectMapper;
+
+/// A credential-free client. A restricted caller cannot start the trusted helper or fall back to
+/// reading its configuration. A submitted write is never retried automatically.
+final class CardHelperClient implements CardCommandRunner {
+    private final Map&lt;String, String&gt; environment;
+    private final Duration responseTimeout;
+    private final Clock clock;
+    private final Duration heartbeatCheckInterval;
+<span class="nc" id="L27">    private final ObjectMapper json = CardHelperProtocol.json();</span>
+
+    CardHelperClient(Map&lt;String, String&gt; environment) {
+<span class="nc" id="L30">        this(environment, CardHelperProtocol.REQUEST_LIFETIME);</span>
+<span class="nc" id="L31">    }</span>
+
+    CardHelperClient(Map&lt;String, String&gt; environment, Duration responseTimeout) {
+<span class="nc" id="L34">        this(environment, responseTimeout, ApplicationClock.systemUtc(), CardHelperProtocol.HEARTBEAT_INTERVAL);</span>
+<span class="nc" id="L35">    }</span>
+
+    CardHelperClient(
+<span class="nc" id="L38">            Map&lt;String, String&gt; environment, Duration responseTimeout, Clock clock, Duration heartbeatCheckInterval) {</span>
+<span class="nc" id="L39">        this.environment = Map.copyOf(environment);</span>
+<span class="nc" id="L40">        this.responseTimeout = responseTimeout;</span>
+<span class="nc" id="L41">        this.clock = clock;</span>
+<span class="nc" id="L42">        this.heartbeatCheckInterval = heartbeatCheckInterval;</span>
+<span class="nc" id="L43">    }</span>
+
+    @Override
+    public int run(CardCommandRequest request, PrintStream out) throws IOException {
+<span class="nc" id="L47">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
+<span class="nc" id="L48">                Optional.empty(), request.configDir(), Optional.empty(), request.stateHome(), environment);</span>
+<span class="nc" id="L49">        return run(request, CardHelperFiles.from(paths), out);</span>
+    }
+
+    int run(CardCommandRequest request, CardHelperFiles files, PrintStream out) throws IOException {
+<span class="nc" id="L53">        CardHelperProtocol.Ready ready = readReady(files);</span>
+<span class="nc" id="L54">        UUID id = UUID.randomUUID();</span>
+<span class="nc" id="L55">        try (var watcher = files.responses().getFileSystem().newWatchService()) {</span>
+<span class="nc" id="L56">            files.responses()</span>
+<span class="nc" id="L57">                    .register(watcher, StandardWatchEventKinds.ENTRY_CREATE, StandardWatchEventKinds.ENTRY_MODIFY);</span>
+<span class="nc" id="L58">            byte[] bytes = json.writeValueAsBytes(new CardHelperProtocol.Submission(</span>
+<span class="nc" id="L59">                    ready.generation(), clock.millis() + responseTimeout.toMillis(), CardHelperProtocol.from(request)));</span>
+<span class="nc" id="L60">            CardHelperFiles.publish(files.requests(), files.request(id), bytes, CardHelperProtocol.MAX_REQUEST_BYTES);</span>
+<span class="nc" id="L61">            return awaitReply(files, id, watcher, out);</span>
+        }
+    }
+
+    /// Once the request is published the helper may be executing it, so an IO failure or interrupt
+    /// here is an unknown outcome unless the client can still withdraw the request.
+    private int awaitReply(CardHelperFiles files, UUID id, WatchService watcher, PrintStream out) {
+        try {
+<span class="nc" id="L69">            long deadline = System.nanoTime() + responseTimeout.toNanos();</span>
+<span class="nc bnc" id="L70" title="All 2 branches missed.">            while (!Files.exists(files.response(id), LinkOption.NOFOLLOW_LINKS)) {</span>
+<span class="nc" id="L71">                long remaining = deadline - System.nanoTime();</span>
+<span class="nc bnc" id="L72" title="All 2 branches missed.">                if (remaining &lt;= 0</span>
+<span class="nc bnc" id="L73" title="All 4 branches missed.">                        || (helperDied(files) &amp;&amp; !Files.exists(files.response(id), LinkOption.NOFOLLOW_LINKS))) {</span>
+<span class="nc" id="L74">                    throw abandon(files, id, null);</span>
+                }
+<span class="nc" id="L76">                var key = watcher.poll(Math.min(remaining, heartbeatCheckInterval.toNanos()), TimeUnit.NANOSECONDS);</span>
+<span class="nc bnc" id="L77" title="All 2 branches missed.">                if (key != null) {</span>
+<span class="nc" id="L78">                    key.pollEvents();</span>
+<span class="nc bnc" id="L79" title="All 2 branches missed.">                    if (!key.reset()) {</span>
+<span class="nc" id="L80">                        throw abandon(files, id, null);</span>
+                    }
+                }
+<span class="nc" id="L83">            }</span>
+<span class="nc" id="L84">            return renderReply(files, id, out);</span>
+<span class="nc" id="L85">        } catch (IOException failure) {</span>
+<span class="nc" id="L86">            throw abandon(files, id, failure);</span>
+<span class="nc" id="L87">        } catch (InterruptedException interrupted) {</span>
+<span class="nc" id="L88">            Thread.currentThread().interrupt();</span>
+<span class="nc" id="L89">            throw abandon(files, id, interrupted);</span>
+        }
+    }
+
+    private CardHelperProtocol.Ready readReady(CardHelperFiles files) {
+        try {
+<span class="nc" id="L95">            CardHelperProtocol.Ready ready = CardHelperProtocol.read(</span>
+                    json,
+<span class="nc" id="L97">                    CardHelperFiles.read(files.ready(), CardHelperProtocol.MAX_REQUEST_BYTES),</span>
+                    CardHelperProtocol.Ready.class);
+<span class="nc bnc" id="L99" title="All 6 branches missed.">            if (ready.version() != CardHelperProtocol.VERSION || ready.generation() == null || helperDied(files)) {</span>
+<span class="nc" id="L100">                throw unavailable();</span>
+            }
+<span class="nc" id="L102">            return ready;</span>
+<span class="nc" id="L103">        } catch (IOException | IllegalArgumentException failure) {</span>
+            // Missing, inaccessible and malformed helper state all require a trusted restart.
+<span class="nc" id="L105">            throw unavailable(failure);</span>
+        }
+    }
+
+    /// A crashed helper leaves its readiness record behind but stops refreshing it. Checking the
+    /// record instead of the PID works from a sandbox that hides the host helper's process.
+    private boolean helperDied(CardHelperFiles files) throws IOException {
+        try {
+<span class="nc" id="L113">            return files.heartbeatStale(clock.millis());</span>
+<span class="nc" id="L114">        } catch (NoSuchFileException gone) {</span>
+            // A graceful stop removes the record; the helper is as unavailable as after a crash.
+<span class="nc" id="L116">            return true;</span>
+        }
+    }
+
+    /// The helper claims a request by moving it out of the request directory. A request still
+    /// there was never executed, so the client withdraws it; a claimed one has an unknown outcome.
+    /// The outcome also stays unknown when the withdrawal itself fails.
+    private static TrelloBoardSetupException abandon(CardHelperFiles files, UUID id, @Nullable Throwable cause) {
+        try {
+<span class="nc bnc" id="L125" title="All 2 branches missed.">            return Files.deleteIfExists(files.request(id)) ? unavailable(cause) : uncertainOutcome(cause);</span>
+<span class="nc" id="L126">        } catch (IOException withdrawal) {</span>
+<span class="nc bnc" id="L127" title="All 2 branches missed.">            if (cause != null) {</span>
+<span class="nc" id="L128">                withdrawal.addSuppressed(cause);</span>
+            }
+<span class="nc" id="L130">            return uncertainOutcome(withdrawal);</span>
+        }
+    }
+
+    private int renderReply(CardHelperFiles files, UUID id, PrintStream out) throws IOException {
+<span class="nc" id="L135">        CardHelperProtocol.Reply reply = CardHelperProtocol.read(</span>
+                json,
+<span class="nc" id="L137">                CardHelperFiles.read(files.response(id), CardHelperProtocol.MAX_RESPONSE_BYTES),</span>
+                CardHelperProtocol.Reply.class);
+<span class="nc bnc" id="L139" title="All 4 branches missed.">        if (reply.version() != CardHelperProtocol.VERSION || reply.output() == null) {</span>
+<span class="nc" id="L140">            throw uncertainOutcome();</span>
+        }
+<span class="nc bnc" id="L142" title="All 2 branches missed.">        if (reply.failureCode() != null) {</span>
+<span class="nc bnc" id="L143" title="All 2 branches missed.">            if (ConnectedWorkflowResolver.BOARD_NOT_FOUND_CODE.equals(reply.failureCode())) {</span>
+<span class="nc" id="L144">                throw ConnectedWorkflowResolver.notConnected();</span>
+            }
+<span class="nc" id="L146">            throw new TrelloBoardSetupException(</span>
+<span class="nc" id="L147">                    reply.failureCode(),</span>
+                    &quot;cannot complete card operation: inspect the board and run diagnostics from a trusted terminal before retrying&quot;);
+        }
+<span class="nc" id="L150">        out.print(reply.output());</span>
+<span class="nc" id="L151">        return reply.exitCode();</span>
+    }
+
+    private static TrelloBoardSetupException unavailable() {
+<span class="nc" id="L155">        return unavailable(null);</span>
+    }
+
+    private static TrelloBoardSetupException unavailable(Throwable cause) {
+<span class="nc" id="L159">        return new TrelloBoardSetupException(</span>
+                CardHelperProtocol.UNAVAILABLE_CODE,
+                &quot;cannot contact card helper: run symphony-trello card-helper start from a trusted terminal&quot;,
+                cause);
+    }
+
+    private static TrelloBoardSetupException uncertainOutcome() {
+<span class="nc" id="L166">        return uncertainOutcome(null);</span>
+    }
+
+    private static TrelloBoardSetupException uncertainOutcome(@Nullable Throwable cause) {
+<span class="nc" id="L170">        return new TrelloBoardSetupException(</span>
+                CardHelperProtocol.OUTCOME_UNKNOWN_CODE,
+                &quot;cannot confirm card operation: inspect the board before retrying; the operation was not retried automatically&quot;,
+                cause);
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

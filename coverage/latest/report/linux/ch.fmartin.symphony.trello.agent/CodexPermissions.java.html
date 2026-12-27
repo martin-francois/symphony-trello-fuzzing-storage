@@ -1,0 +1,168 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>CodexPermissions.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.agent</a> &gt; <span class="el_source">CodexPermissions.java</span></div><h1>CodexPermissions.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.agent;
+
+import ch.fmartin.symphony.trello.config.ConfigException;
+import ch.fmartin.symphony.trello.config.EffectiveConfig;
+import ch.fmartin.symphony.trello.config.ProtectedPaths;
+import ch.fmartin.symphony.trello.process.PlatformEnvironment;
+import ch.fmartin.symphony.trello.workflow.CodexSandboxPolicy;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.Predicate;
+import org.jspecify.annotations.Nullable;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
+
+/// Sends one immutable permission profile for the session. A fresh name prevents local profile
+/// entries from merging additional grants into the worker's protected paths.
+final class CodexPermissions {
+    private static final String UNAVAILABLE = &quot;codex_permissions_unavailable&quot;;
+    private static final String EXCLUDE_TMPDIR = &quot;excludeTmpdirEnvVar&quot;;
+    private static final String EXCLUDE_SLASH_TMP = &quot;excludeSlashTmp&quot;;
+
+    private final String id;
+    private final ObjectNode overrides;
+
+    /// The permissions for one session on this host.
+    static CodexPermissions forSession(ObjectMapper json, EffectiveConfig config, Path workspace) {
+        try {
+<span class="nc" id="L35">            return new CodexPermissions(json, config, workspace, System.getenv(), System.getProperty(&quot;os.name&quot;));</span>
+<span class="nc" id="L36">        } catch (IOException unprotectable) {</span>
+<span class="nc" id="L37">            throw new ConfigException(UNAVAILABLE, unprotectable.getMessage(), unprotectable);</span>
+        }
+    }
+
+    CodexPermissions(
+            ObjectMapper json, EffectiveConfig config, Path workspace, Map&lt;String, String&gt; environment, String osName)
+<span class="nc" id="L43">            throws IOException {</span>
+<span class="nc" id="L44">        overrides = json.createObjectNode();</span>
+<span class="nc bnc" id="L45" title="All 2 branches missed.">        if (config.codex().bypassesSandbox()) {</span>
+<span class="nc" id="L46">            id = &quot;:danger-full-access&quot;;</span>
+<span class="nc" id="L47">            overrides.put(&quot;default_permissions&quot;, id);</span>
+<span class="nc" id="L48">            return;</span>
+        }
+<span class="nc" id="L50">        id = &quot;symphony-worker-&quot; + UUID.randomUUID();</span>
+<span class="nc" id="L51">        overrides.put(&quot;default_permissions&quot;, id);</span>
+<span class="nc" id="L52">        ObjectNode profile = overrides.putObject(&quot;permissions&quot;).putObject(id);</span>
+<span class="nc" id="L53">        JsonNode policy = CodexSandboxPolicy.effectivePolicy(</span>
+<span class="nc" id="L54">                json, config.codex().turnSandboxPolicy(), config.codex().additionalWritableRoots(), false);</span>
+<span class="nc" id="L55">        boolean readOnly = readOnly(config, policy);</span>
+<span class="nc bnc" id="L56" title="All 2 branches missed.">        profile.put(&quot;extends&quot;, readOnly ? &quot;:read-only&quot; : &quot;:workspace&quot;);</span>
+<span class="nc bnc" id="L57" title="All 2 branches missed.">        profile.putObject(&quot;network&quot;)</span>
+<span class="nc bnc" id="L58" title="All 2 branches missed.">                .put(&quot;enabled&quot;, policy != null &amp;&amp; policy.path(&quot;networkAccess&quot;).asBoolean(false));</span>
+<span class="nc" id="L59">        Set&lt;Path&gt; unwritablePaths = new HashSet&lt;&gt;(config.credentialSources().files());</span>
+<span class="nc" id="L60">        unwritablePaths.addAll(config.protectedLaunchPaths());</span>
+<span class="nc" id="L61">        Set&lt;Path&gt; unwritableAliases = ProtectedPaths.aliases(unwritablePaths);</span>
+<span class="nc" id="L62">        Set&lt;Path&gt; writableRoots = new HashSet&lt;&gt;();</span>
+<span class="nc bnc" id="L63" title="All 2 branches missed.">        if (!readOnly) {</span>
+<span class="nc" id="L64">            writableRoots.addAll(ProtectedPaths.aliases(Set.of(workspace)));</span>
+        }
+<span class="nc bnc" id="L66" title="All 2 branches missed.">        if (policy != null) {</span>
+<span class="nc bnc" id="L67" title="All 2 branches missed.">            for (JsonNode root : policy.path(&quot;writableRoots&quot;)) {</span>
+<span class="nc" id="L68">                writableRoots.addAll(ProtectedPaths.aliases(Set.of(Path.of(root.asString()))));</span>
+<span class="nc" id="L69">            }</span>
+        }
+<span class="nc" id="L71">        ObjectNode roots = profile.putObject(&quot;workspace_roots&quot;);</span>
+<span class="nc bnc" id="L72" title="All 2 branches missed.">        for (Path root : writableRoots) {</span>
+<span class="nc bnc" id="L73" title="All 2 branches missed.">            for (Path protectedPath : unwritableAliases) {</span>
+<span class="nc bnc" id="L74" title="All 2 branches missed.">                if (root.startsWith(protectedPath)) {</span>
+<span class="nc" id="L75">                    throw invalid(</span>
+                            &quot;cannot grant workspace access: move the workspace outside protected configuration and credential paths&quot;);
+                }
+<span class="nc" id="L78">            }</span>
+<span class="nc" id="L79">            roots.put(root.toString(), true);</span>
+<span class="nc" id="L80">        }</span>
+<span class="nc" id="L81">        Set&lt;Path&gt; agentWritable = new HashSet&lt;&gt;(writableRoots);</span>
+<span class="nc bnc" id="L82" title="All 2 branches missed.">        if (!readOnly) {</span>
+<span class="nc" id="L83">            agentWritable.addAll(temporaryDirectories(policy, environment, osName));</span>
+        }
+<span class="nc bnc" id="L85" title="All 2 branches missed.">        if (ProtectedPaths.hasReplaceableLink(unwritablePaths, agentWritable)) {</span>
+<span class="nc" id="L86">            throw invalid(</span>
+                    &quot;cannot protect configuration, credential or launch path: a link to it is in a directory that the agent can write; configure the real path or move the link outside the workspace and temporary directories&quot;);
+        }
+<span class="nc" id="L89">        boolean linux = PlatformEnvironment.isLinux(osName);</span>
+<span class="nc" id="L90">        Set&lt;Path&gt; denied = ProtectedPaths.enforceable(config.credentialSources().files(), linux);</span>
+<span class="nc" id="L91">        ObjectNode filesystem = profile.putObject(&quot;filesystem&quot;);</span>
+<span class="nc bnc" id="L92" title="All 2 branches missed.">        for (Path path : ProtectedPaths.enforceable(config.protectedLaunchPaths(), linux)) {</span>
+<span class="nc bnc" id="L93" title="All 2 branches missed.">            if (denied.stream().noneMatch(path::startsWith)) {</span>
+<span class="nc" id="L94">                filesystem.put(path.toString(), &quot;read&quot;);</span>
+            }
+<span class="nc" id="L96">        }</span>
+<span class="nc bnc" id="L97" title="All 2 branches missed.">        for (Path path : ProtectedPaths.outermost(denied)) {</span>
+<span class="nc" id="L98">            filesystem.put(path.toString(), &quot;deny&quot;);</span>
+<span class="nc" id="L99">        }</span>
+<span class="nc bnc" id="L100" title="All 2 branches missed.">        if (excludes(policy, EXCLUDE_TMPDIR)) {</span>
+<span class="nc" id="L101">            filesystem.put(&quot;:tmpdir&quot;, &quot;read&quot;);</span>
+        }
+<span class="nc bnc" id="L103" title="All 2 branches missed.">        if (excludes(policy, EXCLUDE_SLASH_TMP)) {</span>
+<span class="nc" id="L104">            filesystem.put(&quot;:slash_tmp&quot;, &quot;read&quot;);</span>
+        }
+<span class="nc" id="L106">    }</span>
+
+    void applyThread(ObjectNode params) {
+<span class="nc" id="L109">        params.put(&quot;permissions&quot;, id);</span>
+<span class="nc" id="L110">        params.set(&quot;config&quot;, overrides);</span>
+<span class="nc" id="L111">    }</span>
+
+    void applyTurn(ObjectNode params) {
+<span class="nc" id="L114">        params.put(&quot;permissions&quot;, id);</span>
+<span class="nc" id="L115">    }</span>
+
+    void requireSelected(JsonNode response) {
+<span class="nc bnc" id="L118" title="All 2 branches missed.">        if (!id.equals(response.path(&quot;activePermissionProfile&quot;).path(&quot;id&quot;).asString(&quot;&quot;))) {</span>
+<span class="nc" id="L119">            throw invalid(</span>
+                    &quot;cannot start protected Codex session: install a Codex version that acknowledges the requested permission profile&quot;);
+        }
+<span class="nc" id="L122">    }</span>
+
+    /// The Codex workspace profile also grants these directories unless the policy excludes them.
+    private static Set&lt;Path&gt; temporaryDirectories(
+            @Nullable JsonNode policy, Map&lt;String, String&gt; environment, String osName) {
+<span class="nc" id="L127">        boolean windows = PlatformEnvironment.isWindows(osName);</span>
+<span class="nc" id="L128">        Set&lt;Path&gt; directories = new HashSet&lt;&gt;();</span>
+<span class="nc bnc" id="L129" title="All 4 branches missed.">        if (!windows &amp;&amp; !excludes(policy, EXCLUDE_SLASH_TMP)) {</span>
+<span class="nc" id="L130">            directories.add(Path.of(&quot;/tmp&quot;));</span>
+        }
+<span class="nc bnc" id="L132" title="All 2 branches missed.">        if (!excludes(policy, EXCLUDE_TMPDIR)) {</span>
+<span class="nc" id="L133">            var variables = new PlatformEnvironment(environment, windows);</span>
+<span class="nc bnc" id="L134" title="All 4 branches missed.">            for (String name : windows ? List.of(&quot;TEMP&quot;, &quot;TMP&quot;) : List.of(&quot;TMPDIR&quot;)) {</span>
+<span class="nc" id="L135">                variables</span>
+<span class="nc" id="L136">                        .value(name)</span>
+<span class="nc" id="L137">                        .filter(Predicate.not(String::isBlank))</span>
+<span class="nc" id="L138">                        .map(Path::of)</span>
+<span class="nc" id="L139">                        .ifPresent(directories::add);</span>
+<span class="nc" id="L140">            }</span>
+        }
+<span class="nc" id="L142">        directories.removeIf(Predicate.not(Files::isDirectory));</span>
+<span class="nc" id="L143">        return directories;</span>
+    }
+
+    private static boolean excludes(@Nullable JsonNode policy, String directory) {
+<span class="nc bnc" id="L147" title="All 4 branches missed.">        return policy != null &amp;&amp; policy.path(directory).asBoolean(false);</span>
+    }
+
+    private static boolean readOnly(EffectiveConfig config, JsonNode policy) {
+<span class="nc bnc" id="L151" title="All 2 branches missed.">        if (policy != null) {</span>
+<span class="nc" id="L152">            return CodexSandboxPolicy.READ_ONLY.equals(policy.path(&quot;type&quot;).asString(&quot;&quot;));</span>
+        }
+<span class="nc" id="L154">        Object sandbox = config.codex().threadSandbox();</span>
+<span class="nc bnc" id="L155" title="All 4 branches missed.">        if (sandbox == null || &quot;workspace-write&quot;.equals(sandbox)) {</span>
+<span class="nc" id="L156">            return false;</span>
+        }
+<span class="nc bnc" id="L158" title="All 2 branches missed.">        if (&quot;read-only&quot;.equals(sandbox)) {</span>
+<span class="nc" id="L159">            return true;</span>
+        }
+<span class="nc" id="L161">        throw invalid(&quot;cannot select Codex permissions: use read-only, workspace-write or explicit danger-full-access&quot;);</span>
+    }
+
+    private static ConfigException invalid(String message) {
+<span class="nc" id="L165">        return new ConfigException(UNAVAILABLE, message);</span>
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

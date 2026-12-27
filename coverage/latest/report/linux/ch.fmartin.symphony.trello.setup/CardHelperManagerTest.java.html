@@ -1,0 +1,587 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>CardHelperManagerTest.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">CardHelperManagerTest.java</span></div><h1>CardHelperManagerTest.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import static ch.fmartin.symphony.trello.setup.InstallerScriptFixture.directoryLink;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+<span class="nc" id="L41">final class CardHelperManagerTest {</span>
+    private static final long REPLACEMENT_PID = 67890;
+
+    @TempDir
+    Path temporary;
+
+    @ParameterizedTest
+    @ValueSource(strings = {&quot;stop&quot;, &quot;status&quot;})
+    void uninspectablePidIsStaleWhenNoHelperHoldsTheLock(String operation) throws Exception {
+        // given
+<span class="nc" id="L51">        ReadyFixture fixture = readyFixture();</span>
+<span class="nc" id="L52">        var output = new ByteArrayOutputStream();</span>
+<span class="nc" id="L53">        try (var out = new PrintStream(output)) {</span>
+
+            // when
+<span class="nc" id="L56">            invoke(operation, new CardHelperManager(fixture.platform()), fixture.paths(), out);</span>
+
+            // then
+<span class="nc" id="L59">            assertThat(output.toString(StandardCharsets.UTF_8)).contains(&quot;Card helper is stopped.&quot;);</span>
+<span class="nc" id="L60">            verify(fixture.platform(), never()).stop(anyLong(), any(), any());</span>
+        }
+<span class="nc" id="L62">    }</span>
+
+    @Test
+    void startReplacesTheStaleRecordOfAnUninspectablePidWithoutSignallingIt() throws Exception {
+        // given
+<span class="nc" id="L67">        ReadyFixture fixture = readyFixture();</span>
+<span class="nc" id="L68">        byte[] stale = Files.readAllBytes(fixture.files().ready());</span>
+<span class="nc" id="L69">        when(fixture.platform().isAlive(REPLACEMENT_PID)).thenReturn(true);</span>
+<span class="nc" id="L70">        when(fixture.platform().commandArguments(REPLACEMENT_PID)).thenReturn(Optional.of(helperArguments(fixture)));</span>
+<span class="nc" id="L71">        when(fixture.platform().start(any(), any(), any(), any(), any())).thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L72">            writeReady(fixture.files(), REPLACEMENT_PID);</span>
+<span class="nc" id="L73">            return new ManagedProcessHandle(REPLACEMENT_PID);</span>
+        });
+<span class="nc" id="L75">        var output = new ByteArrayOutputStream();</span>
+<span class="nc" id="L76">        try (var out = new PrintStream(output)) {</span>
+
+            // when
+<span class="nc" id="L79">            new CardHelperManager(fixture.platform()).start(fixture.paths(), out);</span>
+
+            // then
+<span class="nc" id="L82">            assertThat(output.toString(StandardCharsets.UTF_8)).contains(&quot;Started card helper.&quot;);</span>
+<span class="nc" id="L83">            assertThat(Files.readAllBytes(fixture.files().ready())).isNotEqualTo(stale);</span>
+<span class="nc" id="L84">            verify(fixture.platform(), never()).stop(anyLong(), any(), any());</span>
+        }
+<span class="nc" id="L86">    }</span>
+
+    @Test
+    void startStopsItsOwnHelperWhenAnOverlappingStartWon() throws Exception {
+        // given
+<span class="nc" id="L91">        ReadyFixture fixture = readyFixture();</span>
+<span class="nc" id="L92">        long winner = REPLACEMENT_PID + 1;</span>
+<span class="nc" id="L93">        Files.delete(fixture.files().ready());</span>
+<span class="nc" id="L94">        when(fixture.platform().isAlive(winner)).thenReturn(true);</span>
+<span class="nc" id="L95">        when(fixture.platform().commandArguments(winner)).thenReturn(Optional.of(helperArguments(fixture)));</span>
+<span class="nc" id="L96">        when(fixture.platform().start(any(), any(), any(), any(), any())).thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L97">            writeReady(fixture.files(), winner);</span>
+<span class="nc" id="L98">            return new ManagedProcessHandle(REPLACEMENT_PID);</span>
+        });
+<span class="nc" id="L100">        var output = new ByteArrayOutputStream();</span>
+<span class="nc" id="L101">        try (var out = new PrintStream(output)) {</span>
+
+            // when
+<span class="nc" id="L104">            new CardHelperManager(fixture.platform()).start(fixture.paths(), out);</span>
+
+            // then
+<span class="nc" id="L107">            assertThat(output.toString(StandardCharsets.UTF_8)).contains(&quot;Started card helper.&quot;);</span>
+<span class="nc" id="L108">            verify(fixture.platform()).stop(eq(REPLACEMENT_PID), any(), any());</span>
+<span class="nc" id="L109">            verify(fixture.platform(), never()).stop(eq(winner), any(), any());</span>
+        }
+<span class="nc" id="L111">    }</span>
+
+    @Test
+    void startDoesNotTakeTheStaleRecordForTheReadinessOfTheNewHelper() throws Exception {
+        // given
+<span class="nc" id="L116">        ReadyFixture fixture = readyFixture();</span>
+<span class="nc" id="L117">        try (var lock = FileChannel.open(fixture.files().processLock(), StandardOpenOption.WRITE);</span>
+<span class="nc" id="L118">                var out = new PrintStream(OutputStream.nullOutputStream())) {</span>
+<span class="nc" id="L119">            when(fixture.platform().start(any(), any(), any(), any(), any())).thenAnswer(invocation -&gt; {</span>
+                // The new helper owns the lock before it publishes its own record.
+<span class="nc" id="L121">                lock.lock();</span>
+<span class="nc" id="L122">                return new ManagedProcessHandle(REPLACEMENT_PID);</span>
+            });
+<span class="nc" id="L124">            var manager = new CardHelperManager(fixture.platform(), Duration.ZERO);</span>
+
+            // when
+<span class="nc" id="L127">            Throwable failure = catchThrowable(() -&gt; manager.start(fixture.paths(), out));</span>
+
+            // then
+<span class="nc" id="L130">            assertThat(failure).isInstanceOf(IOException.class).hasMessageContaining(&quot;cannot start card helper&quot;);</span>
+<span class="nc" id="L131">            verify(fixture.platform(), never()).stop(eq(fixture.pid()), any(), any());</span>
+        }
+<span class="nc" id="L133">    }</span>
+
+    @Test
+    void startDoesNotTakeACrashedHelpersRecordForAReplacementThatGotTheSamePid() throws Exception {
+        // given
+<span class="nc" id="L138">        ReadyFixture fixture = readyFixture();</span>
+<span class="nc" id="L139">        when(fixture.platform().isAlive(fixture.pid())).thenReturn(false);</span>
+<span class="nc" id="L140">        when(fixture.platform().commandArguments(fixture.pid())).thenReturn(Optional.of(helperArguments(fixture)));</span>
+<span class="nc" id="L141">        when(fixture.platform().start(any(), any(), any(), any(), any())).thenAnswer(invocation -&gt; {</span>
+            // The replacement is alive with its final arguments before it publishes its own record.
+<span class="nc" id="L143">            when(fixture.platform().isAlive(fixture.pid())).thenReturn(true);</span>
+<span class="nc" id="L144">            return new ManagedProcessHandle(fixture.pid());</span>
+        });
+<span class="nc" id="L146">        var manager = new CardHelperManager(fixture.platform(), Duration.ZERO);</span>
+<span class="nc" id="L147">        try (var out = new PrintStream(OutputStream.nullOutputStream())) {</span>
+
+            // when
+<span class="nc" id="L150">            Throwable failure = catchThrowable(() -&gt; manager.start(fixture.paths(), out));</span>
+
+            // then
+<span class="nc" id="L153">            assertThat(failure).isInstanceOf(IOException.class).hasMessageContaining(&quot;cannot start card helper&quot;);</span>
+        }
+<span class="nc" id="L155">    }</span>
+
+    @CsvSource({&quot;start,Card helper is already running.&quot;, &quot;status,Card helper is running.&quot;})
+    @ParameterizedTest
+    void uninspectablePidIsTheHelperWhileTheLockIsHeld(String operation, String message) throws Exception {
+        // given
+<span class="nc" id="L161">        ReadyFixture fixture = readyFixture();</span>
+<span class="nc" id="L162">        var output = new ByteArrayOutputStream();</span>
+<span class="nc" id="L163">        try (var helper = FileChannel.open(fixture.files().processLock(), StandardOpenOption.WRITE);</span>
+<span class="nc" id="L164">                var ignored = helper.lock();</span>
+<span class="nc" id="L165">                var out = new PrintStream(output)) {</span>
+
+            // when
+<span class="nc" id="L168">            invoke(operation, new CardHelperManager(fixture.platform()), fixture.paths(), out);</span>
+
+            // then
+<span class="nc" id="L171">            assertThat(output.toString(StandardCharsets.UTF_8)).contains(message);</span>
+<span class="nc" id="L172">            verify(fixture.platform(), never()).start(any(), any(), any(), any(), any());</span>
+<span class="nc" id="L173">            verify(fixture.platform(), never()).stop(anyLong(), any(), any());</span>
+        }
+<span class="nc" id="L175">    }</span>
+
+    @Test
+    void stopReportsAHelperItCannotVerifyInsteadOfSignallingIt() throws Exception {
+        // given
+<span class="nc" id="L180">        ReadyFixture fixture = readyFixture();</span>
+<span class="nc" id="L181">        var output = new ByteArrayOutputStream();</span>
+<span class="nc" id="L182">        try (var helper = FileChannel.open(fixture.files().processLock(), StandardOpenOption.WRITE);</span>
+<span class="nc" id="L183">                var ignored = helper.lock();</span>
+<span class="nc" id="L184">                var out = new PrintStream(output)) {</span>
+<span class="nc" id="L185">            var manager = new CardHelperManager(fixture.platform());</span>
+
+            // when
+<span class="nc" id="L188">            Throwable failure = catchThrowable(() -&gt; manager.stop(fixture.paths(), out));</span>
+
+            // then
+<span class="nc" id="L191">            assertThat(failure).isInstanceOf(IOException.class).hasMessageContaining(&quot;cannot verify card helper&quot;);</span>
+<span class="nc" id="L192">            assertThat(output.toString(StandardCharsets.UTF_8)).isEmpty();</span>
+<span class="nc" id="L193">            assertThat(fixture.files().ready()).isRegularFile();</span>
+<span class="nc" id="L194">            verify(fixture.platform(), never()).stop(anyLong(), any(), any());</span>
+        }
+<span class="nc" id="L196">    }</span>
+
+    private static void invoke(String operation, CardHelperManager manager, LocalWorkerPaths paths, PrintStream out)
+            throws IOException {
+<span class="nc bnc" id="L200" title="All 4 branches missed.">        switch (operation) {</span>
+<span class="nc" id="L201">            case &quot;start&quot; -&gt; manager.start(paths, out);</span>
+<span class="nc" id="L202">            case &quot;stop&quot; -&gt; manager.stop(paths, out);</span>
+<span class="nc" id="L203">            case &quot;status&quot; -&gt; manager.status(paths, out);</span>
+            default -&gt;
+<span class="nc" id="L205">                throw new IllegalArgumentException(&quot;cannot invoke helper test operation: select start, stop or status&quot;);</span>
+        }
+<span class="nc" id="L207">    }</span>
+
+    private static List&lt;String&gt; helperArguments(ReadyFixture fixture) {
+<span class="nc" id="L210">        return List.of(&quot;-Dsymphony.trello.card_helper_root=&quot; + fixture.files().root(), CardHelperMain.class.getName());</span>
+    }
+
+    private static void writeReady(CardHelperFiles files, long pid) throws IOException {
+<span class="nc" id="L214">        Files.write(</span>
+<span class="nc" id="L215">                files.ready(),</span>
+<span class="nc" id="L216">                CardHelperProtocol.json()</span>
+<span class="nc" id="L217">                        .writeValueAsBytes(</span>
+<span class="nc" id="L218">                                new CardHelperProtocol.Ready(CardHelperProtocol.VERSION, UUID.randomUUID(), pid)));</span>
+<span class="nc" id="L219">    }</span>
+
+    @Test
+    void findsTheHelperThroughALinkAboveTheStateDirectory() throws Exception {
+        // given
+<span class="nc" id="L224">        ReadyFixture fixture = readyFixture();</span>
+<span class="nc" id="L225">        when(fixture.platform().commandArguments(fixture.pid())).thenReturn(Optional.of(helperArguments(fixture)));</span>
+<span class="nc" id="L226">        Path link = directoryLink(temporary.resolveSibling(temporary.getFileName() + &quot;-alias&quot;), temporary);</span>
+<span class="nc" id="L227">        var alias = new LocalWorkerPaths(</span>
+                temporary,
+<span class="nc" id="L229">                fixture.paths().configDir(),</span>
+<span class="nc" id="L230">                fixture.paths().workspaceRoot(),</span>
+<span class="nc" id="L231">                link.resolve(temporary.relativize(fixture.paths().stateHome())));</span>
+<span class="nc" id="L232">        var output = new ByteArrayOutputStream();</span>
+<span class="nc" id="L233">        try (var out = new PrintStream(output)) {</span>
+
+            // when
+<span class="nc" id="L236">            new CardHelperManager(fixture.platform()).status(alias, out);</span>
+
+            // then
+<span class="nc" id="L239">            assertThat(output.toString(StandardCharsets.UTF_8)).contains(&quot;Card helper is running.&quot;);</span>
+        } finally {
+<span class="nc" id="L241">            Files.delete(link);</span>
+        }
+<span class="nc" id="L243">    }</span>
+
+    @Test
+    void identifiesTheHelperThroughPlatformArgumentsWithoutJdkArgumentSupport() throws Exception {
+        // given
+<span class="nc" id="L248">        ReadyFixture fixture = readyFixture();</span>
+<span class="nc" id="L249">        when(fixture.platform().commandArguments(fixture.pid())).thenReturn(Optional.of(helperArguments(fixture)));</span>
+<span class="nc" id="L250">        var output = new ByteArrayOutputStream();</span>
+<span class="nc" id="L251">        try (var out = new PrintStream(output)) {</span>
+
+            // when
+<span class="nc" id="L254">            new CardHelperManager(fixture.platform()).status(fixture.paths(), out);</span>
+
+            // then
+<span class="nc" id="L257">            assertThat(output.toString(StandardCharsets.UTF_8)).contains(&quot;Card helper is running.&quot;);</span>
+        }
+<span class="nc" id="L259">    }</span>
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void staleOrReusedPidDoesNotSignalAnUnrelatedProcess(boolean alive) throws Exception {
+        // given
+<span class="nc" id="L265">        ReadyFixture fixture = readyFixture();</span>
+<span class="nc" id="L266">        when(fixture.platform().isAlive(fixture.pid())).thenReturn(alive);</span>
+<span class="nc" id="L267">        when(fixture.platform().commandArguments(fixture.pid())).thenReturn(Optional.of(List.of(&quot;another-program&quot;)));</span>
+<span class="nc" id="L268">        var output = new ByteArrayOutputStream();</span>
+<span class="nc" id="L269">        try (var out = new PrintStream(output)) {</span>
+
+            // when
+<span class="nc" id="L272">            new CardHelperManager(fixture.platform()).stop(fixture.paths(), out);</span>
+
+            // then
+<span class="nc" id="L275">            assertThat(output.toString(StandardCharsets.UTF_8)).contains(&quot;Card helper is stopped.&quot;);</span>
+<span class="nc" id="L276">            verify(fixture.platform(), never()).stop(anyLong(), any(), any());</span>
+        }
+<span class="nc" id="L278">    }</span>
+
+    private ReadyFixture readyFixture() throws IOException {
+<span class="nc" id="L281">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L282">        var paths =</span>
+<span class="nc" id="L283">                new LocalWorkerPaths(temporary, config, temporary.resolve(&quot;workspaces&quot;), temporary.resolve(&quot;state&quot;));</span>
+<span class="nc" id="L284">        var files = CardHelperFiles.from(paths);</span>
+<span class="nc" id="L285">        files.initialize(config);</span>
+<span class="nc" id="L286">        long pid = 12345;</span>
+<span class="nc" id="L287">        writeReady(files, pid);</span>
+        // Every helper that published readiness created this file; the lock on it ends with the process.
+<span class="nc" id="L289">        Files.createFile(files.processLock());</span>
+<span class="nc" id="L290">        var platform = mock(ManagedProcessPlatform.class);</span>
+<span class="nc" id="L291">        when(platform.isAlive(pid)).thenReturn(true);</span>
+<span class="nc" id="L292">        when(platform.start(any(), any(), any(), any(), any())).thenReturn(new ManagedProcessHandle(REPLACEMENT_PID));</span>
+<span class="nc" id="L293">        when(platform.stop(eq(REPLACEMENT_PID), any(), any())).thenReturn(true);</span>
+<span class="nc" id="L294">        return new ReadyFixture(paths, files, platform, pid);</span>
+    }
+
+    @Test
+    void stoppedHelperDoesNotAdvertiseReadinessWhenShutdownHooksDoNotRun() throws Exception {
+        // given
+<span class="nc" id="L300">        ReadyFixture fixture = readyFixture();</span>
+<span class="nc" id="L301">        when(fixture.platform().commandArguments(fixture.pid())).thenReturn(Optional.of(helperArguments(fixture)));</span>
+<span class="nc" id="L302">        when(fixture.platform().stop(eq(fixture.pid()), any(), any())).thenReturn(true);</span>
+<span class="nc" id="L303">        try (var out = new PrintStream(OutputStream.nullOutputStream())) {</span>
+
+            // when
+<span class="nc" id="L306">            new CardHelperManager(fixture.platform()).stop(fixture.paths(), out);</span>
+
+            // then
+<span class="nc" id="L309">            assertThat(fixture.files().ready()).doesNotExist();</span>
+        }
+<span class="nc" id="L311">    }</span>
+
+    @ParameterizedTest
+    @ValueSource(strings = {ConnectedBoardManifest.FILE_NAME, &quot;custom.json&quot;})
+    void everySpellingOfTheConfigDirectorySelectsOneHelper(String manifest) throws Exception {
+        // given
+<span class="nc" id="L317">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L318">        var direct = helperPaths(config, manifest);</span>
+<span class="nc" id="L319">        var alias = helperPaths(directoryLink(temporary.resolve(&quot;config-alias&quot;), config), manifest);</span>
+<span class="nc" id="L320">        var platform = startingPlatform(CardHelperFiles.from(direct));</span>
+<span class="nc" id="L321">        var manager = new CardHelperManager(platform);</span>
+<span class="nc" id="L322">        var output = new ByteArrayOutputStream();</span>
+<span class="nc" id="L323">        try (var out = new PrintStream(output)) {</span>
+
+            // when
+<span class="nc" id="L326">            manager.start(alias, out);</span>
+<span class="nc" id="L327">            manager.start(direct, out);</span>
+<span class="nc" id="L328">            manager.status(alias, out);</span>
+<span class="nc" id="L329">            manager.stop(direct, out);</span>
+
+            // then
+<span class="nc" id="L332">            assertThat(output.toString(StandardCharsets.UTF_8))</span>
+<span class="nc" id="L333">                    .containsSubsequence(</span>
+                            &quot;Started card helper.&quot;,
+                            &quot;Card helper is already running.&quot;,
+                            &quot;Card helper is running.&quot;,
+                            &quot;Stopped card helper.&quot;);
+<span class="nc" id="L338">            assertThat(CardHelperFiles.from(alias)).isEqualTo(CardHelperFiles.from(direct));</span>
+<span class="nc" id="L339">            verify(platform).start(any(), any(), any(), any(), any());</span>
+<span class="nc" id="L340">            verify(platform).stop(eq(REPLACEMENT_PID), any(), any());</span>
+        }
+<span class="nc" id="L342">    }</span>
+
+    @Test
+    void updateThroughAnotherSpellingRestartsEveryManifestsHelper() throws Exception {
+        // given
+<span class="nc" id="L347">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L348">        var custom = helperPaths(config, &quot;custom.json&quot;);</span>
+<span class="nc" id="L349">        var update =</span>
+<span class="nc" id="L350">                helperPaths(directoryLink(temporary.resolve(&quot;config-alias&quot;), config), ConnectedBoardManifest.FILE_NAME);</span>
+<span class="nc" id="L351">        var manager = new CardHelperManager(startingPlatform(CardHelperFiles.from(custom)));</span>
+<span class="nc" id="L352">        var output = new ByteArrayOutputStream();</span>
+<span class="nc" id="L353">        try (var out = new PrintStream(output)) {</span>
+<span class="nc" id="L354">            manager.start(custom, out);</span>
+
+            // when
+<span class="nc" id="L357">            manager.stopAll(update, out);</span>
+<span class="nc" id="L358">            manager.startAll(update, out);</span>
+
+            // then
+<span class="nc" id="L361">            assertThat(output.toString(StandardCharsets.UTF_8))</span>
+<span class="nc" id="L362">                    .containsSubsequence(&quot;Started card helper.&quot;, &quot;Stopped card helper.&quot;, &quot;Started card helper.&quot;);</span>
+<span class="nc" id="L363">            assertThat(CardHelperInstallations.find(update)).containsExactly(CardHelperFiles.resolve(custom));</span>
+        }
+<span class="nc" id="L365">    }</span>
+
+    @Test
+    void retargetedConfigurationLinkSelectsTheOtherConfigurationsHelper() throws Exception {
+        // given
+<span class="nc" id="L370">        var first = helperPaths(Files.createDirectory(temporary.resolve(&quot;first&quot;)), ConnectedBoardManifest.FILE_NAME);</span>
+<span class="nc" id="L371">        var second = helperPaths(Files.createDirectory(temporary.resolve(&quot;second&quot;)), ConnectedBoardManifest.FILE_NAME);</span>
+<span class="nc" id="L372">        Path link = directoryLink(temporary.resolve(&quot;config-alias&quot;), first.configDir());</span>
+<span class="nc" id="L373">        var alias = helperPaths(link, ConnectedBoardManifest.FILE_NAME);</span>
+<span class="nc" id="L374">        var firstManager = new CardHelperManager(startingPlatform(CardHelperFiles.from(first)));</span>
+<span class="nc" id="L375">        var secondPlatform = startingPlatform(CardHelperFiles.from(second));</span>
+<span class="nc" id="L376">        try (var out = new PrintStream(OutputStream.nullOutputStream())) {</span>
+<span class="nc" id="L377">            firstManager.start(alias, out);</span>
+<span class="nc" id="L378">            firstManager.start(first, out);</span>
+<span class="nc" id="L379">            firstManager.stop(alias, out);</span>
+<span class="nc" id="L380">            Files.delete(link);</span>
+<span class="nc" id="L381">            directoryLink(link, second.configDir());</span>
+
+            // when
+<span class="nc" id="L384">            new CardHelperManager(secondPlatform).start(alias, out);</span>
+
+            // then
+<span class="nc" id="L387">            assertThat(CardHelperFiles.from(alias)).isEqualTo(CardHelperFiles.from(second));</span>
+<span class="nc" id="L388">            assertThat(CardHelperFiles.from(first).ready()).doesNotExist();</span>
+<span class="nc" id="L389">            String config = CardHelperFiles.resolve(second).configDir().toString();</span>
+<span class="nc" id="L390">            verify(secondPlatform)</span>
+<span class="nc" id="L391">                    .start(</span>
+<span class="nc" id="L392">                            argThat(command -&gt; command.contains(config)),</span>
+<span class="nc" id="L393">                            any(),</span>
+<span class="nc" id="L394">                            argThat(environment -&gt; environment</span>
+<span class="nc" id="L395">                                            .get(&quot;SYMPHONY_TRELLO_CONFIG_DIR&quot;)</span>
+<span class="nc bnc" id="L396" title="All 2 branches missed.">                                            .equals(config)</span>
+                                    &amp;&amp; environment
+<span class="nc" id="L398">                                            .get(&quot;SYMPHONY_TRELLO_MANIFEST&quot;)</span>
+<span class="nc bnc" id="L399" title="All 2 branches missed.">                                            .startsWith(config)),</span>
+<span class="nc" id="L400">                            any(),</span>
+<span class="nc" id="L401">                            any());</span>
+        }
+<span class="nc" id="L403">    }</span>
+
+    @ParameterizedTest
+    @ValueSource(strings = {ConnectedBoardManifest.FILE_NAME, &quot;custom.json&quot;})
+    void movedConfigurationKeepsItsOnlyHelperStoppableThroughALinkInItsPlace(String manifest) throws Exception {
+        // given
+<span class="nc" id="L409">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L410">        var paths = helperPaths(config, manifest);</span>
+<span class="nc" id="L411">        var files = CardHelperFiles.from(paths);</span>
+<span class="nc" id="L412">        var platform = startingPlatform(files);</span>
+<span class="nc" id="L413">        var manager = new CardHelperManager(platform, Duration.ZERO);</span>
+<span class="nc" id="L414">        try (var out = new PrintStream(OutputStream.nullOutputStream())) {</span>
+<span class="nc" id="L415">            manager.start(paths, out);</span>
+<span class="nc" id="L416">            directoryLink(config, Files.move(config, temporary.resolve(&quot;moved&quot;)));</span>
+
+            // when
+<span class="nc" id="L419">            Throwable secondStart = catchThrowable(() -&gt; manager.start(paths, out));</span>
+<span class="nc" id="L420">            manager.stopAll(paths, out);</span>
+
+            // then
+<span class="nc" id="L423">            assertThat(secondStart).isInstanceOf(IOException.class).hasMessageContaining(&quot;card-helper stop --all&quot;);</span>
+<span class="nc" id="L424">            verify(platform).start(any(), any(), any(), any(), any());</span>
+<span class="nc" id="L425">            assertThat(files.ready()).doesNotExist();</span>
+        }
+<span class="nc" id="L427">    }</span>
+
+    @Test
+    void removedConfigurationKeepsItsHelperStoppableThroughItsRealPath() throws Exception {
+        // given
+<span class="nc" id="L432">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L433">        var direct = helperPaths(config, ConnectedBoardManifest.FILE_NAME);</span>
+<span class="nc" id="L434">        var alias =</span>
+<span class="nc" id="L435">                helperPaths(directoryLink(temporary.resolve(&quot;config-alias&quot;), config), ConnectedBoardManifest.FILE_NAME);</span>
+<span class="nc" id="L436">        var files = CardHelperFiles.from(alias);</span>
+<span class="nc" id="L437">        var manager = new CardHelperManager(startingPlatform(files));</span>
+<span class="nc" id="L438">        try (var out = new PrintStream(OutputStream.nullOutputStream())) {</span>
+<span class="nc" id="L439">            manager.start(alias, out);</span>
+<span class="nc" id="L440">            Files.delete(config);</span>
+
+            // when
+<span class="nc" id="L443">            manager.stopAll(direct, out);</span>
+
+            // then
+<span class="nc" id="L446">            assertThat(files.ready()).doesNotExist();</span>
+        }
+<span class="nc" id="L448">    }</span>
+
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    @Test
+    void linkWithoutATargetDoesNotSelectAnUnrelatedConfiguration() throws Exception {
+        // given
+<span class="nc" id="L454">        Path removed = Files.createDirectories(temporary.resolve(&quot;other/config&quot;));</span>
+<span class="nc" id="L455">        Files.createSymbolicLink(temporary.resolve(&quot;hop&quot;), Files.createDirectory(removed.resolveSibling(&quot;child&quot;)));</span>
+<span class="nc" id="L456">        Path link = Files.createSymbolicLink(temporary.resolve(&quot;alias&quot;), Path.of(&quot;hop/../config&quot;));</span>
+<span class="nc" id="L457">        Path unrelated = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L458">        Files.delete(removed);</span>
+
+        // when
+<span class="nc" id="L461">        CardHelperFiles selected = CardHelperFiles.from(helperPaths(link, ConnectedBoardManifest.FILE_NAME));</span>
+
+        // then
+<span class="nc" id="L464">        assertThat(selected)</span>
+<span class="nc" id="L465">                .isNotEqualTo(CardHelperFiles.from(helperPaths(unrelated, ConnectedBoardManifest.FILE_NAME)));</span>
+<span class="nc" id="L466">    }</span>
+
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    @ParameterizedTest
+    @ValueSource(strings = {ConnectedBoardManifest.FILE_NAME, &quot;custom.json&quot;, &quot;nested/custom.json&quot;})
+    void changingLinkNeverCombinesOneConfigurationWithAnotherManifest(String manifest) throws Exception {
+        // given
+<span class="nc" id="L473">        Path first = Files.createDirectories(temporary.resolve(&quot;first/nested&quot;)).getParent();</span>
+<span class="nc" id="L474">        Path second =</span>
+<span class="nc" id="L475">                Files.createDirectories(temporary.resolve(&quot;second/nested&quot;)).getParent();</span>
+<span class="nc" id="L476">        Path link = Files.createSymbolicLink(temporary.resolve(&quot;config-alias&quot;), first);</span>
+<span class="nc" id="L477">        var paths = helperPaths(link, manifest);</span>
+<span class="nc" id="L478">        var stop = new AtomicBoolean();</span>
+<span class="nc" id="L479">        List&lt;LocalWorkerPaths&gt; resolved = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L480">        try (var executor = Executors.newSingleThreadExecutor()) {</span>
+<span class="nc" id="L481">            Future&lt;?&gt; changes = executor.submit(() -&gt; {</span>
+<span class="nc bnc" id="L482" title="All 2 branches missed.">                while (!stop.get()) {</span>
+<span class="nc bnc" id="L483" title="All 2 branches missed.">                    for (Path target : List.of(second, first)) {</span>
+<span class="nc" id="L484">                        Path next = Files.createSymbolicLink(temporary.resolve(&quot;next&quot;), target);</span>
+<span class="nc" id="L485">                        Files.move(next, link, StandardCopyOption.ATOMIC_MOVE);</span>
+<span class="nc" id="L486">                    }</span>
+                }
+<span class="nc" id="L488">                return null;</span>
+            });
+
+            // when
+            try {
+<span class="nc bnc" id="L493" title="All 2 branches missed.">                for (int attempt = 0; attempt &lt; 20_000; attempt++) {</span>
+<span class="nc" id="L494">                    resolved.add(CardHelperFiles.resolve(paths));</span>
+                }
+            } finally {
+<span class="nc" id="L497">                stop.set(true);</span>
+            }
+<span class="nc" id="L499">            changes.get();</span>
+        }
+
+        // then
+<span class="nc" id="L503">        assertThat(resolved)</span>
+<span class="nc" id="L504">                .allSatisfy(selection -&gt; assertThat(selection.manifestPath())</span>
+<span class="nc" id="L505">                        .isEqualTo(selection.configDir().resolve(manifest)));</span>
+<span class="nc" id="L506">    }</span>
+
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    @Test
+    void differentManifestsOfOneConfigurationKeepSeparateHelpers() throws Exception {
+        // given
+<span class="nc" id="L512">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L513">        var standard = helperPaths(config, ConnectedBoardManifest.FILE_NAME);</span>
+<span class="nc" id="L514">        var custom = helperPaths(config, &quot;custom.json&quot;);</span>
+<span class="nc" id="L515">        Files.createSymbolicLink(custom.manifestPath(), Files.createFile(standard.manifestPath()));</span>
+
+        // when
+<span class="nc" id="L518">        CardHelperFiles selected = CardHelperFiles.from(custom);</span>
+
+        // then
+<span class="nc" id="L521">        assertThat(selected).isNotEqualTo(CardHelperFiles.from(standard));</span>
+<span class="nc" id="L522">    }</span>
+
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    @Test
+    void configurationLinkThatLeadsToItselfKeepsAnIdentity() throws Exception {
+        // given
+<span class="nc" id="L528">        Path link = Files.createSymbolicLink(temporary.resolve(&quot;loop&quot;), Path.of(&quot;loop&quot;));</span>
+<span class="nc" id="L529">        var paths = helperPaths(link, ConnectedBoardManifest.FILE_NAME);</span>
+
+        // when
+<span class="nc" id="L532">        LocalWorkerPaths resolved = CardHelperFiles.resolve(paths);</span>
+
+        // then
+<span class="nc" id="L535">        assertThat(resolved.configDir()).isEqualTo(temporary.toRealPath().resolve(&quot;loop&quot;));</span>
+<span class="nc" id="L536">    }</span>
+
+    private LocalWorkerPaths helperPaths(Path config, String manifest) {
+<span class="nc" id="L539">        return new LocalWorkerPaths(temporary, config, temporary.resolve(&quot;workspaces&quot;), temporary.resolve(&quot;state&quot;))</span>
+<span class="nc" id="L540">                .withManifestPath(config.resolve(manifest));</span>
+    }
+
+    /// Starts only a helper of `files`, which then runs until it is stopped.
+    private static ManagedProcessPlatform startingPlatform(CardHelperFiles files) throws IOException {
+<span class="nc" id="L545">        var platform = mock(ManagedProcessPlatform.class);</span>
+<span class="nc" id="L546">        String marker = &quot;-Dsymphony.trello.card_helper_root=&quot; + files.root();</span>
+<span class="nc" id="L547">        when(platform.start(argThat(command -&gt; command.contains(marker)), any(), any(), any(), any()))</span>
+<span class="nc" id="L548">                .thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L549">                    writeReady(files, REPLACEMENT_PID);</span>
+<span class="nc" id="L550">                    when(platform.isAlive(REPLACEMENT_PID)).thenReturn(true);</span>
+<span class="nc" id="L551">                    return new ManagedProcessHandle(REPLACEMENT_PID);</span>
+                });
+<span class="nc" id="L553">        when(platform.commandArguments(REPLACEMENT_PID))</span>
+<span class="nc" id="L554">                .thenReturn(Optional.of(List.of(marker, CardHelperMain.class.getName())));</span>
+<span class="nc" id="L555">        when(platform.stop(eq(REPLACEMENT_PID), any(), any())).thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L556">            Files.delete(files.ready());</span>
+<span class="nc" id="L557">            when(platform.isAlive(REPLACEMENT_PID)).thenReturn(false);</span>
+<span class="nc" id="L558">            return true;</span>
+        });
+<span class="nc" id="L560">        return platform;</span>
+    }
+
+<span class="nc" id="L563">    private record ReadyFixture(</span>
+            LocalWorkerPaths paths, CardHelperFiles files, ManagedProcessPlatform platform, long pid) {}
+
+    @Test
+    void failedReadyHandshakeStopsOnlyTheChildItStarted() throws Exception {
+        // given
+<span class="nc" id="L569">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L570">        var paths =</span>
+<span class="nc" id="L571">                new LocalWorkerPaths(temporary, config, temporary.resolve(&quot;workspaces&quot;), temporary.resolve(&quot;state&quot;));</span>
+<span class="nc" id="L572">        var platform = mock(ManagedProcessPlatform.class);</span>
+<span class="nc" id="L573">        when(platform.start(any(), any(), any(), any(), any())).thenReturn(new ManagedProcessHandle(12345));</span>
+<span class="nc" id="L574">        when(platform.stop(eq(12345L), any(), any())).thenReturn(true);</span>
+<span class="nc" id="L575">        var manager = new CardHelperManager(platform, Duration.ZERO);</span>
+<span class="nc" id="L576">        try (var out = new PrintStream(OutputStream.nullOutputStream())) {</span>
+
+            // when
+<span class="nc" id="L579">            Throwable thrown = catchThrowable(() -&gt; manager.start(paths, out));</span>
+
+            // then
+<span class="nc" id="L582">            assertThat(thrown).isInstanceOf(IOException.class).hasMessageContaining(&quot;cannot start card helper&quot;);</span>
+<span class="nc" id="L583">            verify(platform).stop(eq(12345L), any(), any());</span>
+        }
+<span class="nc" id="L585">    }</span>
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

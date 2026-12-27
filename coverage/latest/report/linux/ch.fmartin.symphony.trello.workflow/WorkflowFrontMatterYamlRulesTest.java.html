@@ -24,8 +24,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /// The YAML rules of `SPEC.md` section 5.2 for workflow front matter: aliases resolve, merge keys and
-/// repeated keys fail with a `workflow_parse_error` that names the key, and front matter without
-/// content is an empty config.
+/// repeated keys fail with a `workflow_parse_error` that names the key, malformed tags fail with one
+/// that names the line, and front matter without content is an empty config.
 <span class="nc" id="L29">final class WorkflowFrontMatterYamlRulesTest {</span>
     private static final String PARSE_ERROR = &quot;workflow_parse_error&quot;;
     // The message shows a next-line character in a key as its escape, so the message stays one line.
@@ -299,56 +299,157 @@ import org.junit.jupiter.params.provider.ValueSource;
 <span class="nc" id="L299">                .containsExactlyInAnyOrderEntriesOf(Map.of(&quot;c&quot;, Map.of(&quot;&lt;&lt;&quot;, Map.of(&quot;a&quot;, 1))));</span>
 <span class="nc" id="L300">    }</span>
 
-    @Test
-    void aKeyTagThatEndsInATruncatedEscapeIsInvalidYaml() {
+    @MethodSource(&quot;malformedTags&quot;)
+    @ParameterizedTest
+    void aMalformedTagFailsWithAMessageThatNamesItsLineAndTheFix(String frontMatter, String expectedMessage) {
         // given
-        // SnakeYAML decodes the &quot;%0&quot; at the end of the input to a NUL character, so the key's tag
-        // ends in a control character.
-<span class="nc" id="L307">        byte[] workflow = workflow(&quot;{!%0\n&quot;);</span>
+<span class="nc" id="L306">        byte[] workflow = workflow(frontMatter);</span>
 
         // when
-<span class="nc" id="L310">        WorkflowException failure =</span>
-<span class="nc" id="L311">                catchThrowableOfType(WorkflowException.class, () -&gt; loader.parse(WORKFLOW, workflow));</span>
+<span class="nc" id="L309">        WorkflowException failure =</span>
+<span class="nc" id="L310">                catchThrowableOfType(WorkflowException.class, () -&gt; loader.parse(WORKFLOW, workflow));</span>
 
         // then
-<span class="nc" id="L314">        assertThat(failure)</span>
-<span class="nc" id="L315">                .hasMessage(&quot;Workflow front matter is invalid YAML&quot;)</span>
-<span class="nc" id="L316">                .extracting(WorkflowException::code)</span>
-<span class="nc" id="L317">                .isEqualTo(PARSE_ERROR);</span>
-<span class="nc" id="L318">    }</span>
+<span class="nc" id="L313">        assertThat(failure)</span>
+<span class="nc" id="L314">                .hasMessage(expectedMessage)</span>
+<span class="nc" id="L315">                .extracting(WorkflowException::code)</span>
+<span class="nc" id="L316">                .isEqualTo(PARSE_ERROR);</span>
+<span class="nc" id="L317">    }</span>
+
+    private static Stream&lt;Arguments&gt; malformedTags() {
+<span class="nc" id="L320">        return Stream.concat(</span>
+<span class="nc" id="L321">                Stream.of(&quot;%+0&quot;, &quot;%-0&quot;, &quot;x%+0y&quot;, &quot;!x%+0&quot;, &quot;&lt;tag:example.com,2026:x%+0&gt;&quot;, &quot;&lt;x%+0&gt;&quot;)</span>
+<span class="nc" id="L322">                        .flatMap(suffix -&gt; tagPlacements(&quot;!&quot; + suffix, malformedEscape(2))),</span>
+<span class="nc" id="L323">                Stream.concat(</span>
+<span class="nc" id="L324">                        Stream.of(&quot;x%00&quot;, &quot;x&quot;, &quot;x%20&quot;, &quot;%20x&quot;, &quot;%21x&quot;, &quot;!&quot;, &quot;/x:y&quot;, &quot;1x:y&quot;)</span>
+<span class="nc" id="L325">                                .flatMap(content -&gt; tagPlacements(&quot;!&lt;&quot; + content + &quot;&gt;&quot;, invalidVerbatimTag(2))),</span>
+<span class="nc" id="L326">                        Stream.of(</span>
+                                // SnakeYAML decodes the &quot;%0&quot; at the end of the input to a NUL character.
+<span class="nc" id="L328">                                arguments(named(&quot;truncated escape at the end&quot;, &quot;{!%0\n&quot;), malformedEscape(1)),</span>
+<span class="nc" id="L329">                                arguments(</span>
+<span class="nc" id="L330">                                        named(&quot;after an anchor and a character outside the BMP&quot;, &quot;&quot;&quot;</span>
+                                                a: &quot;\uD83D\uDE00&quot;
+                                                b: &amp;x # comment
+                                                  !%+0 1
+                                                &quot;&quot;&quot;),
+<span class="nc" id="L335">                                        malformedEscape(3)),</span>
+<span class="nc" id="L336">                                arguments(</span>
+<span class="nc" id="L337">                                        named(&quot;prefix of a TAG directive&quot;, &quot;%TAG !e! !x%+0\n--- # first\na: 1\n&quot;),</span>
+<span class="nc" id="L338">                                        malformedEscape(1)))));</span>
+    }
 
     @ParameterizedTest
-    @ValueSource(strings = {&quot;!&lt;x%20&gt; a: 1\n&quot;, &quot;!&lt;%20x&gt; a: 1\n&quot;, &quot;!x%09 a: 1\n&quot;, &quot;!&lt;tag:yaml.org,2002:merge%20&gt; a: 1\n&quot;})
-    void aKeyWithACustomTagThatStartsOrEndsInWhitespaceLoadsLikeAnyCustomTaggedKey(String frontMatter) {
+    @ValueSource(strings = {&quot;!%zz&quot;, &quot;!%4&quot;, &quot;!%-1&quot;, &quot;!&lt;tag:x%4&gt;&quot;})
+    void aMalformedEscapeThatTheYamlReaderItselfRejectsIsAParseErrorToo(String tag) {
         // given
-<span class="nc" id="L324">        byte[] workflow = workflow(frontMatter);</span>
+<span class="nc" id="L345">        byte[] workflow = workflow(&quot;a: &quot; + tag + &quot; 1\n&quot;);</span>
 
         // when
-<span class="nc" id="L327">        WorkflowDefinition loaded = loader.parse(WORKFLOW, workflow);</span>
+<span class="nc" id="L348">        WorkflowException failure =</span>
+<span class="nc" id="L349">                catchThrowableOfType(WorkflowException.class, () -&gt; loader.parse(WORKFLOW, workflow));</span>
 
         // then
-<span class="nc" id="L330">        assertThat(loaded.config())</span>
-<span class="nc" id="L331">                .as(&quot;only the exact !!merge tag makes a merge key; other tags on a key are ignored&quot;)</span>
-<span class="nc" id="L332">                .containsExactlyInAnyOrderEntriesOf(Map.of(&quot;a&quot;, 1));</span>
-<span class="nc" id="L333">    }</span>
+<span class="nc" id="L352">        assertThat(failure).extracting(WorkflowException::code).isEqualTo(PARSE_ERROR);</span>
+<span class="nc" id="L353">    }</span>
+
+    // Every place a tag can stand in: a key and a value, in block and flow style. The tag is on line 2.
+    private static Stream&lt;Arguments&gt; tagPlacements(String tag, String expectedMessage) {
+<span class="nc" id="L357">        return Stream.of(</span>
+<span class="nc" id="L358">                arguments(named(tag + &quot; on a block key&quot;, &quot;z: 0\n&quot; + tag + &quot; a: 1\n&quot;), expectedMessage),</span>
+<span class="nc" id="L359">                arguments(named(tag + &quot; on a block value&quot;, &quot;z: 0\na: &quot; + tag + &quot; 1\n&quot;), expectedMessage),</span>
+<span class="nc" id="L360">                arguments(named(tag + &quot; on a block mapping&quot;, &quot;z:\n  &quot; + tag + &quot;\n  a: 1\n&quot;), expectedMessage),</span>
+<span class="nc" id="L361">                arguments(named(tag + &quot; on a flow key&quot;, &quot;z: 0\nc: {&quot; + tag + &quot; a: 1}\n&quot;), expectedMessage),</span>
+<span class="nc" id="L362">                arguments(named(tag + &quot; on a flow value&quot;, &quot;z: 0\nc: {a: &quot; + tag + &quot; 1}\n&quot;), expectedMessage),</span>
+<span class="nc" id="L363">                arguments(named(tag + &quot; on a flow sequence&quot;, &quot;z: 0\nc: &quot; + tag + &quot; [1]\n&quot;), expectedMessage),</span>
+<span class="nc" id="L364">                arguments(named(tag + &quot; on an empty value&quot;, &quot;z: 0\na: &quot; + tag + &quot;\n&quot;), expectedMessage));</span>
+    }
+
+    private static String malformedEscape(int line) {
+<span class="nc" id="L368">        return &quot;Workflow front matter has a YAML tag with a %% that two hex digits don't follow (front matter line %d); &quot;</span>
+<span class="nc" id="L369">                        .formatted(line)</span>
+                + &quot;remove the tag or fix its escape&quot;;
+    }
+
+    private static String invalidVerbatimTag(int line) {
+<span class="nc" id="L374">        return (&quot;Workflow front matter has a verbatim YAML tag !&lt;...&gt; that is neither a local tag starting with ! &quot;</span>
+                        + &quot;nor a URI with a scheme (front matter line %d); remove the tag or fix it&quot;)
+<span class="nc" id="L376">                .formatted(line);</span>
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                &quot;!x&quot;,
+                &quot;!x%20y&quot;,
+                &quot;!%C3%a9&quot;,
+                &quot;!&quot;,
+                &quot;!&lt;!x&gt;&quot;,
+                &quot;!&lt;!x%20&gt;&quot;,
+                &quot;!&lt;tag:example.com,2026:x&gt;&quot;,
+                &quot;!&lt;urn:x%2By&gt;&quot;,
+                &quot;!&lt;a+b-c.d:&gt;&quot;
+            })
+    void aValidCustomTagIsIgnoredOnKeysAndValues(String tag) {
+        // given
+<span class="nc" id="L394">        byte[] workflow = workflow(tag + &quot; a: &quot; + tag + &quot; x\nc: {&quot; + tag + &quot; b: &quot; + tag + &quot; y}\n&quot;);</span>
+
+        // when
+<span class="nc" id="L397">        WorkflowDefinition loaded = loader.parse(WORKFLOW, workflow);</span>
+
+        // then
+<span class="nc" id="L400">        assertThat(loaded.config()).containsExactlyInAnyOrderEntriesOf(Map.of(&quot;a&quot;, &quot;x&quot;, &quot;c&quot;, Map.of(&quot;b&quot;, &quot;y&quot;)));</span>
+<span class="nc" id="L401">    }</span>
+
+    @Test
+    void textThatOnlyLooksLikeAMalformedTagLoads() {
+        // given
+<span class="nc" id="L406">        byte[] workflow = workflow(&quot;&quot;&quot;</span>
+                a: &quot;!%+0 x&quot; # !%+0
+                b: x !&lt;x%00&gt;
+                c: |
+                  !%+0 date +%s
+                &quot;&quot;&quot;);
+
+        // when
+<span class="nc" id="L414">        WorkflowDefinition loaded = loader.parse(WORKFLOW, workflow);</span>
+
+        // then
+<span class="nc" id="L417">        assertThat(loaded.config())</span>
+<span class="nc" id="L418">                .containsExactlyInAnyOrderEntriesOf(Map.of(&quot;a&quot;, &quot;!%+0 x&quot;, &quot;b&quot;, &quot;x !&lt;x%00&gt;&quot;, &quot;c&quot;, &quot;!%+0 date +%s\n&quot;));</span>
+<span class="nc" id="L419">    }</span>
+
+    @ParameterizedTest
+    @ValueSource(strings = {&quot;!x%20 a: 1\n&quot;, &quot;!%20x a: 1\n&quot;, &quot;!x%09 a: 1\n&quot;, &quot;!&lt;tag:yaml.org,2002:merge%20&gt; a: 1\n&quot;})
+    void aKeyWithACustomTagThatStartsOrEndsInWhitespaceLoadsLikeAnyCustomTaggedKey(String frontMatter) {
+        // given
+<span class="nc" id="L425">        byte[] workflow = workflow(frontMatter);</span>
+
+        // when
+<span class="nc" id="L428">        WorkflowDefinition loaded = loader.parse(WORKFLOW, workflow);</span>
+
+        // then
+<span class="nc" id="L431">        assertThat(loaded.config())</span>
+<span class="nc" id="L432">                .as(&quot;only the exact !!merge tag makes a merge key; other tags on a key are ignored&quot;)</span>
+<span class="nc" id="L433">                .containsExactlyInAnyOrderEntriesOf(Map.of(&quot;a&quot;, 1));</span>
+<span class="nc" id="L434">    }</span>
 
     @Test
     void sameKeyInDifferentMappingsIsNotADuplicate() {
         // given
-<span class="nc" id="L338">        byte[] workflow = workflow(&quot;x: {x: 1}\ny: {x: 2}\nl: [{x: 1}, {x: 2}]\nd: &amp;d {x: 3}\ncopies: [*d, *d]\n&quot;);</span>
+<span class="nc" id="L439">        byte[] workflow = workflow(&quot;x: {x: 1}\ny: {x: 2}\nl: [{x: 1}, {x: 2}]\nd: &amp;d {x: 3}\ncopies: [*d, *d]\n&quot;);</span>
 
         // when
-<span class="nc" id="L341">        WorkflowDefinition loaded = loader.parse(WORKFLOW, workflow);</span>
+<span class="nc" id="L442">        WorkflowDefinition loaded = loader.parse(WORKFLOW, workflow);</span>
 
         // then
-<span class="nc" id="L344">        assertThat(loaded.config())</span>
-<span class="nc" id="L345">                .containsExactlyInAnyOrderEntriesOf(Map.of(</span>
-<span class="nc" id="L346">                        &quot;x&quot;, Map.of(&quot;x&quot;, 1),</span>
-<span class="nc" id="L347">                        &quot;y&quot;, Map.of(&quot;x&quot;, 2),</span>
-<span class="nc" id="L348">                        &quot;l&quot;, List.of(Map.of(&quot;x&quot;, 1), Map.of(&quot;x&quot;, 2)),</span>
-<span class="nc" id="L349">                        &quot;d&quot;, Map.of(&quot;x&quot;, 3),</span>
-<span class="nc" id="L350">                        &quot;copies&quot;, List.of(Map.of(&quot;x&quot;, 3), Map.of(&quot;x&quot;, 3))));</span>
-<span class="nc" id="L351">    }</span>
+<span class="nc" id="L445">        assertThat(loaded.config())</span>
+<span class="nc" id="L446">                .containsExactlyInAnyOrderEntriesOf(Map.of(</span>
+<span class="nc" id="L447">                        &quot;x&quot;, Map.of(&quot;x&quot;, 1),</span>
+<span class="nc" id="L448">                        &quot;y&quot;, Map.of(&quot;x&quot;, 2),</span>
+<span class="nc" id="L449">                        &quot;l&quot;, List.of(Map.of(&quot;x&quot;, 1), Map.of(&quot;x&quot;, 2)),</span>
+<span class="nc" id="L450">                        &quot;d&quot;, Map.of(&quot;x&quot;, 3),</span>
+<span class="nc" id="L451">                        &quot;copies&quot;, List.of(Map.of(&quot;x&quot;, 3), Map.of(&quot;x&quot;, 3))));</span>
+<span class="nc" id="L452">    }</span>
 
     @ParameterizedTest
     @ValueSource(
@@ -364,121 +465,20 @@ import org.junit.jupiter.params.provider.ValueSource;
             })
     void frontMatterWithoutContentIsAnEmptyConfig(String markdown) {
         // given
-<span class="nc" id="L367">        byte[] workflow = markdown.getBytes(UTF_8);</span>
+<span class="nc" id="L468">        byte[] workflow = markdown.getBytes(UTF_8);</span>
 
         // when
-<span class="nc" id="L370">        WorkflowDefinition loaded = loader.parse(WORKFLOW, workflow);</span>
+<span class="nc" id="L471">        WorkflowDefinition loaded = loader.parse(WORKFLOW, workflow);</span>
 
         // then
-<span class="nc" id="L373">        assertThat(loaded.config()).isEmpty();</span>
-<span class="nc" id="L374">        assertThat(loaded.promptTemplate()).isEqualTo(&quot;Body&quot;);</span>
-<span class="nc" id="L375">    }</span>
+<span class="nc" id="L474">        assertThat(loaded.config()).isEmpty();</span>
+<span class="nc" id="L475">        assertThat(loaded.promptTemplate()).isEqualTo(&quot;Body&quot;);</span>
+<span class="nc" id="L476">    }</span>
 
     @Test
     void aliasesMayExpandToExactlyTheNodeLimit() {
         // given
-<span class="nc" id="L380">        byte[] workflow = workflow(scalarAliases(MAX_ALIAS_EXPANDED_NODES));</span>
-
-        // when
-<span class="nc" id="L383">        WorkflowDefinition loaded = loader.parse(WORKFLOW, workflow);</span>
-
-        // then
-<span class="nc" id="L386">        assertThat(loaded.config().get(&quot;copies&quot;))</span>
-<span class="nc" id="L387">                .asInstanceOf(LIST)</span>
-<span class="nc" id="L388">                .hasSize(MAX_ALIAS_EXPANDED_NODES)</span>
-<span class="nc" id="L389">                .containsOnly(&quot;x&quot;);</span>
-<span class="nc" id="L390">    }</span>
-
-    @Test
-    void aliasesThatExpandBeyondTheNodeLimitFail() {
-        // given
-<span class="nc" id="L395">        int copies = MAX_ALIAS_EXPANDED_NODES + 1;</span>
-<span class="nc" id="L396">        byte[] workflow = workflow(scalarAliases(copies));</span>
-
-        // when
-<span class="nc" id="L399">        WorkflowException failure =</span>
-<span class="nc" id="L400">                catchThrowableOfType(WorkflowException.class, () -&gt; loader.parse(WORKFLOW, workflow));</span>
-
-        // then
-<span class="nc" id="L403">        assertThat(failure)</span>
-<span class="nc" id="L404">                .hasMessage(aliasLimit(&quot;s&quot;, 2))</span>
-<span class="nc" id="L405">                .extracting(WorkflowException::code)</span>
-<span class="nc" id="L406">                .isEqualTo(PARSE_ERROR);</span>
-<span class="nc" id="L407">    }</span>
-
-    @MethodSource(&quot;collectionAliasesWithinLimit&quot;)
-    @ParameterizedTest
-    void collectionAliasesLoadUpToTheNodeLimit(String anchored, int copiesWithinLimit) {
-        // given
-<span class="nc" id="L413">        byte[] workflow = workflow(listCopies(anchored, copiesWithinLimit));</span>
-
-        // when
-<span class="nc" id="L416">        WorkflowDefinition loaded = loader.parse(WORKFLOW, workflow);</span>
-
-        // then
-<span class="nc" id="L419">        assertThat(loaded.config().get(&quot;copies&quot;)).asInstanceOf(LIST).hasSize(copiesWithinLimit);</span>
-<span class="nc" id="L420">    }</span>
-
-    @MethodSource(&quot;collectionAliasCases&quot;)
-    @ParameterizedTest
-    void collectionAliasesFailOneCopyPastTheNodeLimit(String anchored, int copiesWithinLimit, int aliasLine) {
-        // given
-<span class="nc" id="L426">        byte[] workflow = workflow(listCopies(anchored, copiesWithinLimit + 1));</span>
-
-        // when
-<span class="nc" id="L429">        WorkflowException failure =</span>
-<span class="nc" id="L430">                catchThrowableOfType(WorkflowException.class, () -&gt; loader.parse(WORKFLOW, workflow));</span>
-
-        // then
-<span class="nc" id="L433">        assertThat(failure).hasMessage(aliasLimit(&quot;l&quot;, aliasLine));</span>
-<span class="nc" id="L434">    }</span>
-
-    // The same lists as collectionAliasCases, without the alias line that only a failure reports.
-    private static List&lt;Arguments&gt; collectionAliasesWithinLimit() {
-<span class="nc" id="L438">        List&lt;Arguments&gt; cases = new ArrayList&lt;&gt;();</span>
-<span class="nc bnc" id="L439" title="All 2 branches missed.">        for (Arguments listAndCopies : collectionAliasCases()) {</span>
-<span class="nc" id="L440">            Object[] values = listAndCopies.get();</span>
-<span class="nc" id="L441">            cases.add(arguments(values[0], values[1]));</span>
-<span class="nc" id="L442">        }</span>
-<span class="nc" id="L443">        return List.copyOf(cases);</span>
-    }
-
-    private static List&lt;Arguments&gt; collectionAliasCases() {
-        // A copy of the plain list is 1 sequence node plus 9 scalars. A copy of the list of aliases is
-        // 1 sequence node plus the 4 scalars its aliases copied where it was defined, and that
-        // definition already used 4 nodes of the limit.
-<span class="nc" id="L450">        return List.of(</span>
-<span class="nc" id="L451">                arguments(</span>
-<span class="nc" id="L452">                        named(&quot;a list of scalars&quot;, &quot;list: &amp;l [1, 2, 3, 4, 5, 6, 7, 8, 9]\n&quot;),</span>
-<span class="nc" id="L453">                        MAX_ALIAS_EXPANDED_NODES / 10,</span>
-<span class="nc" id="L454">                        2),</span>
-<span class="nc" id="L455">                arguments(</span>
-<span class="nc" id="L456">                        named(&quot;a list of aliases&quot;, &quot;s: &amp;s x\nlist: &amp;l [*s, *s, *s, *s]\n&quot;),</span>
-<span class="nc" id="L457">                        (MAX_ALIAS_EXPANDED_NODES - 4) / 5,</span>
-<span class="nc" id="L458">                        3));</span>
-    }
-
-    @Test
-    void aScalarThatAnAliasCopiesIntoAnAnchoredNodeCountsInEveryCopyOfIt() {
-        // given
-        // The definition of the list copies the scalar once, so the last copy of the list passes the limit.
-<span class="nc" id="L465">        String anchored = &quot;s: &amp;s &quot; + LONG_SCALAR + &quot;\nlist: &amp;l [*s]\n&quot;;</span>
-<span class="nc" id="L466">        int copies = MAX_ALIAS_COPIED_CHARACTERS / LONG_SCALAR.length();</span>
-<span class="nc" id="L467">        byte[] workflow = workflow(listCopies(anchored, copies));</span>
-
-        // when
-<span class="nc" id="L470">        WorkflowException failure =</span>
-<span class="nc" id="L471">                catchThrowableOfType(WorkflowException.class, () -&gt; loader.parse(WORKFLOW, workflow));</span>
-
-        // then
-<span class="nc" id="L474">        assertThat(failure).hasMessage(characterLimit(&quot;l&quot;, 3));</span>
-<span class="nc" id="L475">    }</span>
-
-    @Test
-    void aliasesMayCopyExactlyTheCharacterLimit() {
-        // given
-<span class="nc" id="L480">        int copies = MAX_ALIAS_COPIED_CHARACTERS / LONG_SCALAR.length();</span>
-<span class="nc" id="L481">        byte[] workflow = workflow(longScalarAliases(copies));</span>
+<span class="nc" id="L481">        byte[] workflow = workflow(scalarAliases(MAX_ALIAS_EXPANDED_NODES));</span>
 
         // when
 <span class="nc" id="L484">        WorkflowDefinition loaded = loader.parse(WORKFLOW, workflow);</span>
@@ -486,15 +486,15 @@ import org.junit.jupiter.params.provider.ValueSource;
         // then
 <span class="nc" id="L487">        assertThat(loaded.config().get(&quot;copies&quot;))</span>
 <span class="nc" id="L488">                .asInstanceOf(LIST)</span>
-<span class="nc" id="L489">                .hasSize(copies)</span>
-<span class="nc" id="L490">                .containsOnly(LONG_SCALAR);</span>
+<span class="nc" id="L489">                .hasSize(MAX_ALIAS_EXPANDED_NODES)</span>
+<span class="nc" id="L490">                .containsOnly(&quot;x&quot;);</span>
 <span class="nc" id="L491">    }</span>
 
     @Test
-    void aliasesThatCopyBeyondTheCharacterLimitFail() {
+    void aliasesThatExpandBeyondTheNodeLimitFail() {
         // given
-<span class="nc" id="L496">        int copies = MAX_ALIAS_COPIED_CHARACTERS / LONG_SCALAR.length() + 1;</span>
-<span class="nc" id="L497">        byte[] workflow = workflow(longScalarAliases(copies));</span>
+<span class="nc" id="L496">        int copies = MAX_ALIAS_EXPANDED_NODES + 1;</span>
+<span class="nc" id="L497">        byte[] workflow = workflow(scalarAliases(copies));</span>
 
         // when
 <span class="nc" id="L500">        WorkflowException failure =</span>
@@ -502,89 +502,190 @@ import org.junit.jupiter.params.provider.ValueSource;
 
         // then
 <span class="nc" id="L504">        assertThat(failure)</span>
-<span class="nc" id="L505">                .hasMessage(characterLimit(&quot;s&quot;, 2))</span>
+<span class="nc" id="L505">                .hasMessage(aliasLimit(&quot;s&quot;, 2))</span>
 <span class="nc" id="L506">                .extracting(WorkflowException::code)</span>
 <span class="nc" id="L507">                .isEqualTo(PARSE_ERROR);</span>
 <span class="nc" id="L508">    }</span>
+
+    @MethodSource(&quot;collectionAliasesWithinLimit&quot;)
+    @ParameterizedTest
+    void collectionAliasesLoadUpToTheNodeLimit(String anchored, int copiesWithinLimit) {
+        // given
+<span class="nc" id="L514">        byte[] workflow = workflow(listCopies(anchored, copiesWithinLimit));</span>
+
+        // when
+<span class="nc" id="L517">        WorkflowDefinition loaded = loader.parse(WORKFLOW, workflow);</span>
+
+        // then
+<span class="nc" id="L520">        assertThat(loaded.config().get(&quot;copies&quot;)).asInstanceOf(LIST).hasSize(copiesWithinLimit);</span>
+<span class="nc" id="L521">    }</span>
+
+    @MethodSource(&quot;collectionAliasCases&quot;)
+    @ParameterizedTest
+    void collectionAliasesFailOneCopyPastTheNodeLimit(String anchored, int copiesWithinLimit, int aliasLine) {
+        // given
+<span class="nc" id="L527">        byte[] workflow = workflow(listCopies(anchored, copiesWithinLimit + 1));</span>
+
+        // when
+<span class="nc" id="L530">        WorkflowException failure =</span>
+<span class="nc" id="L531">                catchThrowableOfType(WorkflowException.class, () -&gt; loader.parse(WORKFLOW, workflow));</span>
+
+        // then
+<span class="nc" id="L534">        assertThat(failure).hasMessage(aliasLimit(&quot;l&quot;, aliasLine));</span>
+<span class="nc" id="L535">    }</span>
+
+    // The same lists as collectionAliasCases, without the alias line that only a failure reports.
+    private static List&lt;Arguments&gt; collectionAliasesWithinLimit() {
+<span class="nc" id="L539">        List&lt;Arguments&gt; cases = new ArrayList&lt;&gt;();</span>
+<span class="nc bnc" id="L540" title="All 2 branches missed.">        for (Arguments listAndCopies : collectionAliasCases()) {</span>
+<span class="nc" id="L541">            Object[] values = listAndCopies.get();</span>
+<span class="nc" id="L542">            cases.add(arguments(values[0], values[1]));</span>
+<span class="nc" id="L543">        }</span>
+<span class="nc" id="L544">        return List.copyOf(cases);</span>
+    }
+
+    private static List&lt;Arguments&gt; collectionAliasCases() {
+        // A copy of the plain list is 1 sequence node plus 9 scalars. A copy of the list of aliases is
+        // 1 sequence node plus the 4 scalars its aliases copied where it was defined, and that
+        // definition already used 4 nodes of the limit.
+<span class="nc" id="L551">        return List.of(</span>
+<span class="nc" id="L552">                arguments(</span>
+<span class="nc" id="L553">                        named(&quot;a list of scalars&quot;, &quot;list: &amp;l [1, 2, 3, 4, 5, 6, 7, 8, 9]\n&quot;),</span>
+<span class="nc" id="L554">                        MAX_ALIAS_EXPANDED_NODES / 10,</span>
+<span class="nc" id="L555">                        2),</span>
+<span class="nc" id="L556">                arguments(</span>
+<span class="nc" id="L557">                        named(&quot;a list of aliases&quot;, &quot;s: &amp;s x\nlist: &amp;l [*s, *s, *s, *s]\n&quot;),</span>
+<span class="nc" id="L558">                        (MAX_ALIAS_EXPANDED_NODES - 4) / 5,</span>
+<span class="nc" id="L559">                        3));</span>
+    }
+
+    @Test
+    void aScalarThatAnAliasCopiesIntoAnAnchoredNodeCountsInEveryCopyOfIt() {
+        // given
+        // The definition of the list copies the scalar once, so the last copy of the list passes the limit.
+<span class="nc" id="L566">        String anchored = &quot;s: &amp;s &quot; + LONG_SCALAR + &quot;\nlist: &amp;l [*s]\n&quot;;</span>
+<span class="nc" id="L567">        int copies = MAX_ALIAS_COPIED_CHARACTERS / LONG_SCALAR.length();</span>
+<span class="nc" id="L568">        byte[] workflow = workflow(listCopies(anchored, copies));</span>
+
+        // when
+<span class="nc" id="L571">        WorkflowException failure =</span>
+<span class="nc" id="L572">                catchThrowableOfType(WorkflowException.class, () -&gt; loader.parse(WORKFLOW, workflow));</span>
+
+        // then
+<span class="nc" id="L575">        assertThat(failure).hasMessage(characterLimit(&quot;l&quot;, 3));</span>
+<span class="nc" id="L576">    }</span>
+
+    @Test
+    void aliasesMayCopyExactlyTheCharacterLimit() {
+        // given
+<span class="nc" id="L581">        int copies = MAX_ALIAS_COPIED_CHARACTERS / LONG_SCALAR.length();</span>
+<span class="nc" id="L582">        byte[] workflow = workflow(longScalarAliases(copies));</span>
+
+        // when
+<span class="nc" id="L585">        WorkflowDefinition loaded = loader.parse(WORKFLOW, workflow);</span>
+
+        // then
+<span class="nc" id="L588">        assertThat(loaded.config().get(&quot;copies&quot;))</span>
+<span class="nc" id="L589">                .asInstanceOf(LIST)</span>
+<span class="nc" id="L590">                .hasSize(copies)</span>
+<span class="nc" id="L591">                .containsOnly(LONG_SCALAR);</span>
+<span class="nc" id="L592">    }</span>
+
+    @Test
+    void aliasesThatCopyBeyondTheCharacterLimitFail() {
+        // given
+<span class="nc" id="L597">        int copies = MAX_ALIAS_COPIED_CHARACTERS / LONG_SCALAR.length() + 1;</span>
+<span class="nc" id="L598">        byte[] workflow = workflow(longScalarAliases(copies));</span>
+
+        // when
+<span class="nc" id="L601">        WorkflowException failure =</span>
+<span class="nc" id="L602">                catchThrowableOfType(WorkflowException.class, () -&gt; loader.parse(WORKFLOW, workflow));</span>
+
+        // then
+<span class="nc" id="L605">        assertThat(failure)</span>
+<span class="nc" id="L606">                .hasMessage(characterLimit(&quot;s&quot;, 2))</span>
+<span class="nc" id="L607">                .extracting(WorkflowException::code)</span>
+<span class="nc" id="L608">                .isEqualTo(PARSE_ERROR);</span>
+<span class="nc" id="L609">    }</span>
 
     @ParameterizedTest
     @ValueSource(strings = {&quot;---\n\t\n---\nBody\n&quot;, &quot;---\n\t# comment\n---\nBody\n&quot;, &quot;---\na: 1\n\t\n---\nBody\n&quot;})
     void aTabThatStartsALineIsAParseError(String markdown) {
         // given
-<span class="nc" id="L514">        byte[] workflow = markdown.getBytes(UTF_8);</span>
+<span class="nc" id="L615">        byte[] workflow = markdown.getBytes(UTF_8);</span>
 
         // when
-<span class="nc" id="L517">        WorkflowException failure =</span>
-<span class="nc" id="L518">                catchThrowableOfType(WorkflowException.class, () -&gt; loader.parse(WORKFLOW, workflow));</span>
+<span class="nc" id="L618">        WorkflowException failure =</span>
+<span class="nc" id="L619">                catchThrowableOfType(WorkflowException.class, () -&gt; loader.parse(WORKFLOW, workflow));</span>
 
         // then
-<span class="nc" id="L521">        assertThat(failure)</span>
-<span class="nc" id="L522">                .as(&quot;a tab that starts a line is a YAML syntax error&quot;)</span>
-<span class="nc" id="L523">                .extracting(WorkflowException::code)</span>
-<span class="nc" id="L524">                .isEqualTo(PARSE_ERROR);</span>
-<span class="nc" id="L525">    }</span>
+<span class="nc" id="L622">        assertThat(failure)</span>
+<span class="nc" id="L623">                .as(&quot;a tab that starts a line is a YAML syntax error&quot;)</span>
+<span class="nc" id="L624">                .extracting(WorkflowException::code)</span>
+<span class="nc" id="L625">                .isEqualTo(PARSE_ERROR);</span>
+<span class="nc" id="L626">    }</span>
 
     @ParameterizedTest
     @ValueSource(strings = {&quot;%r&quot;, &quot;%YAML 1.2&quot;, &quot;%TAG ! !&quot;, &quot;\uFEFF%r\n# comment&quot;})
     void directivesRequireAFollowingDocument(String directive) {
         // given
-<span class="nc" id="L531">        byte[] markdown = workflow(directive + &quot;\n&quot;);</span>
+<span class="nc" id="L632">        byte[] markdown = workflow(directive + &quot;\n&quot;);</span>
 
         // when
-<span class="nc" id="L534">        WorkflowException failure =</span>
-<span class="nc" id="L535">                catchThrowableOfType(WorkflowException.class, () -&gt; loader.parse(WORKFLOW, markdown));</span>
+<span class="nc" id="L635">        WorkflowException failure =</span>
+<span class="nc" id="L636">                catchThrowableOfType(WorkflowException.class, () -&gt; loader.parse(WORKFLOW, markdown));</span>
 
         // then
-<span class="nc" id="L538">        assertThat(failure).extracting(WorkflowException::code).isEqualTo(PARSE_ERROR);</span>
-<span class="nc" id="L539">    }</span>
+<span class="nc" id="L639">        assertThat(failure).extracting(WorkflowException::code).isEqualTo(PARSE_ERROR);</span>
+<span class="nc" id="L640">    }</span>
 
     private static String listCopies(String anchored, int copies) {
-<span class="nc" id="L542">        return anchored + &quot;copies: [&quot; + &quot;*l, &quot;.repeat(copies) + &quot;]\n&quot;;</span>
+<span class="nc" id="L643">        return anchored + &quot;copies: [&quot; + &quot;*l, &quot;.repeat(copies) + &quot;]\n&quot;;</span>
     }
 
     private static String longScalarAliases(int copies) {
-<span class="nc" id="L546">        return &quot;s: &amp;s &quot; + LONG_SCALAR + &quot;\ncopies: [&quot; + &quot;*s,&quot;.repeat(copies - 1) + &quot;*s]\n&quot;;</span>
+<span class="nc" id="L647">        return &quot;s: &amp;s &quot; + LONG_SCALAR + &quot;\ncopies: [&quot; + &quot;*s,&quot;.repeat(copies - 1) + &quot;*s]\n&quot;;</span>
     }
 
     private static String scalarAliases(int copies) {
-<span class="nc" id="L550">        return &quot;s: &amp;s x\ncopies: [&quot; + &quot;*s,&quot;.repeat(copies - 1) + &quot;*s]\n&quot;;</span>
+<span class="nc" id="L651">        return &quot;s: &amp;s x\ncopies: [&quot; + &quot;*s,&quot;.repeat(copies - 1) + &quot;*s]\n&quot;;</span>
     }
 
     private static Map&lt;String, Object&gt; nullValues(String... keys) {
-<span class="nc" id="L554">        Map&lt;String, Object&gt; values = new LinkedHashMap&lt;&gt;();</span>
-<span class="nc bnc" id="L555" title="All 2 branches missed.">        for (String key : keys) {</span>
-<span class="nc" id="L556">            values.put(key, null);</span>
+<span class="nc" id="L655">        Map&lt;String, Object&gt; values = new LinkedHashMap&lt;&gt;();</span>
+<span class="nc bnc" id="L656" title="All 2 branches missed.">        for (String key : keys) {</span>
+<span class="nc" id="L657">            values.put(key, null);</span>
         }
-<span class="nc" id="L558">        return values;</span>
+<span class="nc" id="L659">        return values;</span>
     }
 
     private static String mergeKey(String path, int line) {
-<span class="nc" id="L562">        return &quot;Workflow front matter uses a YAML merge key at &quot; + path + &quot; (front matter line &quot; + line</span>
+<span class="nc" id="L663">        return &quot;Workflow front matter uses a YAML merge key at &quot; + path + &quot; (front matter line &quot; + line</span>
                 + &quot;), which is not supported; repeat the keys of the merged mapping there instead&quot;;
     }
 
     private static String undefinedAlias(String alias, int line) {
-<span class="nc" id="L567">        return &quot;Workflow front matter uses the alias *&quot; + alias + &quot; (front matter line &quot; + line + &quot;) before an anchor &amp;&quot;</span>
+<span class="nc" id="L668">        return &quot;Workflow front matter uses the alias *&quot; + alias + &quot; (front matter line &quot; + line + &quot;) before an anchor &amp;&quot;</span>
                 + alias + &quot; defines it; define the anchor earlier or write the value instead&quot;;
     }
 
     private static String aliasInsideItsAnchor(String alias, int line) {
-<span class="nc" id="L572">        return &quot;Workflow front matter uses the alias *&quot; + alias + &quot; (front matter line &quot; + line</span>
+<span class="nc" id="L673">        return &quot;Workflow front matter uses the alias *&quot; + alias + &quot; (front matter line &quot; + line</span>
                 + &quot;) inside the node its anchor &amp;&quot; + alias + &quot; marks; replace the alias with a value&quot;;
     }
 
     private static String duplicateKey(String path, int line) {
-<span class="nc" id="L577">        return &quot;Workflow front matter has the key &quot; + path + &quot; more than once (front matter line &quot; + line</span>
+<span class="nc" id="L678">        return &quot;Workflow front matter has the key &quot; + path + &quot; more than once (front matter line &quot; + line</span>
                 + &quot;); keep one entry and remove the others&quot;;
     }
 
     private static String aliasLimit(String alias, int line) {
-<span class="nc" id="L582">        return &quot;Workflow front matter aliases expand to more than &quot; + MAX_ALIAS_EXPANDED_NODES + &quot; YAML nodes (alias *&quot;</span>
+<span class="nc" id="L683">        return &quot;Workflow front matter aliases expand to more than &quot; + MAX_ALIAS_EXPANDED_NODES + &quot; YAML nodes (alias *&quot;</span>
                 + alias + &quot;, front matter line &quot; + line + &quot;); use fewer aliases or smaller anchored values&quot;;
     }
 
     private static String characterLimit(String alias, int line) {
-<span class="nc" id="L587">        return &quot;Workflow front matter aliases copy more than &quot; + MAX_ALIAS_COPIED_CHARACTERS</span>
+<span class="nc" id="L688">        return &quot;Workflow front matter aliases copy more than &quot; + MAX_ALIAS_COPIED_CHARACTERS</span>
                 + &quot; characters of scalars (alias *&quot; + alias + &quot;, front matter line &quot; + line
                 + &quot;); use fewer aliases or shorter anchored values&quot;;
     }

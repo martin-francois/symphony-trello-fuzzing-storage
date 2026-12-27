@@ -1,0 +1,367 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>ConnectedBoardDisconnectTest.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">ConnectedBoardDisconnectTest.java</span></div><h1>ConnectedBoardDisconnectTest.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.sun.net.httpserver.HttpServer;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+<span class="nc" id="L33">final class ConnectedBoardDisconnectTest {</span>
+    @TempDir
+    Path temporary;
+
+    @ParameterizedTest
+    @ValueSource(strings = {&quot;workflow&quot;, &quot;dotenv&quot;, &quot;environment&quot;})
+    void stoppedBoardsDisconnectUsingRegisteredPortsWhenCurrentConfigurationIsInvalid(String source) throws Exception {
+        // given
+        Map&lt;String, String&gt; environment =
+<span class="nc bnc" id="L42" title="All 2 branches missed.">                source.equals(&quot;environment&quot;) ? Map.of(&quot;SYMPHONY_HTTP_PORT&quot;, &quot;invalid&quot;) : Map.of();</span>
+<span class="nc" id="L43">        var fixture = new LocalWorkerManagerTestFixture(temporary, environment);</span>
+<span class="nc" id="L44">        ConnectedBoard board = fixture.connectedBoard(&quot;board-1&quot;, &quot;Queue&quot;);</span>
+<span class="nc" id="L45">        fixture.save(board);</span>
+<span class="nc" id="L46">        Files.writeString(board.workflowPath(), &quot;---\nserver:\n  port: 0\n---\n&quot;);</span>
+<span class="nc bnc" id="L47" title="All 2 branches missed.">        if (source.equals(&quot;dotenv&quot;)) {</span>
+<span class="nc" id="L48">            Files.writeString(board.envPath(), &quot;SYMPHONY_HTTP_PORT=invalid\n&quot;);</span>
+        }
+<span class="nc" id="L50">        var editor = new WorkflowConfigEditor();</span>
+<span class="nc" id="L51">        var checker = spy(new LocalHealthChecker(environment, editor));</span>
+<span class="nc" id="L52">        doReturn(fixture.stopped(board))</span>
+<span class="nc" id="L53">                .when(checker)</span>
+<span class="nc" id="L54">                .workflowHealth(board.workflowPath(), board.boardId(), board.boardKey(), board.serverPort());</span>
+<span class="nc" id="L55">        var manager = new LocalWorkerManager(</span>
+                environment,
+                editor,
+                checker,
+                fixture.platform,
+                new LocalLogTailer(),
+                fixture.credentialPreflight,
+<span class="nc" id="L62">                mock(CardHelperManager.class),</span>
+                new ManagedWorkflowImport(editor, environment));
+<span class="nc" id="L64">        try (var bytes = new ByteArrayOutputStream();</span>
+<span class="nc" id="L65">                var out = new PrintStream(bytes, false, StandardCharsets.UTF_8)) {</span>
+
+            // when
+<span class="nc" id="L68">            int exit = manager.disconnect(fixture.stopRequest(&quot;Queue&quot;), out);</span>
+
+            // then
+<span class="nc" id="L71">            assertThat(exit).isZero();</span>
+<span class="nc" id="L72">            assertThat(new ConnectedBoardRepository(fixture.paths.manifestPath())</span>
+<span class="nc" id="L73">                            .loadForLifecycle()</span>
+<span class="nc" id="L74">                            .boards())</span>
+<span class="nc" id="L75">                    .isEmpty();</span>
+<span class="nc" id="L76">            verify(checker).workflowHealth(board.workflowPath(), board.boardId(), board.boardKey(), board.serverPort());</span>
+<span class="nc" id="L77">            verify(fixture.platform, never()).stop(anyLong(), any(), any());</span>
+        }
+<span class="nc" id="L79">    }</span>
+
+    @CsvSource({&quot;true,true&quot;, &quot;true,false&quot;, &quot;false,true&quot;, &quot;false,false&quot;})
+    @ParameterizedTest
+    void unavailableWorkerIdentityPreservesRecoveryState(boolean disconnect, boolean emptyArguments) throws Exception {
+        // given
+<span class="nc" id="L85">        var platform = mock(ProcessHandleManagedProcessPlatform.class, CALLS_REAL_METHODS);</span>
+<span class="nc" id="L86">        doReturn(true).when(platform).isAlive(42);</span>
+<span class="nc bnc" id="L87" title="All 2 branches missed.">        doReturn(emptyArguments ? Optional.of(List.of()) : Optional.empty())</span>
+<span class="nc" id="L88">                .when(platform)</span>
+<span class="nc" id="L89">                .commandArguments(42);</span>
+<span class="nc" id="L90">        var fixture = new LocalWorkerManagerTestFixture(temporary, Map.of(), new WorkflowConfigEditor(), platform);</span>
+<span class="nc" id="L91">        ConnectedBoard board = fixture.connectedBoard(&quot;board-1&quot;, &quot;Queue&quot;);</span>
+<span class="nc" id="L92">        fixture.save(board);</span>
+<span class="nc" id="L93">        var files = fixture.writeManagedPid(board, 42);</span>
+<span class="nc" id="L94">        new ManagedProcessStore(fixture.paths.stateHome())</span>
+<span class="nc" id="L95">                .recordStartAttempt(board.workflowPath(), fixture.paths.defaultEnvPath());</span>
+<span class="nc" id="L96">        try (var bytes = new ByteArrayOutputStream();</span>
+<span class="nc" id="L97">                var out = new PrintStream(bytes, false, StandardCharsets.UTF_8)) {</span>
+
+            // when
+<span class="nc" id="L100">            Throwable thrown = catchThrowable(() -&gt; {</span>
+<span class="nc bnc" id="L101" title="All 2 branches missed.">                if (disconnect) {</span>
+<span class="nc" id="L102">                    fixture.manager.disconnect(fixture.stopRequest(&quot;Queue&quot;), out);</span>
+                } else {
+<span class="nc" id="L104">                    fixture.manager.stop(fixture.stopRequest(&quot;Queue&quot;), out);</span>
+                }
+<span class="nc" id="L106">            });</span>
+
+            // then
+<span class="nc" id="L109">            assertThat(thrown)</span>
+<span class="nc" id="L110">                    .isInstanceOf(TrelloBoardSetupException.class)</span>
+<span class="nc" id="L111">                    .hasMessageContaining(&quot;cannot inspect worker&quot;, &quot;retry&quot;);</span>
+<span class="nc" id="L112">            assertThat(new ConnectedBoardRepository(fixture.paths.manifestPath())</span>
+<span class="nc" id="L113">                            .loadForLifecycle()</span>
+<span class="nc" id="L114">                            .boards())</span>
+<span class="nc" id="L115">                    .containsExactly(board);</span>
+<span class="nc" id="L116">            assertThat(files.pidFile()).hasContent(&quot;42&quot;);</span>
+<span class="nc" id="L117">            assertThat(files.workflowPathFile()).isRegularFile();</span>
+<span class="nc" id="L118">            verify(platform, never()).stop(anyLong(), any(), any());</span>
+        }
+<span class="nc" id="L120">    }</span>
+
+    @CsvSource({&quot;true,true&quot;, &quot;true,false&quot;, &quot;false,true&quot;, &quot;false,false&quot;})
+    @ParameterizedTest
+    void staleForeignTrackingDoesNotHideAHealthyUntrackedWorker(boolean disconnect, boolean verified) throws Exception {
+        // given
+<span class="nc" id="L126">        var fixture = new LocalWorkerManagerTestFixture(temporary);</span>
+<span class="nc" id="L127">        ConnectedBoard board = fixture.connectedBoard(&quot;board-1&quot;, &quot;Queue&quot;);</span>
+<span class="nc" id="L128">        fixture.save(board);</span>
+<span class="nc" id="L129">        var files = fixture.writeManagedPid(board, 42);</span>
+<span class="nc" id="L130">        new ManagedProcessStore(fixture.paths.stateHome())</span>
+<span class="nc" id="L131">                .recordStartAttempt(board.workflowPath(), fixture.paths.defaultEnvPath());</span>
+<span class="nc" id="L132">        when(fixture.platform.isAlive(42)).thenReturn(true);</span>
+<span class="nc" id="L133">        when(fixture.platform.isManaged(42, fixture.paths.appHome(), board.workflowPath()))</span>
+<span class="nc" id="L134">                .thenReturn(false);</span>
+<span class="nc" id="L135">        when(fixture.healthChecker.boardHealth(board)).thenReturn(fixture.sameWorkflowWithPid(board, 43));</span>
+<span class="nc" id="L136">        when(fixture.platform.isAlive(43)).thenReturn(true);</span>
+<span class="nc" id="L137">        when(fixture.platform.isManaged(43, fixture.paths.appHome(), board.workflowPath()))</span>
+<span class="nc" id="L138">                .thenReturn(verified);</span>
+<span class="nc" id="L139">        when(fixture.platform.stop(43, Duration.ofSeconds(15), Duration.ofSeconds(5)))</span>
+<span class="nc" id="L140">                .thenReturn(true);</span>
+<span class="nc" id="L141">        try (var bytes = new ByteArrayOutputStream();</span>
+<span class="nc" id="L142">                var out = new PrintStream(bytes, false, StandardCharsets.UTF_8)) {</span>
+
+            // when
+<span class="nc" id="L145">            Throwable thrown = catchThrowable(() -&gt; {</span>
+<span class="nc bnc" id="L146" title="All 2 branches missed.">                if (disconnect) {</span>
+<span class="nc" id="L147">                    fixture.manager.disconnect(fixture.stopRequest(&quot;Queue&quot;), out);</span>
+                } else {
+<span class="nc" id="L149">                    fixture.manager.stop(fixture.stopRequest(&quot;Queue&quot;), out);</span>
+                }
+<span class="nc" id="L151">            });</span>
+
+            // then
+<span class="nc" id="L154">            List&lt;ConnectedBoard&gt; remaining = new ConnectedBoardRepository(fixture.paths.manifestPath())</span>
+<span class="nc" id="L155">                    .loadForLifecycle()</span>
+<span class="nc" id="L156">                    .boards();</span>
+<span class="nc bnc" id="L157" title="All 2 branches missed.">            if (verified) {</span>
+<span class="nc" id="L158">                assertThat(thrown).isNull();</span>
+<span class="nc" id="L159">                verify(fixture.platform).stop(43, Duration.ofSeconds(15), Duration.ofSeconds(5));</span>
+<span class="nc bnc" id="L160" title="All 2 branches missed.">                assertThat(remaining).containsExactlyElementsOf(disconnect ? List.of() : List.of(board));</span>
+<span class="nc" id="L161">                assertThat(files.pidFile()).doesNotExist();</span>
+<span class="nc" id="L162">                assertThat(files.workflowPathFile()).doesNotExist();</span>
+            } else {
+<span class="nc" id="L164">                assertThat(thrown).isInstanceOf(TrelloBoardSetupException.class).hasMessageContaining(&quot;no managed pid&quot;);</span>
+<span class="nc" id="L165">                assertThat(remaining).containsExactly(board);</span>
+<span class="nc" id="L166">                assertThat(files.pidFile()).hasContent(&quot;42&quot;);</span>
+<span class="nc" id="L167">                assertThat(files.workflowPathFile()).isRegularFile();</span>
+<span class="nc" id="L168">                verify(fixture.platform, never()).stop(anyLong(), any(), any());</span>
+            }
+<span class="nc" id="L170">            verify(fixture.healthChecker).boardHealth(board);</span>
+<span class="nc" id="L171">            verify(fixture.platform, never()).stop(42, Duration.ofSeconds(15), Duration.ofSeconds(5));</span>
+        }
+<span class="nc" id="L173">    }</span>
+
+    @CsvSource({&quot;true,true&quot;, &quot;true,false&quot;, &quot;false,true&quot;, &quot;false,false&quot;})
+    @ParameterizedTest
+    void failedStatusResponsePreservesConnectionAndRecoveryRecords(boolean disconnect, boolean staleTracking)
+            throws Exception {
+        // given
+<span class="nc" id="L180">        var server =</span>
+<span class="nc" id="L181">                HttpServer.create(new InetSocketAddress(InetAddress.getByAddress(new byte[] {127, 0, 0, 1}), 0), 0);</span>
+<span class="nc" id="L182">        server.createContext(&quot;/api/v1/local-status&quot;, exchange -&gt; {</span>
+<span class="nc" id="L183">            exchange.sendResponseHeaders(503, -1);</span>
+<span class="nc" id="L184">            exchange.close();</span>
+<span class="nc" id="L185">        });</span>
+<span class="nc" id="L186">        server.start();</span>
+<span class="nc" id="L187">        try (var bytes = new ByteArrayOutputStream();</span>
+<span class="nc" id="L188">                var out = new PrintStream(bytes, false, StandardCharsets.UTF_8)) {</span>
+<span class="nc" id="L189">            var fixture = new LocalWorkerManagerTestFixture(temporary);</span>
+<span class="nc" id="L190">            ConnectedBoard board = fixture.connectedBoard(&quot;board-1&quot;, &quot;Queue&quot;)</span>
+<span class="nc" id="L191">                    .withServerPort(server.getAddress().getPort());</span>
+<span class="nc" id="L192">            var editor = new WorkflowConfigEditor();</span>
+<span class="nc" id="L193">            editor.updateServerPort(board.workflowPath(), board.serverPort());</span>
+<span class="nc" id="L194">            fixture.save(board);</span>
+<span class="nc" id="L195">            var files = fixture.managedFiles(board);</span>
+<span class="nc" id="L196">            new ManagedProcessStore(fixture.paths.stateHome())</span>
+<span class="nc" id="L197">                    .recordStartAttempt(board.workflowPath(), fixture.paths.defaultEnvPath());</span>
+<span class="nc bnc" id="L198" title="All 2 branches missed.">            if (staleTracking) {</span>
+<span class="nc" id="L199">                fixture.writeManagedPid(board, 42);</span>
+<span class="nc" id="L200">                when(fixture.platform.isAlive(42)).thenReturn(true);</span>
+<span class="nc" id="L201">                when(fixture.platform.isManaged(42, fixture.paths.appHome(), board.workflowPath()))</span>
+<span class="nc" id="L202">                        .thenReturn(false);</span>
+            }
+<span class="nc" id="L204">            var manager = new LocalWorkerManager(</span>
+<span class="nc" id="L205">                    Map.of(),</span>
+                    editor,
+<span class="nc" id="L207">                    new LocalHealthChecker(Map.of(), editor),</span>
+                    fixture.platform,
+                    new LocalLogTailer(),
+                    fixture.credentialPreflight,
+<span class="nc" id="L211">                    mock(CardHelperManager.class),</span>
+<span class="nc" id="L212">                    new ManagedWorkflowImport(editor, Map.of()));</span>
+
+            // when
+<span class="nc" id="L215">            Throwable thrown = catchThrowable(() -&gt; {</span>
+<span class="nc bnc" id="L216" title="All 2 branches missed.">                if (disconnect) {</span>
+<span class="nc" id="L217">                    manager.disconnect(fixture.stopRequest(&quot;Queue&quot;), out);</span>
+                } else {
+<span class="nc" id="L219">                    manager.stop(fixture.stopRequest(&quot;Queue&quot;), out);</span>
+                }
+<span class="nc" id="L221">            });</span>
+
+            // then
+<span class="nc" id="L224">            assertThat(thrown)</span>
+<span class="nc" id="L225">                    .isInstanceOf(TrelloBoardSetupException.class)</span>
+<span class="nc" id="L226">                    .hasMessageContaining(&quot;cannot verify worker shutdown&quot;);</span>
+<span class="nc" id="L227">            assertThat(new ConnectedBoardRepository(fixture.paths.manifestPath())</span>
+<span class="nc" id="L228">                            .loadForLifecycle()</span>
+<span class="nc" id="L229">                            .boards())</span>
+<span class="nc" id="L230">                    .containsExactly(board);</span>
+<span class="nc" id="L231">            assertThat(files.workflowPathFile()).isRegularFile();</span>
+<span class="nc" id="L232">            assertThat(LocalHealthChecker.portAcceptsConnections(board.serverPort()))</span>
+<span class="nc" id="L233">                    .as(&quot;the failed status endpoint remains live throughout the attempted stop&quot;)</span>
+<span class="nc" id="L234">                    .isTrue();</span>
+<span class="nc" id="L235">            verify(fixture.platform, never()).stop(anyLong(), any(), any());</span>
+        } finally {
+<span class="nc" id="L237">            server.stop(0);</span>
+        }
+<span class="nc" id="L239">    }</span>
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void changedPortDoesNotHideAnUntrackedWorkerOnTheRegisteredPort(boolean disconnect) throws Exception {
+        // given
+<span class="nc" id="L245">        var fixture = new LocalWorkerManagerTestFixture(temporary);</span>
+<span class="nc" id="L246">        ConnectedBoard board = connectedBoardWithChangedPort(fixture);</span>
+<span class="nc" id="L247">        stubRegisteredPortHealth(fixture, board, fixture.sameWorkflowWithPid(board, 43));</span>
+<span class="nc" id="L248">        when(fixture.platform.isAlive(43)).thenReturn(true);</span>
+<span class="nc" id="L249">        when(fixture.platform.isManaged(43, fixture.paths.appHome(), board.workflowPath()))</span>
+<span class="nc" id="L250">                .thenReturn(true);</span>
+<span class="nc" id="L251">        when(fixture.platform.stop(43, Duration.ofSeconds(15), Duration.ofSeconds(5)))</span>
+<span class="nc" id="L252">                .thenReturn(true);</span>
+<span class="nc" id="L253">        try (var bytes = new ByteArrayOutputStream();</span>
+<span class="nc" id="L254">                var out = new PrintStream(bytes, false, StandardCharsets.UTF_8)) {</span>
+
+            // when
+<span class="nc bnc" id="L257" title="All 2 branches missed.">            int exit = disconnect</span>
+<span class="nc" id="L258">                    ? fixture.manager.disconnect(fixture.stopRequest(&quot;Queue&quot;), out)</span>
+<span class="nc" id="L259">                    : fixture.manager.stop(fixture.stopRequest(&quot;Queue&quot;), out);</span>
+
+            // then
+<span class="nc" id="L262">            assertThat(exit).isZero();</span>
+<span class="nc" id="L263">            verify(fixture.platform).stop(43, Duration.ofSeconds(15), Duration.ofSeconds(5));</span>
+        }
+<span class="nc" id="L265">    }</span>
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void unverifiableListenerOnTheRegisteredPortKeepsTheConnectionAfterAPortChange(boolean disconnect)
+            throws Exception {
+        // given
+<span class="nc" id="L272">        var fixture = new LocalWorkerManagerTestFixture(temporary);</span>
+<span class="nc" id="L273">        ConnectedBoard board = connectedBoardWithChangedPort(fixture);</span>
+<span class="nc" id="L274">        stubRegisteredPortHealth(</span>
+                fixture,
+                board,
+<span class="nc" id="L277">                new BoardHealth(BoardHealthKind.PORT_USED, board.serverPort(), Optional.empty(), Optional.empty()));</span>
+<span class="nc" id="L278">        try (var bytes = new ByteArrayOutputStream();</span>
+<span class="nc" id="L279">                var out = new PrintStream(bytes, false, StandardCharsets.UTF_8)) {</span>
+
+            // when
+<span class="nc" id="L282">            Throwable thrown = catchThrowable(() -&gt; {</span>
+<span class="nc bnc" id="L283" title="All 2 branches missed.">                if (disconnect) {</span>
+<span class="nc" id="L284">                    fixture.manager.disconnect(fixture.stopRequest(&quot;Queue&quot;), out);</span>
+                } else {
+<span class="nc" id="L286">                    fixture.manager.stop(fixture.stopRequest(&quot;Queue&quot;), out);</span>
+                }
+<span class="nc" id="L288">            });</span>
+
+            // then
+<span class="nc" id="L291">            assertThat(thrown)</span>
+<span class="nc" id="L292">                    .isInstanceOf(TrelloBoardSetupException.class)</span>
+<span class="nc" id="L293">                    .hasMessageContaining(&quot;cannot verify worker shutdown&quot;);</span>
+<span class="nc" id="L294">            assertThat(new ConnectedBoardRepository(fixture.paths.manifestPath())</span>
+<span class="nc" id="L295">                            .loadForLifecycle()</span>
+<span class="nc" id="L296">                            .boards())</span>
+<span class="nc" id="L297">                    .containsExactly(board);</span>
+        }
+<span class="nc" id="L299">    }</span>
+
+    @Test
+    void disconnectStopsARegisteredWorkerEvenWhenItsWorkflowAndCredentialsAreMissing() throws Exception {
+        // given
+<span class="nc" id="L304">        var fixture = new LocalWorkerManagerTestFixture(temporary);</span>
+<span class="nc" id="L305">        ConnectedBoard board = fixture.connectedBoard(&quot;board-1&quot;, &quot;Queue&quot;);</span>
+<span class="nc" id="L306">        fixture.save(board);</span>
+<span class="nc" id="L307">        fixture.stubStoppableManagedPid(board, 42);</span>
+<span class="nc" id="L308">        Files.delete(board.workflowPath());</span>
+<span class="nc" id="L309">        Files.delete(board.envPath());</span>
+<span class="nc" id="L310">        try (var bytes = new ByteArrayOutputStream();</span>
+<span class="nc" id="L311">                var out = new PrintStream(bytes, false, StandardCharsets.UTF_8)) {</span>
+
+            // when
+<span class="nc" id="L314">            int exit = fixture.manager.disconnect(fixture.stopRequest(&quot;Queue&quot;), out);</span>
+
+            // then
+<span class="nc" id="L317">            assertThat(exit).isZero();</span>
+<span class="nc" id="L318">            assertThat(new ConnectedBoardRepository(fixture.paths.manifestPath())</span>
+<span class="nc" id="L319">                            .loadForLifecycle()</span>
+<span class="nc" id="L320">                            .boards())</span>
+<span class="nc" id="L321">                    .isEmpty();</span>
+<span class="nc" id="L322">            assertThat(fixture.managedFiles(board).pidFile()).doesNotExist();</span>
+<span class="nc" id="L323">            assertThat(bytes.toString(StandardCharsets.UTF_8))</span>
+<span class="nc" id="L324">                    .contains(&quot;Disconnected \&quot;Queue\&quot;&quot;, &quot;Trello board unchanged&quot;);</span>
+        }
+<span class="nc" id="L326">    }</span>
+
+    @Test
+    void aFailedStopLeavesTheBoardRegisteredForRecovery() throws Exception {
+        // given
+<span class="nc" id="L331">        var fixture = new LocalWorkerManagerTestFixture(temporary);</span>
+<span class="nc" id="L332">        ConnectedBoard board = fixture.connectedBoard(&quot;board-1&quot;, &quot;Queue&quot;);</span>
+<span class="nc" id="L333">        fixture.save(board);</span>
+<span class="nc" id="L334">        fixture.stubManagedPid(board, 42);</span>
+<span class="nc" id="L335">        try (var bytes = new ByteArrayOutputStream();</span>
+<span class="nc" id="L336">                var out = new PrintStream(bytes, false, StandardCharsets.UTF_8)) {</span>
+
+            // when
+<span class="nc" id="L339">            Throwable thrown = catchThrowable(() -&gt; fixture.manager.disconnect(fixture.stopRequest(&quot;Queue&quot;), out));</span>
+
+            // then
+<span class="nc" id="L342">            assertThat(thrown).isInstanceOf(TrelloBoardSetupException.class).hasMessageContaining(&quot;did not stop&quot;);</span>
+<span class="nc" id="L343">            assertThat(new ConnectedBoardRepository(fixture.paths.manifestPath())</span>
+<span class="nc" id="L344">                            .loadForLifecycle()</span>
+<span class="nc" id="L345">                            .boards())</span>
+<span class="nc" id="L346">                    .containsExactly(board);</span>
+<span class="nc" id="L347">            assertThat(fixture.managedFiles(board).pidFile()).isRegularFile();</span>
+        }
+<span class="nc" id="L349">    }</span>
+
+    private static ConnectedBoard connectedBoardWithChangedPort(LocalWorkerManagerTestFixture fixture)
+            throws Exception {
+<span class="nc" id="L353">        ConnectedBoard board = fixture.connectedBoard(&quot;board-1&quot;, &quot;Queue&quot;);</span>
+<span class="nc" id="L354">        fixture.save(board);</span>
+<span class="nc" id="L355">        when(fixture.healthChecker.boardHealth(board))</span>
+<span class="nc" id="L356">                .thenReturn(fixture.stopped(board.withServerPort(board.serverPort() + 1)));</span>
+<span class="nc" id="L357">        return board;</span>
+    }
+
+    private static void stubRegisteredPortHealth(
+            LocalWorkerManagerTestFixture fixture, ConnectedBoard board, BoardHealth health) {
+<span class="nc" id="L362">        when(fixture.healthChecker.workflowHealth(</span>
+<span class="nc" id="L363">                        board.workflowPath(), board.boardId(), board.boardKey(), board.serverPort()))</span>
+<span class="nc" id="L364">                .thenReturn(health);</span>
+<span class="nc" id="L365">    }</span>
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

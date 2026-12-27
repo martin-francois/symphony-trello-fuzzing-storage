@@ -1,0 +1,434 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>CardHelperServer.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">CardHelperServer.java</span></div><h1>CardHelperServer.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import ch.fmartin.symphony.trello.time.ApplicationClock;
+import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.ClosedWatchServiceException;
+import java.nio.file.DirectoryNotEmptyException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.StandardWatchEventKinds;
+import java.nio.file.WatchKey;
+import java.nio.file.WatchService;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.Iterator;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import org.jspecify.annotations.Nullable;
+import tools.jackson.databind.ObjectMapper;
+
+/// Owns a fixed config directory and executes only card requests. Its lifetime does not depend on
+/// any board worker. Claiming requests before execution avoids replay after a helper crash.
+final class CardHelperServer implements AutoCloseable {
+    private static final int MAX_ENTRIES_PER_PASS = 128;
+<span class="nc" id="L38">    private static final Duration SCAN_INTERVAL = Duration.ofSeconds(1);</span>
+<span class="nc" id="L39">    private static final Duration HEARTBEAT_STOP_TIMEOUT = Duration.ofSeconds(5);</span>
+    /// Half the beats a client waits for, so the helper ends before clients treat its record as stale.
+<span class="nc" id="L41">    private static final long MAX_MISSED_HEARTBEATS =</span>
+<span class="nc" id="L42">            CardHelperProtocol.HEARTBEAT_STALE_AFTER.dividedBy(CardHelperProtocol.HEARTBEAT_INTERVAL) / 2;</span>
+    private static final String UNCERTAIN = CardHelperProtocol.OUTCOME_UNKNOWN_CODE;
+
+    private final Path configDir;
+    private final CardHelperFiles files;
+    private final CardCommandRunner commands;
+    private final Clock clock;
+<span class="nc" id="L49">    private final ObjectMapper json = CardHelperProtocol.json();</span>
+<span class="nc" id="L50">    private final UUID generation = UUID.randomUUID();</span>
+    private final FileChannel lockChannel;
+    private final FileLock processLock;
+    private final WatchService watcher;
+    private final Thread heartbeat;
+    private volatile @Nullable IOException heartbeatFailure;
+    private @Nullable RequestScan requestScan;
+
+    CardHelperServer(Path configDir, CardHelperFiles files, CardCommandRunner commands) throws IOException {
+<span class="nc" id="L59">        this(configDir, files, commands, ApplicationClock.systemUtc(), CardHelperProtocol.HEARTBEAT_INTERVAL);</span>
+<span class="nc" id="L60">    }</span>
+
+    CardHelperServer(
+            Path configDir, CardHelperFiles files, CardCommandRunner commands, Clock clock, Duration heartbeatInterval)
+<span class="nc" id="L64">            throws IOException {</span>
+<span class="nc" id="L65">        this.configDir = configDir.toRealPath();</span>
+<span class="nc" id="L66">        this.files = files;</span>
+<span class="nc" id="L67">        this.commands = commands;</span>
+<span class="nc" id="L68">        this.clock = clock;</span>
+        // A card operation may wait out Trello retries, so the beat runs beside request handling.
+<span class="nc" id="L70">        heartbeat = Thread.ofPlatform()</span>
+<span class="nc" id="L71">                .name(&quot;card-helper-heartbeat&quot;)</span>
+<span class="nc" id="L72">                .daemon()</span>
+<span class="nc" id="L73">                .unstarted(() -&gt; beatUntilInterrupted(heartbeatInterval));</span>
+<span class="nc" id="L74">        files.initialize(this.configDir);</span>
+<span class="nc" id="L75">        lockChannel = FileChannel.open(</span>
+<span class="nc" id="L76">                files.processLock(), StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);</span>
+        try {
+<span class="nc" id="L78">            processLock = acquireLock(lockChannel);</span>
+<span class="nc" id="L79">            watcher = openWatcher(files.requests());</span>
+<span class="nc" id="L80">        } catch (IOException | RuntimeException failure) {</span>
+<span class="nc" id="L81">            closeAfterFailure(lockChannel, failure);</span>
+<span class="nc" id="L82">            throw failure;</span>
+<span class="nc" id="L83">        }</span>
+        try {
+<span class="nc" id="L85">            recoverClaimedRequests();</span>
+<span class="nc" id="L86">            CardHelperFiles.publish(</span>
+<span class="nc" id="L87">                    files.replies(),</span>
+<span class="nc" id="L88">                    files.ready(),</span>
+<span class="nc" id="L89">                    json.writeValueAsBytes(new CardHelperProtocol.Ready(</span>
+                            CardHelperProtocol.VERSION,
+                            generation,
+<span class="nc" id="L92">                            ProcessHandle.current().pid())),</span>
+                    CardHelperProtocol.MAX_REQUEST_BYTES);
+<span class="nc" id="L94">            files.recordHeartbeat(clock.millis());</span>
+<span class="nc" id="L95">            heartbeat.start();</span>
+<span class="nc" id="L96">        } catch (IOException | RuntimeException failure) {</span>
+<span class="nc" id="L97">            closeAfterFailure(this, failure);</span>
+<span class="nc" id="L98">            throw failure;</span>
+<span class="nc" id="L99">        }</span>
+<span class="nc" id="L100">    }</span>
+
+    /// A helper whose beat has died would stay alive while every client reports it unavailable, so
+    /// repeated misses end the helper through serve() instead.
+    private void beatUntilInterrupted(Duration interval) {
+<span class="nc" id="L105">        int missed = 0;</span>
+        try {
+<span class="nc bnc" id="L107" title="All 2 branches missed.">            while (missed &lt; MAX_MISSED_HEARTBEATS) {</span>
+<span class="nc" id="L108">                Thread.sleep(interval);</span>
+<span class="nc" id="L109">                missed = recordHeartbeat(missed);</span>
+            }
+<span class="nc" id="L111">            heartbeatFailure = new IOException(&quot;cannot refresh card helper readiness: the record stayed unwritable&quot;);</span>
+<span class="nc" id="L112">        } catch (InterruptedException interrupted) {</span>
+<span class="nc" id="L113">            Thread.currentThread().interrupt();</span>
+<span class="nc" id="L114">        } catch (RuntimeException failure) {</span>
+<span class="nc" id="L115">            heartbeatFailure = new IOException(&quot;cannot refresh card helper readiness&quot;, failure);</span>
+<span class="nc" id="L116">        }</span>
+<span class="nc" id="L117">    }</span>
+
+    private int recordHeartbeat(int missed) {
+        try {
+<span class="nc" id="L121">            files.recordHeartbeat(clock.millis());</span>
+<span class="nc" id="L122">            return 0;</span>
+<span class="nc" id="L123">        } catch (IOException failure) {</span>
+            // One missed beat only ages the record by an interval; the caller counts repeats.
+<span class="nc" id="L125">            return missed + 1;</span>
+        }
+    }
+
+    private void requireHeartbeat() throws IOException {
+<span class="nc" id="L130">        IOException failure = heartbeatFailure;</span>
+<span class="nc bnc" id="L131" title="All 2 branches missed.">        if (failure != null) {</span>
+<span class="nc" id="L132">            throw new IOException(&quot;cannot keep card helper ready: restart the helper from a trusted terminal&quot;, failure);</span>
+        }
+<span class="nc" id="L134">    }</span>
+
+    private static void closeAfterFailure(AutoCloseable resource, Throwable failure) {
+        try {
+<span class="nc" id="L138">            resource.close();</span>
+<span class="nc" id="L139">        } catch (Exception cleanup) {</span>
+<span class="nc" id="L140">            failure.addSuppressed(cleanup);</span>
+<span class="nc" id="L141">        }</span>
+<span class="nc" id="L142">    }</span>
+
+    private static WatchService openWatcher(Path requests) throws IOException {
+<span class="nc" id="L145">        WatchService watcher = requests.getFileSystem().newWatchService();</span>
+        try {
+<span class="nc" id="L147">            requests.register(watcher, StandardWatchEventKinds.ENTRY_CREATE, StandardWatchEventKinds.ENTRY_MODIFY);</span>
+<span class="nc" id="L148">            return watcher;</span>
+<span class="nc" id="L149">        } catch (IOException | RuntimeException failure) {</span>
+<span class="nc" id="L150">            closeAfterFailure(watcher, failure);</span>
+<span class="nc" id="L151">            throw failure;</span>
+        }
+    }
+
+    private static FileLock acquireLock(FileChannel channel) throws IOException {
+        try {
+<span class="nc" id="L157">            FileLock lock = channel.tryLock();</span>
+<span class="nc bnc" id="L158" title="All 2 branches missed.">            if (lock == null) {</span>
+<span class="nc" id="L159">                throw alreadyRunning();</span>
+            }
+<span class="nc" id="L161">            return lock;</span>
+<span class="nc" id="L162">        } catch (OverlappingFileLockException failure) {</span>
+<span class="nc" id="L163">            throw new IOException(&quot;cannot start card helper: a helper already owns this installation&quot;, failure);</span>
+        }
+    }
+
+    private static IOException alreadyRunning() {
+<span class="nc" id="L168">        return new IOException(&quot;cannot start card helper: a helper already owns this installation&quot;);</span>
+    }
+
+    void serve() throws IOException, InterruptedException {
+        try {
+<span class="nc bnc" id="L173" title="All 2 branches missed.">            while (processLock.isValid()) {</span>
+<span class="nc" id="L174">                requireHeartbeat();</span>
+<span class="nc bnc" id="L175" title="All 2 branches missed.">                if (processPending()) {</span>
+<span class="nc" id="L176">                    continue;</span>
+                }
+<span class="nc" id="L178">                WatchKey key = watcher.poll(SCAN_INTERVAL.toMillis(), TimeUnit.MILLISECONDS);</span>
+<span class="nc bnc" id="L179" title="All 2 branches missed.">                if (key != null) {</span>
+<span class="nc" id="L180">                    key.pollEvents();</span>
+<span class="nc bnc" id="L181" title="All 2 branches missed.">                    if (!key.reset()) {</span>
+<span class="nc" id="L182">                        throw new IOException(</span>
+                                &quot;cannot watch card requests: the helper request directory is unavailable&quot;);
+                    }
+                }
+<span class="nc" id="L186">            }</span>
+<span class="nc" id="L187">        } catch (ClosedWatchServiceException ignored) {</span>
+            // Closing the watcher is the helper's normal shutdown signal.
+<span class="nc" id="L189">            return;</span>
+<span class="nc" id="L190">        }</span>
+<span class="nc" id="L191">    }</span>
+
+    synchronized boolean processPending() throws IOException {
+<span class="nc bnc" id="L194" title="All 2 branches missed.">        if (!processLock.isValid()) {</span>
+<span class="nc" id="L195">            return false;</span>
+        }
+<span class="nc" id="L197">        removeExpiredResponses();</span>
+<span class="nc" id="L198">        RequestScan scan = currentScan(); // NOPMD - the server owns this cursor across bounded passes.</span>
+        boolean more;
+        try {
+<span class="nc" id="L201">            int inspected = 0;</span>
+<span class="nc bnc" id="L202" title="All 4 branches missed.">            while (inspected &lt; MAX_ENTRIES_PER_PASS &amp;&amp; scan.entries().hasNext()) {</span>
+<span class="nc" id="L203">                Path request = scan.entries().next();</span>
+<span class="nc" id="L204">                inspected++;</span>
+<span class="nc bnc" id="L205" title="All 2 branches missed.">                if (!Files.isDirectory(request, LinkOption.NOFOLLOW_LINKS)) {</span>
+<span class="nc" id="L206">                    process(request);</span>
+                }
+<span class="nc" id="L208">            }</span>
+<span class="nc" id="L209">            more = scan.entries().hasNext();</span>
+<span class="nc" id="L210">        } catch (IOException | RuntimeException failure) {</span>
+<span class="nc" id="L211">            requestScan = null;</span>
+<span class="nc" id="L212">            closeAfterFailure(scan, failure);</span>
+<span class="nc" id="L213">            throw failure;</span>
+<span class="nc" id="L214">        }</span>
+<span class="nc bnc" id="L215" title="All 2 branches missed.">        if (!more) {</span>
+<span class="nc" id="L216">            requestScan = null;</span>
+<span class="nc" id="L217">            scan.close();</span>
+        }
+<span class="nc" id="L219">        return more;</span>
+    }
+
+    private RequestScan currentScan() throws IOException {
+<span class="nc" id="L223">        RequestScan current = requestScan;</span>
+<span class="nc bnc" id="L224" title="All 2 branches missed.">        if (current != null) {</span>
+<span class="nc" id="L225">            return current;</span>
+        }
+<span class="nc" id="L227">        requestScan = new RequestScan(files.requests());</span>
+<span class="nc" id="L228">        return requestScan;</span>
+    }
+
+    private static final class RequestScan implements AutoCloseable {
+        private final DirectoryStream&lt;Path&gt; stream;
+        private final Iterator&lt;Path&gt; entries;
+
+        // This cursor owns the stream until exhaustion, scan failure or server shutdown.
+        @SuppressWarnings(&quot;StreamResourceLeak&quot;)
+<span class="nc" id="L237">        private RequestScan(Path requests) throws IOException {</span>
+<span class="nc" id="L238">            stream = Files.newDirectoryStream(requests, CardHelperFiles.REQUEST_GLOB);</span>
+            try {
+<span class="nc" id="L240">                entries = stream.iterator();</span>
+<span class="nc" id="L241">            } catch (RuntimeException failure) {</span>
+<span class="nc" id="L242">                closeAfterFailure(stream, failure);</span>
+<span class="nc" id="L243">                throw failure;</span>
+<span class="nc" id="L244">            }</span>
+<span class="nc" id="L245">        }</span>
+
+        Iterator&lt;Path&gt; entries() {
+<span class="nc" id="L248">            return entries;</span>
+        }
+
+        @Override
+        public void close() throws IOException {
+<span class="nc" id="L253">            stream.close();</span>
+<span class="nc" id="L254">        }</span>
+    }
+
+    private void process(Path request) throws IOException {
+        UUID id;
+        try {
+<span class="nc" id="L260">            id = CardHelperFiles.requestId(request);</span>
+<span class="nc" id="L261">        } catch (IllegalArgumentException ignored) {</span>
+            // Unrecognized files cannot name an operation or a response path.
+<span class="nc" id="L263">            discardMessage(request);</span>
+<span class="nc" id="L264">            return;</span>
+<span class="nc" id="L265">        }</span>
+<span class="nc bnc" id="L266" title="All 2 branches missed.">        if (Files.exists(files.response(id), LinkOption.NOFOLLOW_LINKS)) {</span>
+<span class="nc" id="L267">            discardMessage(request);</span>
+<span class="nc" id="L268">            return;</span>
+        }
+<span class="nc" id="L270">        Path claimed = files.claimed(id);</span>
+        try {
+            // A fresh marker inherits private ACLs and works across request/state filesystems.
+<span class="nc" id="L273">            Files.createFile(claimed);</span>
+<span class="nc" id="L274">        } catch (FileAlreadyExistsException ignored) {</span>
+<span class="nc" id="L275">            writeReply(id, CardHelperProtocol.Reply.failed(UNCERTAIN));</span>
+<span class="nc" id="L276">            discardMessage(request);</span>
+<span class="nc" id="L277">            return;</span>
+<span class="nc" id="L278">        }</span>
+<span class="nc" id="L279">        Path submission = files.submission(id);</span>
+        try {
+            // Keep the pathname stable before checking its type; callers can replace queued files.
+<span class="nc" id="L282">            Files.move(request, submission, StandardCopyOption.ATOMIC_MOVE);</span>
+<span class="nc" id="L283">        } catch (NoSuchFileException ignored) {</span>
+<span class="nc" id="L284">            discardMessage(claimed);</span>
+<span class="nc" id="L285">            return;</span>
+<span class="nc" id="L286">        }</span>
+<span class="nc" id="L287">        CardHelperProtocol.Reply reply = execute(submission);</span>
+<span class="nc" id="L288">        writeReply(id, reply);</span>
+        // Keep the marker until publication and all input removal succeed.
+<span class="nc" id="L290">        discardMessage(submission);</span>
+<span class="nc" id="L291">        discardMessage(request);</span>
+<span class="nc" id="L292">        discardMessage(claimed);</span>
+<span class="nc" id="L293">    }</span>
+
+    private CardHelperProtocol.Reply execute(Path submissionPath) {
+        CardHelperProtocol.Submission submission;
+        try {
+<span class="nc" id="L298">            submission = CardHelperProtocol.read(</span>
+                    json,
+<span class="nc" id="L300">                    CardHelperFiles.read(submissionPath, CardHelperProtocol.MAX_REQUEST_BYTES),</span>
+                    CardHelperProtocol.Submission.class);
+<span class="nc" id="L302">            long remaining = submission.expiresAtEpochMillis() - clock.millis();</span>
+<span class="nc bnc" id="L303" title="All 4 branches missed.">            if (!generation.equals(submission.generation())</span>
+                    || remaining &lt;= 0
+<span class="nc bnc" id="L305" title="All 2 branches missed.">                    || remaining &gt; CardHelperProtocol.REQUEST_LIFETIME.toMillis()) {</span>
+<span class="nc" id="L306">                return CardHelperProtocol.Reply.failed(UNCERTAIN);</span>
+            }
+<span class="nc" id="L308">        } catch (IOException | RuntimeException failure) {</span>
+            // Parser exceptions include input excerpts. Never expose them from a trusted process.
+<span class="nc" id="L310">            return CardHelperProtocol.Reply.failed(CardHelperProtocol.INVALID_REQUEST_CODE);</span>
+<span class="nc" id="L311">        }</span>
+<span class="nc" id="L312">        try (var buffer = new LimitedOutput();</span>
+<span class="nc" id="L313">                var out = new PrintStream(buffer, false, StandardCharsets.UTF_8)) {</span>
+<span class="nc" id="L314">            int exitCode = commands.run(submission.command().command(configDir), out);</span>
+<span class="nc bnc" id="L315" title="All 4 branches missed.">            if (out.checkError() || buffer.exceeded()) {</span>
+<span class="nc" id="L316">                return CardHelperProtocol.Reply.failed(CardHelperProtocol.RESPONSE_TOO_LARGE_CODE);</span>
+            }
+<span class="nc" id="L318">            return new CardHelperProtocol.Reply(CardHelperProtocol.VERSION, exitCode, buffer.text(), null);</span>
+<span class="nc" id="L319">        } catch (TrelloBoardSetupException failure) {</span>
+<span class="nc" id="L320">            return CardHelperProtocol.Reply.failed(failure.code());</span>
+<span class="nc" id="L321">        } catch (IOException | RuntimeException failure) {</span>
+            // The caller needs an explicit uncertain outcome, not internal paths or credentials.
+<span class="nc" id="L323">            return CardHelperProtocol.Reply.failed(UNCERTAIN);</span>
+        }
+    }
+
+    private void writeReply(UUID id, CardHelperProtocol.Reply reply) throws IOException {
+<span class="nc" id="L328">        byte[] bytes = json.writeValueAsBytes(reply);</span>
+<span class="nc bnc" id="L329" title="All 2 branches missed.">        if (bytes.length &gt; CardHelperProtocol.MAX_RESPONSE_BYTES) {</span>
+<span class="nc" id="L330">            bytes = json.writeValueAsBytes(CardHelperProtocol.Reply.failed(CardHelperProtocol.RESPONSE_TOO_LARGE_CODE));</span>
+        }
+<span class="nc" id="L332">        CardHelperFiles.publish(files.responses(), files.response(id), bytes, CardHelperProtocol.MAX_RESPONSE_BYTES);</span>
+<span class="nc" id="L333">    }</span>
+
+    private void recoverClaimedRequests() throws IOException {
+<span class="nc" id="L336">        try (var entries = Files.newDirectoryStream(files.privateState(), CardHelperFiles.REQUEST_GLOB)) {</span>
+<span class="nc bnc" id="L337" title="All 2 branches missed.">            for (Path claimed : entries) {</span>
+<span class="nc" id="L338">                UUID id = CardHelperFiles.requestId(claimed);</span>
+<span class="nc bnc" id="L339" title="All 2 branches missed.">                if (!Files.exists(files.response(id), LinkOption.NOFOLLOW_LINKS)) {</span>
+<span class="nc" id="L340">                    writeReply(id, CardHelperProtocol.Reply.failed(UNCERTAIN));</span>
+                }
+<span class="nc" id="L342">                discardMessage(files.submission(id));</span>
+<span class="nc" id="L343">                discardMessage(claimed);</span>
+<span class="nc" id="L344">            }</span>
+        }
+<span class="nc" id="L346">    }</span>
+
+    private void removeExpiredResponses() throws IOException {
+<span class="nc" id="L349">        long cutoff = clock.millis() - CardHelperProtocol.REQUEST_LIFETIME.toMillis();</span>
+<span class="nc" id="L350">        try (var entries = Files.newDirectoryStream(files.responses(), CardHelperFiles.RESPONSE_GLOB)) {</span>
+<span class="nc bnc" id="L351" title="All 2 branches missed.">            for (Path response : entries) {</span>
+<span class="nc" id="L352">                if (Files.getLastModifiedTime(response, LinkOption.NOFOLLOW_LINKS)</span>
+<span class="nc bnc" id="L353" title="All 2 branches missed.">                                .toMillis()</span>
+                        &lt; cutoff) {
+<span class="nc" id="L355">                    discardMessage(response);</span>
+                }
+<span class="nc" id="L357">            }</span>
+        }
+<span class="nc" id="L359">    }</span>
+
+    private static void discardMessage(Path message) throws IOException {
+        try {
+<span class="nc" id="L363">            Files.deleteIfExists(message);</span>
+<span class="nc" id="L364">        } catch (DirectoryNotEmptyException ignored) {</span>
+            // A substituted directory is inert. Never traverse a client's tree during cleanup.
+<span class="nc" id="L366">            return;</span>
+<span class="nc" id="L367">        }</span>
+<span class="nc" id="L368">    }</span>
+
+    @Override
+    public synchronized void close() throws IOException {
+<span class="nc bnc" id="L372" title="All 2 branches missed.">        if (!processLock.isValid()) {</span>
+<span class="nc" id="L373">            return;</span>
+        }
+<span class="nc" id="L375">        RequestScan scan = requestScan;</span>
+<span class="nc" id="L376">        requestScan = null;</span>
+        // A failed heartbeat stop stays the reported failure; failures to clean up are suppressed.
+<span class="nc" id="L378">        try (lockChannel;</span>
+                watcher;
+                scan;
+<span class="nc" id="L381">                Closeable _ = () -&gt; Files.deleteIfExists(files.ready())) {</span>
+<span class="nc" id="L382">            stopHeartbeat();</span>
+        }
+<span class="nc" id="L384">    }</span>
+
+    private void stopHeartbeat() throws IOException {
+<span class="nc bnc" id="L387" title="All 2 branches missed.">        if (heartbeat.getState() == Thread.State.NEW) {</span>
+<span class="nc" id="L388">            return;</span>
+        }
+<span class="nc" id="L390">        heartbeat.interrupt();</span>
+        try {
+<span class="nc bnc" id="L392" title="All 2 branches missed.">            if (!heartbeat.join(HEARTBEAT_STOP_TIMEOUT)) {</span>
+<span class="nc" id="L393">                throw new IOException(</span>
+                        &quot;cannot stop card helper heartbeat: inspect the helper process before restarting&quot;);
+            }
+<span class="nc" id="L396">        } catch (InterruptedException interrupted) {</span>
+<span class="nc" id="L397">            Thread.currentThread().interrupt();</span>
+<span class="nc" id="L398">            throw new IOException(&quot;cannot stop card helper heartbeat: shutdown was interrupted&quot;, interrupted);</span>
+<span class="nc" id="L399">        }</span>
+<span class="nc" id="L400">    }</span>
+
+<span class="nc" id="L402">    private static final class LimitedOutput extends OutputStream {</span>
+<span class="nc" id="L403">        private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();</span>
+        private boolean exceeded;
+
+        @Override
+        public void write(int value) throws IOException {
+<span class="nc" id="L408">            requireCapacity(1);</span>
+<span class="nc" id="L409">            bytes.write(value);</span>
+<span class="nc" id="L410">        }</span>
+
+        @Override
+        public void write(byte[] value, int offset, int length) throws IOException {
+<span class="nc" id="L414">            requireCapacity(length);</span>
+<span class="nc" id="L415">            bytes.write(value, offset, length);</span>
+<span class="nc" id="L416">        }</span>
+
+        private void requireCapacity(int additional) throws IOException {
+<span class="nc bnc" id="L419" title="All 2 branches missed.">            if (additional &gt; CardHelperProtocol.MAX_RESPONSE_BYTES - bytes.size()) {</span>
+<span class="nc" id="L420">                exceeded = true;</span>
+<span class="nc" id="L421">                throw new IOException(&quot;cannot render card result: response exceeds the size limit&quot;);</span>
+            }
+<span class="nc" id="L423">        }</span>
+
+        boolean exceeded() {
+<span class="nc" id="L426">            return exceeded;</span>
+        }
+
+        String text() {
+<span class="nc" id="L430">            return bytes.toString(StandardCharsets.UTF_8);</span>
+        }
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

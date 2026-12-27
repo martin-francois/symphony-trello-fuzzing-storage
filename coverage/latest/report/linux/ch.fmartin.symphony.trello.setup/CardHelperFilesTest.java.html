@@ -1,0 +1,224 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>CardHelperFilesTest.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">CardHelperFilesTest.java</span></div><h1>CardHelperFilesTest.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import static ch.fmartin.symphony.trello.setup.WindowsTransportAclFixture.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryFlag;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+<span class="nc" id="L27">final class CardHelperFilesTest {</span>
+    @TempDir
+    Path temporary;
+
+    @Test
+    void stoppedReadinessCleanupCannotDeleteALiveHelpersRecord() throws Exception {
+        // given
+<span class="nc" id="L34">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L35">        var files = new CardHelperFiles(temporary.resolve(&quot;state/card-helper/installation&quot;));</span>
+        // The live server holds its process lock throughout the deletion attempt.
+        try (@SuppressWarnings(&quot;PMD.UnusedLocalVariable&quot;)
+<span class="nc" id="L38">                var server = new CardHelperServer(config, files, (request, out) -&gt; 0)) {</span>
+<span class="nc" id="L39">            byte[] original = Files.readAllBytes(files.ready());</span>
+<span class="nc" id="L40">            var ready = CardHelperProtocol.json().readValue(original, CardHelperProtocol.Ready.class);</span>
+
+            // when
+<span class="nc" id="L43">            files.removeStoppedReadiness(ready);</span>
+
+            // then
+<span class="nc" id="L46">            assertThat(files.ready()).hasBinaryContent(original);</span>
+        }
+<span class="nc" id="L48">    }</span>
+
+    @Test
+    void stoppedReadinessCleanupPreservesAReplacementGeneration() throws Exception {
+        // given
+<span class="nc" id="L53">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L54">        var files = new CardHelperFiles(temporary.resolve(&quot;state/card-helper/installation&quot;));</span>
+<span class="nc" id="L55">        files.initialize(config);</span>
+<span class="nc" id="L56">        Files.createFile(files.processLock());</span>
+<span class="nc" id="L57">        var stopped = new CardHelperProtocol.Ready(CardHelperProtocol.VERSION, UUID.randomUUID(), 12345);</span>
+<span class="nc" id="L58">        byte[] replacement = CardHelperProtocol.json()</span>
+<span class="nc" id="L59">                .writeValueAsBytes(new CardHelperProtocol.Ready(CardHelperProtocol.VERSION, UUID.randomUUID(), 67890));</span>
+<span class="nc" id="L60">        Files.write(files.ready(), replacement);</span>
+
+        // when
+<span class="nc" id="L63">        files.removeStoppedReadiness(stopped);</span>
+
+        // then
+<span class="nc" id="L66">        assertThat(files.ready()).hasBinaryContent(replacement);</span>
+<span class="nc" id="L67">    }</span>
+
+    @Test
+    void windowsCreationProtectsPrivateDirectoriesFromInheritedGrants() throws Exception {
+        // given
+<span class="nc" id="L72">        assumeTrue(Files.getFileStore(temporary).supportsFileAttributeView(&quot;acl&quot;), &quot;Windows ACL support required&quot;);</span>
+<span class="nc" id="L73">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L74">        Path state = Files.createDirectory(temporary.resolve(&quot;state&quot;));</span>
+<span class="nc" id="L75">        UserPrincipal owner = Files.getOwner(config);</span>
+<span class="nc" id="L76">        AclEntry ownerEntry = AclEntry.newBuilder()</span>
+<span class="nc" id="L77">                .setType(AclEntryType.ALLOW)</span>
+<span class="nc" id="L78">                .setPrincipal(owner)</span>
+<span class="nc" id="L79">                .setPermissions(EnumSet.allOf(AclEntryPermission.class))</span>
+<span class="nc" id="L80">                .setFlags(AclEntryFlag.DIRECTORY_INHERIT, AclEntryFlag.FILE_INHERIT)</span>
+<span class="nc" id="L81">                .build();</span>
+<span class="nc" id="L82">        var stateAcl = Files.getFileAttributeView(state, AclFileAttributeView.class);</span>
+<span class="nc" id="L83">        List&lt;AclEntry&gt; inheritable = new ArrayList&lt;&gt;(List.of(ownerEntry));</span>
+<span class="nc" id="L84">        List&lt;UserPrincipal&gt; otherPrincipals = new ArrayList&lt;&gt;();</span>
+<span class="nc bnc" id="L85" title="All 2 branches missed.">        for (AclEntry entry : stateAcl.getAcl()) {</span>
+<span class="nc bnc" id="L86" title="All 4 branches missed.">            if (entry.type() == AclEntryType.ALLOW &amp;&amp; !entry.principal().equals(owner)) {</span>
+<span class="nc" id="L87">                inheritable.add(AclEntry.newBuilder(entry)</span>
+<span class="nc" id="L88">                        .setFlags(AclEntryFlag.DIRECTORY_INHERIT, AclEntryFlag.FILE_INHERIT)</span>
+<span class="nc" id="L89">                        .build());</span>
+<span class="nc" id="L90">                otherPrincipals.add(entry.principal());</span>
+            }
+<span class="nc" id="L92">        }</span>
+<span class="nc" id="L93">        assertThat(otherPrincipals)</span>
+<span class="nc" id="L94">                .as(&quot;native fixture has inheritable grants for another principal&quot;)</span>
+<span class="nc" id="L95">                .isNotEmpty();</span>
+<span class="nc" id="L96">        stateAcl.setAcl(inheritable);</span>
+<span class="nc" id="L97">        var files = new CardHelperFiles(state.resolve(&quot;card-helper/installation&quot;));</span>
+
+        // when
+<span class="nc" id="L100">        files.initialize(config);</span>
+
+        // then
+<span class="nc" id="L103">        assertThat(List.of(</span>
+<span class="nc" id="L104">                        state.resolve(&quot;card-helper&quot;),</span>
+<span class="nc" id="L105">                        files.root(),</span>
+<span class="nc" id="L106">                        files.requests(),</span>
+<span class="nc" id="L107">                        files.submissions(),</span>
+<span class="nc" id="L108">                        files.replies(),</span>
+<span class="nc" id="L109">                        files.responses(),</span>
+<span class="nc" id="L110">                        files.privateState()))</span>
+<span class="nc" id="L111">                .allSatisfy(directory -&gt; assertOwnerOnly(directory, owner));</span>
+<span class="nc" id="L112">    }</span>
+
+    @Test
+    void windowsRestartPreservesTransportGrantsWithoutExposingPrivateState() throws Exception {
+        // given
+<span class="nc" id="L117">        assumeTrue(Files.getFileStore(temporary).supportsFileAttributeView(&quot;acl&quot;), &quot;Windows ACL support required&quot;);</span>
+<span class="nc" id="L118">        var fixture = initializedFixture();</span>
+<span class="nc" id="L119">        Path config = fixture.config();</span>
+<span class="nc" id="L120">        CardHelperFiles files = fixture.files();</span>
+<span class="nc" id="L121">        UserPrincipal reader = otherPrincipal(temporary, Files.getOwner(config));</span>
+<span class="nc" id="L122">        AclEntry read = transportGrant(reader, AclEntryPermission.READ_DATA);</span>
+<span class="nc" id="L123">        AclEntry write = transportGrant(reader, AclEntryPermission.WRITE_DATA);</span>
+<span class="nc" id="L124">        addGrant(files.replies(), read);</span>
+<span class="nc" id="L125">        addGrant(files.responses(), read);</span>
+<span class="nc" id="L126">        addGrant(files.requests(), write);</span>
+
+        // when
+<span class="nc" id="L129">        files.initialize(config);</span>
+
+        // then
+<span class="nc" id="L132">        assertThat(Files.getFileAttributeView(files.requests(), AclFileAttributeView.class)</span>
+<span class="nc" id="L133">                        .getAcl())</span>
+<span class="nc" id="L134">                .contains(write);</span>
+<span class="nc" id="L135">        assertOwnerOnly(files.privateState(), Files.getOwner(config));</span>
+<span class="nc" id="L136">    }</span>
+
+    @CsvSource({
+        &quot;root,READ_DATA&quot;,
+        &quot;replies,WRITE_DATA&quot;,
+        &quot;responses,WRITE_DATA&quot;,
+        &quot;requests,WRITE_ACL&quot;,
+        &quot;requests,WRITE_OWNER&quot;,
+        &quot;private,READ_DATA&quot;,
+        &quot;submissions,WRITE_DATA&quot;
+    })
+    @ParameterizedTest
+    void windowsRejectsGrantsOutsideTheTransportRole(String directory, AclEntryPermission permission) throws Exception {
+        // given
+<span class="nc" id="L150">        assumeTrue(Files.getFileStore(temporary).supportsFileAttributeView(&quot;acl&quot;), &quot;Windows ACL support required&quot;);</span>
+<span class="nc" id="L151">        var fixture = initializedFixture();</span>
+<span class="nc" id="L152">        Path config = fixture.config();</span>
+<span class="nc" id="L153">        CardHelperFiles files = fixture.files();</span>
+<span class="nc bnc" id="L154" title="All 6 branches missed.">        Path target = switch (directory) {</span>
+<span class="nc" id="L155">            case &quot;root&quot; -&gt; files.root();</span>
+<span class="nc" id="L156">            case &quot;replies&quot; -&gt; files.replies();</span>
+<span class="nc" id="L157">            case &quot;responses&quot; -&gt; files.responses();</span>
+<span class="nc" id="L158">            case &quot;requests&quot; -&gt; files.requests();</span>
+<span class="nc" id="L159">            case &quot;submissions&quot; -&gt; files.submissions();</span>
+<span class="nc" id="L160">            default -&gt; files.privateState();</span>
+        };
+<span class="nc" id="L162">        addGrant(target, transportGrant(otherPrincipal(temporary, Files.getOwner(config)), permission));</span>
+
+        // when
+<span class="nc" id="L165">        Throwable failure = catchThrowable(() -&gt; files.initialize(config));</span>
+
+        // then
+<span class="nc" id="L168">        assertThat(failure).isInstanceOf(IOException.class).hasMessageContaining(&quot;remove access grants&quot;);</span>
+<span class="nc" id="L169">    }</span>
+
+    private Fixture initializedFixture() throws IOException {
+<span class="nc" id="L172">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L173">        var files = new CardHelperFiles(temporary.resolve(&quot;state/card-helper/installation&quot;));</span>
+<span class="nc" id="L174">        files.initialize(config);</span>
+<span class="nc" id="L175">        return new Fixture(config, files);</span>
+    }
+
+<span class="nc" id="L178">    private record Fixture(Path config, CardHelperFiles files) {}</span>
+
+    private static void assertOwnerOnly(Path directory, UserPrincipal owner) throws IOException {
+<span class="nc" id="L181">        assertThat(Files.getOwner(directory)).isEqualTo(owner);</span>
+<span class="nc" id="L182">        assertThat(Files.getFileAttributeView(directory, AclFileAttributeView.class)</span>
+<span class="nc" id="L183">                        .getAcl())</span>
+<span class="nc bnc" id="L184" title="All 2 branches missed.">                .filteredOn(entry -&gt; entry.type() == AclEntryType.ALLOW)</span>
+<span class="nc" id="L185">                .extracting(AclEntry::principal)</span>
+<span class="nc" id="L186">                .containsOnly(owner);</span>
+<span class="nc" id="L187">    }</span>
+
+    @Test
+    void refusesSharedWritableStateParent() throws Exception {
+        // given
+<span class="nc" id="L192">        assumeTrue(Files.getFileStore(temporary).supportsFileAttributeView(&quot;posix&quot;), &quot;POSIX permissions required&quot;);</span>
+<span class="nc" id="L193">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L194">        Path state = Files.createDirectory(temporary.resolve(&quot;state&quot;));</span>
+<span class="nc" id="L195">        Files.setPosixFilePermissions(state, PosixFilePermissions.fromString(&quot;rwxrwx---&quot;));</span>
+<span class="nc" id="L196">        var files = new CardHelperFiles(state.resolve(&quot;card-helper&quot;).resolve(&quot;installation&quot;));</span>
+
+        // when
+<span class="nc" id="L199">        Throwable thrown = catchThrowable(() -&gt; files.initialize(config));</span>
+
+        // then
+<span class="nc" id="L202">        assertThat(thrown)</span>
+<span class="nc" id="L203">                .isInstanceOf(IOException.class)</span>
+<span class="nc" id="L204">                .hasMessageContaining(&quot;remove write permissions for other users&quot;);</span>
+<span class="nc" id="L205">    }</span>
+
+    @Test
+    void refusesLinkedPrivateState() throws Exception {
+        // given
+<span class="nc" id="L210">        assumeTrue(Files.getFileStore(temporary).supportsFileAttributeView(&quot;posix&quot;), &quot;POSIX links required&quot;);</span>
+<span class="nc" id="L211">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L212">        var files = new CardHelperFiles(temporary.resolve(&quot;state/card-helper/installation&quot;));</span>
+<span class="nc" id="L213">        files.initialize(config);</span>
+<span class="nc" id="L214">        Files.delete(files.privateState());</span>
+<span class="nc" id="L215">        Files.createSymbolicLink(files.privateState(), config);</span>
+
+        // when
+<span class="nc" id="L218">        Throwable thrown = catchThrowable(() -&gt; files.initialize(config));</span>
+
+        // then
+<span class="nc" id="L221">        assertThat(thrown).isInstanceOf(IOException.class).hasMessageContaining(&quot;expected an unlinked directory&quot;);</span>
+<span class="nc" id="L222">    }</span>
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

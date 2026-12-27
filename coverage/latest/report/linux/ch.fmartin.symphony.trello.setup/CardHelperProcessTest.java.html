@@ -1,0 +1,584 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>CardHelperProcessTest.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">CardHelperProcessTest.java</span></div><h1>CardHelperProcessTest.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import static ch.fmartin.symphony.trello.setup.InstallerScriptFixture.directoryLink;
+import static ch.fmartin.symphony.trello.setup.InstallerScriptFixture.shellQuote;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+
+import ch.fmartin.symphony.trello.CliExitCodes;
+import ch.fmartin.symphony.trello.process.PlatformEnvironment;
+import ch.fmartin.symphony.trello.testsupport.CliRunResult;
+import ch.fmartin.symphony.trello.testsupport.CodexSandbox;
+import ch.fmartin.symphony.trello.testsupport.CredentialSentinels;
+import ch.fmartin.symphony.trello.testsupport.FakeTrelloBoard;
+import ch.fmartin.symphony.trello.testsupport.FakeTrelloServer;
+import ch.fmartin.symphony.trello.testsupport.IsolatedCliLauncher;
+import ch.fmartin.symphony.trello.testsupport.TestEnv;
+import com.google.common.base.Splitter;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import picocli.CommandLine;
+
+<span class="nc" id="L56">final class CardHelperProcessTest {</span>
+    @TempDir
+    Path temporary;
+
+    @AfterEach
+    void stoppedHelpersReleaseTheirLogFiles() throws IOException {
+<span class="nc bnc" id="L62" title="All 2 branches missed.">        if (!PlatformEnvironment.current().windows()) {</span>
+<span class="nc" id="L63">            return;</span>
+        }
+<span class="nc" id="L65">        Files.walkFileTree(temporary, new SimpleFileVisitor&lt;&gt;() {</span>
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+<span class="nc" id="L68">                if (List.of(&quot;stdout.log&quot;, &quot;stderr.log&quot;)</span>
+<span class="nc bnc" id="L69" title="All 2 branches missed.">                        .contains(file.getFileName().toString())) {</span>
+                    try {
+<span class="nc" id="L71">                        Files.delete(file);</span>
+<span class="nc" id="L72">                    } catch (IOException failure) {</span>
+<span class="nc" id="L73">                        CommandResult owners = new ProcessCommandRunner()</span>
+<span class="nc" id="L74">                                .run(</span>
+                                        &quot;powershell.exe&quot;,
+                                        &quot;-NoProfile&quot;,
+                                        &quot;-NonInteractive&quot;,
+                                        &quot;-ExecutionPolicy&quot;,
+                                        &quot;Bypass&quot;,
+                                        &quot;-File&quot;,
+<span class="nc" id="L81">                                        Path.of(&quot;src/test/resources/windows-file-lock-owners.ps1&quot;)</span>
+<span class="nc" id="L82">                                                .toAbsolutePath()</span>
+<span class="nc" id="L83">                                                .toString(),</span>
+                                        &quot;-Path&quot;,
+<span class="nc" id="L85">                                        file.toString());</span>
+<span class="nc" id="L86">                        failure.addSuppressed(new IOException(&quot;cannot delete stopped helper log: &quot; + owners.output()));</span>
+<span class="nc" id="L87">                        throw failure;</span>
+<span class="nc" id="L88">                    }</span>
+                }
+<span class="nc" id="L90">                return FileVisitResult.CONTINUE;</span>
+            }
+        });
+<span class="nc" id="L93">    }</span>
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void helperStartsWithAnIsolatedOrRelativeApplicationClasspath(boolean isolatedLoader) throws Exception {
+        // given
+<span class="nc" id="L99">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L100">        var paths =</span>
+<span class="nc" id="L101">                new LocalWorkerPaths(temporary, config, temporary.resolve(&quot;workspaces&quot;), temporary.resolve(&quot;state&quot;));</span>
+<span class="nc" id="L102">        Path transcript = temporary.resolve(&quot;source-launcher.log&quot;);</span>
+<span class="nc" id="L103">        String launcherClasspath = Path.of(IsolatedCliLauncher.class</span>
+<span class="nc" id="L104">                        .getProtectionDomain()</span>
+<span class="nc" id="L105">                        .getCodeSource()</span>
+<span class="nc" id="L106">                        .getLocation()</span>
+<span class="nc" id="L107">                        .toURI())</span>
+<span class="nc" id="L108">                .toString();</span>
+<span class="nc" id="L109">        List&lt;String&gt; command = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L110">        command.add(Path.of(System.getProperty(&quot;java.home&quot;), &quot;bin&quot;, &quot;java&quot;).toString());</span>
+<span class="nc" id="L111">        command.add(&quot;-cp&quot;);</span>
+<span class="nc bnc" id="L112" title="All 2 branches missed.">        command.add(isolatedLoader ? launcherClasspath : relativeApplicationClasspath());</span>
+<span class="nc bnc" id="L113" title="All 2 branches missed.">        if (isolatedLoader) {</span>
+<span class="nc" id="L114">            command.add(IsolatedCliLauncher.class.getName());</span>
+        }
+<span class="nc" id="L116">        command.addAll(List.of(</span>
+<span class="nc" id="L117">                TrelloBoardSetupMain.class.getName(),</span>
+                &quot;card-helper&quot;,
+                &quot;start&quot;,
+                &quot;--config-dir&quot;,
+<span class="nc" id="L121">                config.toString(),</span>
+                &quot;--state-home&quot;,
+<span class="nc" id="L123">                paths.stateHome().toString()));</span>
+<span class="nc" id="L124">        var builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(transcript.toFile());</span>
+<span class="nc" id="L125">        builder.environment().put(&quot;SYMPHONY_TEST_APPLICATION_CLASSPATH&quot;, System.getProperty(&quot;java.class.path&quot;));</span>
+<span class="nc" id="L126">        builder.environment().put(&quot;SYMPHONY_TRELLO_APP_HOME&quot;, paths.appHome().toString());</span>
+<span class="nc" id="L127">        var manager = new CardHelperManager();</span>
+<span class="nc" id="L128">        try (var out = new PrintStream(OutputStream.nullOutputStream())) {</span>
+<span class="nc" id="L129">            Process launcher = builder.start();</span>
+            try {
+
+                // when
+<span class="nc" id="L133">                boolean exited = launcher.waitFor(Duration.ofSeconds(30));</span>
+
+                // then
+<span class="nc" id="L136">                assertThat(exited)</span>
+<span class="nc" id="L137">                        .as(&quot;source launcher exits after helper readiness&quot;)</span>
+<span class="nc" id="L138">                        .isTrue();</span>
+<span class="nc" id="L139">                assertThat(launcher.exitValue())</span>
+<span class="nc" id="L140">                        .withFailMessage(Files.readString(transcript))</span>
+<span class="nc" id="L141">                        .isZero();</span>
+<span class="nc" id="L142">                assertThat(transcript).content().contains(&quot;Started card helper.&quot;);</span>
+<span class="nc" id="L143">                assertThat(CardHelperFiles.from(paths).ready()).isRegularFile();</span>
+            } finally {
+<span class="nc" id="L145">                launcher.destroyForcibly();</span>
+<span class="nc" id="L146">                manager.stop(paths, out);</span>
+            }
+        }
+<span class="nc" id="L149">    }</span>
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void installedWrapperMarkersKeepExplicitConfigHelperCommandsTogether(boolean userStateOverride) throws Exception {
+        // given
+<span class="nc" id="L155">        Path installedConfig = Files.createDirectories(temporary.resolve(&quot;installed/config&quot;));</span>
+<span class="nc" id="L156">        Path installedState = temporary.resolve(&quot;installed/state&quot;);</span>
+<span class="nc" id="L157">        Path config = Files.createDirectories(temporary.resolve(&quot;isolated/config&quot;));</span>
+<span class="nc bnc" id="L158" title="All 2 branches missed.">        Path selectedState = userStateOverride ? temporary.resolve(&quot;user-state&quot;) : config.resolveSibling(&quot;state&quot;);</span>
+<span class="nc" id="L159">        var environment = Map.of(</span>
+<span class="nc" id="L160">                &quot;SYMPHONY_TRELLO_CONFIG_DIR&quot;, installedConfig.toString(),</span>
+<span class="nc bnc" id="L161" title="All 2 branches missed.">                &quot;SYMPHONY_TRELLO_STATE_HOME&quot;, userStateOverride ? selectedState.toString() : installedState.toString(),</span>
+<span class="nc" id="L162">                &quot;SYMPHONY_TRELLO_APP_HOME&quot;, temporary.toString());</span>
+<span class="nc" id="L163">        var paths = new LocalWorkerPaths(temporary, config, temporary.resolve(&quot;workspaces&quot;), selectedState);</span>
+<span class="nc" id="L164">        var manager = new CardHelperManager();</span>
+<span class="nc" id="L165">        try (var out = new PrintStream(OutputStream.nullOutputStream())) {</span>
+<span class="nc" id="L166">            manager.start(paths, out);</span>
+            try {
+
+                // when
+<span class="nc" id="L170">                CliRunResult status = installedCli(</span>
+                        environment,
+                        installedState,
+<span class="nc" id="L173">                        List.of(&quot;card-helper&quot;, &quot;status&quot;, &quot;--config-dir&quot;, config.toString()));</span>
+<span class="nc" id="L174">                CliRunResult card = installedCli(</span>
+<span class="nc" id="L175">                        environment, installedState, List.of(&quot;card&quot;, &quot;list&quot;, &quot;--config-dir&quot;, config.toString()));</span>
+
+                // then
+<span class="nc" id="L178">                status.assertSuccess().stdoutContains(&quot;Card helper is running.&quot;);</span>
+<span class="nc" id="L179">                card.assertFailure(CliExitCodes.SETUP_FAILURE)</span>
+<span class="nc" id="L180">                        .stderrContains(&quot;cannot resolve connected board&quot;)</span>
+<span class="nc" id="L181">                        .stderrDoesNotContain(&quot;card_helper_unavailable&quot;);</span>
+<span class="nc" id="L182">                assertThat(CardHelperFiles.from(paths).ready()).isRegularFile();</span>
+            } finally {
+<span class="nc" id="L184">                manager.stop(paths, out);</span>
+            }
+        }
+<span class="nc" id="L187">    }</span>
+
+    /// The sandboxes of the platforms hide a denied directory differently, so only the real one shows
+    /// whether the client still reaches the helper.
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    @Test
+    void cardCommandReachesTheHelperFromTheInstalledCodexSandbox() throws Exception {
+        // given
+<span class="nc" id="L195">        Path root = temporary.toRealPath();</span>
+<span class="nc" id="L196">        var paths = new LocalWorkerPaths(</span>
+<span class="nc" id="L197">                Files.createDirectory(root.resolve(&quot;app&quot;)),</span>
+<span class="nc" id="L198">                Files.createDirectory(root.resolve(&quot;config&quot;)),</span>
+<span class="nc" id="L199">                root.resolve(&quot;workspaces&quot;),</span>
+<span class="nc" id="L200">                root.resolve(&quot;state&quot;));</span>
+<span class="nc" id="L201">        Path workspace = Files.createDirectory(root.resolve(&quot;agent&quot;));</span>
+<span class="nc" id="L202">        String script = &quot;&quot;&quot;</span>
+                export SYMPHONY_TRELLO_APP_HOME=%s SYMPHONY_TRELLO_CONFIG_DIR=%s SYMPHONY_TRELLO_STATE_HOME=%s
+                unset SYMPHONY_TRELLO_MANIFEST
+                exec %s -cp %s %s card list
+<span class="nc" id="L206">                &quot;&quot;&quot;.formatted(</span>
+<span class="nc" id="L207">                        shellQuote(paths.appHome().toString()),</span>
+<span class="nc" id="L208">                        shellQuote(paths.configDir().toString()),</span>
+<span class="nc" id="L209">                        shellQuote(paths.stateHome().toString()),</span>
+<span class="nc" id="L210">                        shellQuote(Path.of(System.getProperty(&quot;java.home&quot;), &quot;bin&quot;, &quot;java&quot;)</span>
+<span class="nc" id="L211">                                .toString()),</span>
+<span class="nc" id="L212">                        shellQuote(System.getProperty(&quot;java.class.path&quot;)),</span>
+<span class="nc" id="L213">                        TrelloBoardSetupMain.class.getName());</span>
+<span class="nc" id="L214">        var manager = new CardHelperManager();</span>
+<span class="nc" id="L215">        try (var out = new PrintStream(OutputStream.nullOutputStream())) {</span>
+<span class="nc" id="L216">            manager.start(paths, out);</span>
+            try {
+<span class="nc" id="L218">                String profile = CardHelperProfile.render(paths, workspace, Map.of());</span>
+<span class="nc" id="L219">                String name =</span>
+<span class="nc" id="L220">                        &quot;symphony-cards-&quot; + CardHelperFiles.from(paths).root().getFileName();</span>
+
+                // when
+<span class="nc" id="L223">                CliRunResult card = CodexSandbox.run(profile, name, workspace, script);</span>
+
+                // then
+<span class="nc" id="L226">                card.assertFailure(CliExitCodes.SETUP_FAILURE).stderrContains(&quot;cannot resolve connected board&quot;);</span>
+            } finally {
+<span class="nc" id="L228">                manager.stop(paths, out);</span>
+            }
+        }
+<span class="nc" id="L231">    }</span>
+
+    private CliRunResult installedCli(Map&lt;String, String&gt; environment, Path installedState, List&lt;String&gt; args)
+            throws Exception {
+<span class="nc" id="L235">        Path stdout = Files.createTempFile(temporary, &quot;installed-cli-&quot;, &quot;.stdout&quot;);</span>
+<span class="nc" id="L236">        Path stderr = Files.createTempFile(temporary, &quot;installed-cli-&quot;, &quot;.stderr&quot;);</span>
+<span class="nc" id="L237">        List&lt;String&gt; command = new ArrayList&lt;&gt;(List.of(</span>
+<span class="nc" id="L238">                Path.of(System.getProperty(&quot;java.home&quot;), &quot;bin&quot;, &quot;java&quot;).toString(),</span>
+                &quot;-D&quot; + InstalledCliDefaults.INSTALLED_STATE_HOME_PROPERTY + &quot;=&quot; + installedState,
+                &quot;-cp&quot;,
+<span class="nc" id="L241">                System.getProperty(&quot;java.class.path&quot;),</span>
+<span class="nc" id="L242">                TrelloBoardSetupMain.class.getName()));</span>
+<span class="nc" id="L243">        command.addAll(args);</span>
+<span class="nc" id="L244">        var builder =</span>
+<span class="nc" id="L245">                new ProcessBuilder(command).redirectOutput(stdout.toFile()).redirectError(stderr.toFile());</span>
+<span class="nc" id="L246">        builder.environment().putAll(environment);</span>
+<span class="nc" id="L247">        builder.environment().remove(&quot;SYMPHONY_TRELLO_MANIFEST&quot;);</span>
+<span class="nc" id="L248">        Process process = builder.start();</span>
+        try {
+<span class="nc" id="L250">            assertThat(process.waitFor(Duration.ofSeconds(30)))</span>
+<span class="nc" id="L251">                    .as(&quot;installed CLI command completes within thirty seconds&quot;)</span>
+<span class="nc" id="L252">                    .isTrue();</span>
+<span class="nc" id="L253">            return new CliRunResult(process.exitValue(), Files.readString(stdout), Files.readString(stderr));</span>
+        } finally {
+<span class="nc" id="L255">            process.destroyForcibly();</span>
+        }
+    }
+
+    @CsvSource({&quot;false,false&quot;, &quot;false,true&quot;, &quot;true,false&quot;, &quot;true,true&quot;})
+    @ParameterizedTest
+    void shutdownUsesRetainedIdentityAfterConfigurationIsMoved(boolean all, boolean customManifest) throws Exception {
+        // given
+<span class="nc" id="L263">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L264">        Path movedConfig = temporary.resolve(&quot;moved-config&quot;);</span>
+<span class="nc" id="L265">        var paths = new LocalWorkerPaths(temporary, config, temporary.resolve(&quot;workspaces&quot;), temporary.resolve(&quot;state&quot;))</span>
+<span class="nc bnc" id="L266" title="All 2 branches missed.">                .withManifestPath(config.resolve(customManifest ? &quot;custom.json&quot; : ConnectedBoardManifest.FILE_NAME));</span>
+<span class="nc" id="L267">        var manager = new CardHelperManager();</span>
+<span class="nc" id="L268">        try (var bytes = new ByteArrayOutputStream();</span>
+<span class="nc" id="L269">                var out = new PrintStream(bytes, false, StandardCharsets.UTF_8)) {</span>
+<span class="nc" id="L270">            manager.start(paths, out);</span>
+<span class="nc" id="L271">            long pid = CardHelperProtocol.json()</span>
+<span class="nc" id="L272">                    .readValue(Files.readAllBytes(CardHelperFiles.from(paths).ready()), CardHelperProtocol.Ready.class)</span>
+<span class="nc" id="L273">                    .pid();</span>
+<span class="nc" id="L274">            Files.move(config, movedConfig);</span>
+            try {
+
+                // when
+<span class="nc bnc" id="L278" title="All 2 branches missed.">                if (all) {</span>
+<span class="nc" id="L279">                    manager.stopAll(paths, out);</span>
+                } else {
+<span class="nc" id="L281">                    manager.stop(paths, out);</span>
+                }
+
+                // then
+<span class="nc" id="L285">                assertThat(ProcessHandle.of(pid).filter(ProcessHandle::isAlive)).isEmpty();</span>
+<span class="nc" id="L286">                assertThat(bytes.toString(StandardCharsets.UTF_8)).contains(&quot;Stopped card helper.&quot;);</span>
+<span class="nc" id="L287">                assertThat(config).doesNotExist();</span>
+            } finally {
+<span class="nc" id="L289">                Files.move(movedConfig, config);</span>
+<span class="nc" id="L290">                manager.stop(paths, out);</span>
+            }
+        }
+<span class="nc" id="L293">    }</span>
+
+    @Test
+    void configurationReplacedByALinkToItsNewPlaceNeverHasTwoHelpers() throws Exception {
+        // given
+<span class="nc" id="L298">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L299">        var paths =</span>
+<span class="nc" id="L300">                new LocalWorkerPaths(temporary, config, temporary.resolve(&quot;workspaces&quot;), temporary.resolve(&quot;state&quot;));</span>
+<span class="nc" id="L301">        Path previous = CardHelperFiles.from(paths).ready();</span>
+<span class="nc" id="L302">        var manager = new CardHelperManager();</span>
+<span class="nc" id="L303">        try (var out = new PrintStream(OutputStream.nullOutputStream())) {</span>
+<span class="nc" id="L304">            manager.start(paths, out);</span>
+<span class="nc" id="L305">            directoryLink(config, Files.move(config, temporary.resolve(&quot;moved-config&quot;)));</span>
+<span class="nc" id="L306">            Path current = CardHelperFiles.from(paths).ready();</span>
+            try {
+
+                // when
+<span class="nc" id="L310">                Throwable refused = catchThrowable(() -&gt; manager.start(paths, out));</span>
+<span class="nc" id="L311">                boolean startedSecond = Files.exists(current);</span>
+<span class="nc" id="L312">                manager.stopAll(paths, out);</span>
+<span class="nc" id="L313">                manager.start(paths, out);</span>
+
+                // then
+<span class="nc" id="L316">                assertThat(refused).isInstanceOf(IOException.class).hasMessageContaining(&quot;card-helper stop --all&quot;);</span>
+<span class="nc" id="L317">                assertThat(startedSecond).as(&quot;a second helper started&quot;).isFalse();</span>
+<span class="nc" id="L318">                assertThat(previous).doesNotExist();</span>
+<span class="nc" id="L319">                assertThat(current).isRegularFile();</span>
+            } finally {
+<span class="nc" id="L321">                manager.stopAll(paths, out);</span>
+            }
+        }
+<span class="nc" id="L324">    }</span>
+
+    @Test
+    void failedCommandInspectionNeitherDuplicatesNorSignalsTheLiveHelper() throws Exception {
+        // given
+<span class="nc" id="L329">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L330">        var paths =</span>
+<span class="nc" id="L331">                new LocalWorkerPaths(temporary, config, temporary.resolve(&quot;workspaces&quot;), temporary.resolve(&quot;state&quot;));</span>
+<span class="nc" id="L332">        Path ready = CardHelperFiles.from(paths).ready();</span>
+<span class="nc" id="L333">        ManagedProcessPlatform platform = spy(</span>
+<span class="nc bnc" id="L334" title="All 2 branches missed.">                PlatformEnvironment.current().windows()</span>
+<span class="nc" id="L335">                        ? new WindowsManagedProcessPlatform()</span>
+<span class="nc" id="L336">                        : new PosixManagedProcessPlatform());</span>
+<span class="nc" id="L337">        doReturn(Optional.empty()).when(platform).commandArguments(anyLong());</span>
+<span class="nc" id="L338">        var uninspecting = new CardHelperManager(platform);</span>
+<span class="nc" id="L339">        var manager = new CardHelperManager();</span>
+<span class="nc" id="L340">        try (var bytes = new ByteArrayOutputStream();</span>
+<span class="nc" id="L341">                var out = new PrintStream(bytes, false, StandardCharsets.UTF_8)) {</span>
+<span class="nc" id="L342">            manager.start(paths, out);</span>
+            try {
+<span class="nc" id="L344">                byte[] published = Files.readAllBytes(ready);</span>
+<span class="nc" id="L345">                bytes.reset();</span>
+
+                // when
+<span class="nc" id="L348">                uninspecting.start(paths, out);</span>
+<span class="nc" id="L349">                uninspecting.status(paths, out);</span>
+<span class="nc" id="L350">                Throwable stop = catchThrowable(() -&gt; uninspecting.stop(paths, out));</span>
+
+                // then
+<span class="nc" id="L353">                assertThat(bytes.toString(StandardCharsets.UTF_8))</span>
+<span class="nc" id="L354">                        .containsSubsequence(&quot;Card helper is already running.&quot;, &quot;Card helper is running.&quot;)</span>
+<span class="nc" id="L355">                        .doesNotContain(&quot;Stopped&quot;, &quot;Started&quot;);</span>
+<span class="nc" id="L356">                assertThat(stop).isInstanceOf(IOException.class).hasMessageContaining(&quot;cannot verify card helper&quot;);</span>
+<span class="nc" id="L357">                assertThat(ready).hasBinaryContent(published);</span>
+<span class="nc" id="L358">                verify(platform, never()).start(any(), any(), any(), any(), any());</span>
+<span class="nc" id="L359">                verify(platform, never()).stop(anyLong(), any(), any());</span>
+            } finally {
+<span class="nc" id="L361">                manager.stop(paths, out);</span>
+            }
+        }
+<span class="nc" id="L364">    }</span>
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void unavailableHelperIsAnExpectedCliFailure(boolean previouslyStarted) throws Exception {
+        // given
+<span class="nc" id="L370">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L371">        Path state = temporary.resolve(&quot;state&quot;);</span>
+<span class="nc" id="L372">        var paths = new LocalWorkerPaths(temporary, config, temporary.resolve(&quot;workspaces&quot;), state);</span>
+<span class="nc bnc" id="L373" title="All 2 branches missed.">        if (previouslyStarted) {</span>
+<span class="nc" id="L374">            var manager = new CardHelperManager();</span>
+<span class="nc" id="L375">            try (var out = new PrintStream(OutputStream.nullOutputStream())) {</span>
+<span class="nc" id="L376">                manager.start(paths, out);</span>
+<span class="nc" id="L377">                manager.stop(paths, out);</span>
+            }
+        }
+
+        // when
+<span class="nc" id="L382">        CliRunResult result = installedCli(</span>
+<span class="nc" id="L383">                Map.of(&quot;SYMPHONY_TRELLO_CONFIG_DIR&quot;, config.toString()),</span>
+                state,
+<span class="nc" id="L385">                List.of(&quot;card&quot;, &quot;list&quot;, &quot;--json&quot;, &quot;--config-dir&quot;, config.toString(), &quot;--state-home&quot;, state.toString()));</span>
+
+        // then
+<span class="nc" id="L388">        result.assertFailure(CliExitCodes.SETUP_FAILURE)</span>
+<span class="nc" id="L389">                .stderrContains(&quot;code=setup_card_helper_unavailable&quot;, &quot;trusted terminal&quot;)</span>
+<span class="nc" id="L390">                .stderrDoesNotContain(&quot;Troubleshooting report&quot;, &quot;GitHub issue&quot;);</span>
+<span class="nc" id="L391">        assertThat(result.stdout()).isEmpty();</span>
+<span class="nc" id="L392">        assertThat(state.resolve(&quot;troubleshooting&quot;)).doesNotExist();</span>
+<span class="nc" id="L393">        assertThat(config.resolve(DiagnosticsTokenHasher.KEY_FILE_NAME)).doesNotExist();</span>
+<span class="nc" id="L394">    }</span>
+
+    @Test
+    void simultaneousFirstStartsThroughDifferentSpellingsShareOneHelper() throws Exception {
+        // given
+<span class="nc" id="L399">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L400">        Path link = directoryLink(temporary.resolve(&quot;config-alias&quot;), config);</span>
+<span class="nc" id="L401">        Path state = temporary.resolve(&quot;state&quot;);</span>
+<span class="nc" id="L402">        var direct = new LocalWorkerPaths(temporary, config, temporary.resolve(&quot;workspaces&quot;), state);</span>
+<span class="nc" id="L403">        var alias = new LocalWorkerPaths(temporary, link, direct.workspaceRoot(), state);</span>
+<span class="nc" id="L404">        var manager = new CardHelperManager();</span>
+<span class="nc" id="L405">        var together = new CyclicBarrier(2);</span>
+<span class="nc" id="L406">        try (var executor = Executors.newFixedThreadPool(2);</span>
+<span class="nc" id="L407">                var out = new PrintStream(OutputStream.nullOutputStream())) {</span>
+            try {
+
+                // when
+<span class="nc" id="L411">                List&lt;Future&lt;Path&gt;&gt; starts = executor.invokeAll(Stream.of(direct, alias)</span>
+<span class="nc" id="L412">                        .&lt;Callable&lt;Path&gt;&gt;map(paths -&gt; () -&gt; {</span>
+<span class="nc" id="L413">                            together.await(30, TimeUnit.SECONDS);</span>
+<span class="nc" id="L414">                            manager.start(paths, out);</span>
+<span class="nc" id="L415">                            return CardHelperFiles.from(paths).ready();</span>
+                        })
+<span class="nc" id="L417">                        .toList());</span>
+
+                // then
+<span class="nc" id="L420">                assertThat(starts.getFirst().get())</span>
+<span class="nc" id="L421">                        .isRegularFile()</span>
+<span class="nc" id="L422">                        .isEqualTo(starts.get(1).get());</span>
+<span class="nc" id="L423">                assertThat(CardHelperInstallations.find(alias)).hasSize(1);</span>
+            } finally {
+<span class="nc" id="L425">                manager.stop(direct, out);</span>
+            }
+        }
+<span class="nc" id="L428">    }</span>
+
+    private static String relativeApplicationClasspath() {
+<span class="nc" id="L431">        Path caller = Path.of(&quot;&quot;).toAbsolutePath();</span>
+<span class="nc" id="L432">        List&lt;String&gt; entries = new ArrayList&lt;&gt;();</span>
+<span class="nc bnc" id="L433" title="All 2 branches missed.">        for (String entry : Splitter.on(File.pathSeparatorChar).split(System.getProperty(&quot;java.class.path&quot;))) {</span>
+<span class="nc" id="L434">            Path absolute = Path.of(entry).toAbsolutePath();</span>
+<span class="nc" id="L435">            entries.add(</span>
+<span class="nc bnc" id="L436" title="All 2 branches missed.">                    absolute.getRoot().equals(caller.getRoot())</span>
+<span class="nc" id="L437">                            ? caller.relativize(absolute).toString()</span>
+<span class="nc" id="L438">                            : absolute.toString());</span>
+<span class="nc" id="L439">        }</span>
+<span class="nc" id="L440">        return String.join(File.pathSeparator, entries);</span>
+    }
+
+    @Test
+    void updateCycleRestartsAllManifestsAndKeepsOtherConfigurationsRunning() throws Exception {
+        // given
+<span class="nc" id="L446">        Path config = Files.createDirectory(temporary.resolve(&quot;config&quot;));</span>
+<span class="nc" id="L447">        Path otherConfig = Files.createDirectory(temporary.resolve(&quot;other-config&quot;));</span>
+<span class="nc" id="L448">        var paths =</span>
+<span class="nc" id="L449">                new LocalWorkerPaths(temporary, config, temporary.resolve(&quot;workspaces&quot;), temporary.resolve(&quot;state&quot;));</span>
+<span class="nc" id="L450">        var custom = paths.withManifestPath(config.resolve(&quot;custom.json&quot;));</span>
+<span class="nc" id="L451">        var other = new LocalWorkerPaths(temporary, otherConfig, paths.workspaceRoot(), paths.stateHome());</span>
+<span class="nc" id="L452">        var manager = new CardHelperManager();</span>
+<span class="nc" id="L453">        try (var out = new PrintStream(OutputStream.nullOutputStream())) {</span>
+<span class="nc" id="L454">            var commands = new CommandLine(new CardHelperCommands(manager, Map.of(), out));</span>
+            try {
+<span class="nc" id="L456">                manager.start(paths, out);</span>
+<span class="nc" id="L457">                manager.start(custom, out);</span>
+<span class="nc" id="L458">                manager.start(other, out);</span>
+<span class="nc" id="L459">                byte[] oldReady =</span>
+<span class="nc" id="L460">                        Files.readAllBytes(CardHelperFiles.from(custom).ready());</span>
+<span class="nc" id="L461">                long defaultPid = CardHelperProtocol.json()</span>
+<span class="nc" id="L462">                        .readValue(</span>
+<span class="nc" id="L463">                                Files.readAllBytes(CardHelperFiles.from(paths).ready()), CardHelperProtocol.Ready.class)</span>
+<span class="nc" id="L464">                        .pid();</span>
+<span class="nc" id="L465">                long customPid = CardHelperProtocol.json()</span>
+<span class="nc" id="L466">                        .readValue(oldReady, CardHelperProtocol.Ready.class)</span>
+<span class="nc" id="L467">                        .pid();</span>
+<span class="nc" id="L468">                byte[] otherReady =</span>
+<span class="nc" id="L469">                        Files.readAllBytes(CardHelperFiles.from(other).ready());</span>
+
+                // when
+<span class="nc" id="L472">                int stop = commands.execute(</span>
+                        &quot;stop&quot;,
+                        &quot;--all&quot;,
+                        &quot;--config-dir&quot;,
+<span class="nc" id="L476">                        config.toString(),</span>
+                        &quot;--state-home&quot;,
+<span class="nc" id="L478">                        paths.stateHome().toString());</span>
+
+                // then
+<span class="nc" id="L481">                assertThat(stop).isZero();</span>
+<span class="nc" id="L482">                assertThat(ProcessHandle.of(defaultPid).filter(ProcessHandle::isAlive))</span>
+<span class="nc" id="L483">                        .isEmpty();</span>
+<span class="nc" id="L484">                assertThat(ProcessHandle.of(customPid).filter(ProcessHandle::isAlive))</span>
+<span class="nc" id="L485">                        .isEmpty();</span>
+
+                // when
+<span class="nc" id="L488">                int start = commands.execute(</span>
+                        &quot;start&quot;,
+                        &quot;--all&quot;,
+                        &quot;--config-dir&quot;,
+<span class="nc" id="L492">                        config.toString(),</span>
+                        &quot;--state-home&quot;,
+<span class="nc" id="L494">                        paths.stateHome().toString());</span>
+
+                // then
+<span class="nc" id="L497">                assertThat(start).isZero();</span>
+<span class="nc" id="L498">                assertThat(CardHelperFiles.from(paths).ready()).exists();</span>
+<span class="nc" id="L499">                assertThat(Files.readAllBytes(CardHelperFiles.from(custom).ready()))</span>
+<span class="nc" id="L500">                        .isNotEqualTo(oldReady);</span>
+<span class="nc" id="L501">                assertThat(Files.readAllBytes(CardHelperFiles.from(other).ready()))</span>
+<span class="nc" id="L502">                        .isEqualTo(otherReady);</span>
+            } finally {
+<span class="nc" id="L504">                manager.stop(paths, out);</span>
+<span class="nc" id="L505">                manager.stop(custom, out);</span>
+<span class="nc" id="L506">                manager.stop(other, out);</span>
+            }
+        }
+<span class="nc" id="L509">    }</span>
+
+    @ParameterizedTest
+    @ValueSource(strings = {ConnectedBoardManifest.FILE_NAME, &quot;custom-boards.json&quot;})
+    void detachedHelperServesCardsWithoutAnyWorkerAndStopsIndependently(String manifestName) throws Exception {
+        // given
+<span class="nc" id="L515">        var board = new FakeTrelloBoard(&quot;board-1&quot;).list(&quot;inbox&quot;, &quot;Inbox&quot;);</span>
+<span class="nc" id="L516">        try (var trello = new FakeTrelloServer().on(&quot;/1/&quot;, board).startEmpty();</span>
+<span class="nc" id="L517">                var output = new ByteArrayOutputStream();</span>
+<span class="nc" id="L518">                var out = new PrintStream(output, false, StandardCharsets.UTF_8)) {</span>
+<span class="nc" id="L519">            Path config = Files.createDirectory(temporary.resolve(&quot;config with spaces&quot;));</span>
+<span class="nc" id="L520">            Path workflow = config.resolve(&quot;WORKFLOW.queue.md&quot;);</span>
+<span class="nc" id="L521">            Path credentials = config.resolve(&quot;.env&quot;);</span>
+<span class="nc" id="L522">            Files.writeString(</span>
+                    credentials,
+<span class="nc" id="L524">                    TestEnv.trelloCredentials(</span>
+                            CredentialSentinels.TRELLO_API_KEY,
+                            CredentialSentinels.TRELLO_API_TOKEN,
+<span class="nc" id="L527">                            trello.endpoint()));</span>
+<span class="nc" id="L528">            Files.writeString(workflow, &quot;&quot;&quot;</span>
+                    ---
+                    tracker:
+                      kind: trello
+                      endpoint: %s
+                      board_id: board-1
+                    ---
+                    Queue
+<span class="nc" id="L536">                    &quot;&quot;&quot;.formatted(trello.endpoint()));</span>
+<span class="nc" id="L537">            new ConnectedBoardRepository(config.resolve(manifestName))</span>
+<span class="nc" id="L538">                    .save(new ConnectedBoardManifest(List.of(ConnectedBoardBuilder.connectedBoard(workflow)</span>
+<span class="nc" id="L539">                            .withBoardId(&quot;board-1&quot;)</span>
+<span class="nc" id="L540">                            .withEnvPath(credentials)</span>
+<span class="nc" id="L541">                            .build())));</span>
+<span class="nc" id="L542">            var paths = new LocalWorkerPaths(</span>
+<span class="nc" id="L543">                            temporary, config, temporary.resolve(&quot;workspaces&quot;), temporary.resolve(&quot;state&quot;))</span>
+<span class="nc" id="L544">                    .withManifestPath(config.resolve(manifestName));</span>
+<span class="nc" id="L545">            var files = CardHelperFiles.from(paths);</span>
+<span class="nc" id="L546">            var manager = new CardHelperManager();</span>
+<span class="nc" id="L547">            var client = new CardHelperClient(Map.of(), Duration.ofSeconds(15));</span>
+            try {
+<span class="nc" id="L549">                manager.start(paths, out);</span>
+<span class="nc" id="L550">                var ready = CardHelperProtocol.json()</span>
+<span class="nc" id="L551">                        .readValue(Files.readAllBytes(files.ready()), CardHelperProtocol.Ready.class);</span>
+<span class="nc" id="L552">                assertThat(ready.pid()).isNotEqualTo(ProcessHandle.current().pid());</span>
+
+                // when
+<span class="nc" id="L555">                int exit = client.run(request(config, &quot;board-1&quot;), files, out);</span>
+<span class="nc" id="L556">                Throwable missingBoard = catchThrowable(() -&gt; client.run(request(config, &quot;unknown&quot;), files, out));</span>
+
+                // then
+<span class="nc" id="L559">                assertThat(exit).isZero();</span>
+<span class="nc" id="L560">                assertThat(missingBoard)</span>
+<span class="nc" id="L561">                        .isInstanceOf(TrelloBoardSetupException.class)</span>
+<span class="nc" id="L562">                        .hasMessage(ConnectedWorkflowResolver.notConnected().getMessage());</span>
+<span class="nc" id="L563">                assertThat(output.toString(StandardCharsets.UTF_8)).contains(&quot;Started card helper.&quot;, &quot;board-1&quot;);</span>
+<span class="nc" id="L564">                assertThat(paths.stateHome().resolve(&quot;workers&quot;)).doesNotExist();</span>
+            } finally {
+<span class="nc" id="L566">                manager.stop(paths, out);</span>
+            }
+<span class="nc" id="L568">            manager.status(paths, out);</span>
+<span class="nc" id="L569">            assertThat(output.toString(StandardCharsets.UTF_8))</span>
+<span class="nc" id="L570">                    .contains(&quot;Stopped card helper.&quot;, &quot;Card helper is stopped.&quot;);</span>
+        }
+<span class="nc" id="L572">    }</span>
+
+    private static CardCommandRequest request(Path config, String board) {
+<span class="nc" id="L575">        return new CardCommandRequest(</span>
+<span class="nc" id="L576">                Optional.of(board),</span>
+<span class="nc" id="L577">                Optional.empty(),</span>
+<span class="nc" id="L578">                Optional.of(config),</span>
+<span class="nc" id="L579">                Optional.empty(),</span>
+                true,
+<span class="nc" id="L581">                new CardCommandRequest.ListCards(Optional.empty()));</span>
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>ManagedFileLock.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">ManagedFileLock.java</span></div><h1>ManagedFileLock.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import com.google.common.util.concurrent.Striped;
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.locks.Lock;
+
+/// Serializes managed state changes across threads and JVMs. Nested lifecycle calls on the same
+/// thread share the OS lock until the last enclosing transaction closes.
+final class ManagedFileLock implements AutoCloseable {
+    private static final int LOCK_STRIPES = 1024;
+<span class="nc" id="L18">    private static final Striped&lt;Lock&gt; LOCAL_LOCKS = Striped.lazyWeakLock(LOCK_STRIPES);</span>
+<span class="nc" id="L19">    private static final ThreadLocal&lt;Map&lt;Path, HeldLock&gt;&gt; HELD = ThreadLocal.withInitial(HashMap::new);</span>
+
+    private final Path path;
+    private final HeldLock held;
+<span class="nc" id="L23">    private final Thread owner = Thread.currentThread();</span>
+    private boolean closed;
+
+<span class="nc" id="L26">    private ManagedFileLock(Path path, HeldLock held) {</span>
+<span class="nc" id="L27">        this.path = path;</span>
+<span class="nc" id="L28">        this.held = held;</span>
+<span class="nc" id="L29">        held.users++;</span>
+<span class="nc" id="L30">    }</span>
+
+    static ManagedFileLock acquire(Path path) throws IOException {
+<span class="nc" id="L33">        Path absolute = path.toAbsolutePath().normalize();</span>
+<span class="nc" id="L34">        Path canonical = PathNames.requireParent(absolute).toRealPath().resolve(PathNames.fileName(absolute));</span>
+<span class="nc" id="L35">        Map&lt;Path, HeldLock&gt; locks = HELD.get();</span>
+<span class="nc" id="L36">        HeldLock existing = locks.get(canonical);</span>
+<span class="nc bnc" id="L37" title="All 2 branches missed.">        if (existing != null) {</span>
+<span class="nc" id="L38">            return new ManagedFileLock(canonical, existing);</span>
+        }
+<span class="nc" id="L40">        Lock local = LOCAL_LOCKS.get(canonical);</span>
+<span class="nc" id="L41">        local.lock();</span>
+        // Ownership passes to the returned lease; failed acquisition closes the channel below.
+        @SuppressWarnings(&quot;PMD.CloseResource&quot;)
+<span class="nc" id="L44">        FileChannel channel = null;</span>
+        try {
+<span class="nc" id="L46">            channel = FileChannel.open(</span>
+                    canonical, StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+<span class="nc" id="L48">            var acquired = new HeldLock(local, channel, channel.lock());</span>
+<span class="nc" id="L49">            locks.put(canonical, acquired);</span>
+<span class="nc" id="L50">            return new ManagedFileLock(canonical, acquired);</span>
+<span class="nc" id="L51">        } catch (IOException | RuntimeException failure) {</span>
+            try {
+<span class="nc bnc" id="L53" title="All 2 branches missed.">                if (channel != null) {</span>
+<span class="nc" id="L54">                    channel.close();</span>
+                }
+<span class="nc" id="L56">            } catch (IOException closeFailure) {</span>
+<span class="nc" id="L57">                failure.addSuppressed(closeFailure);</span>
+            } finally {
+<span class="nc" id="L59">                local.unlock();</span>
+<span class="nc bnc" id="L60" title="All 2 branches missed.">                if (locks.isEmpty()) {</span>
+<span class="nc" id="L61">                    HELD.remove();</span>
+                }
+            }
+<span class="nc" id="L64">            throw failure;</span>
+        }
+    }
+
+    @Override
+    @SuppressWarnings(&quot;ReferenceEquality&quot;) // Lock ownership requires the identical thread object.
+    public void close() throws IOException {
+<span class="nc bnc" id="L71" title="All 2 branches missed.">        if (Thread.currentThread() != owner) { // NOPMD - Lock ownership requires the identical thread object.</span>
+<span class="nc" id="L72">            throw new IllegalStateException(&quot;cannot close managed file lock: close it on the acquiring thread&quot;);</span>
+        }
+<span class="nc bnc" id="L74" title="All 2 branches missed.">        if (closed) {</span>
+<span class="nc" id="L75">            return;</span>
+        }
+<span class="nc" id="L77">        closed = true;</span>
+<span class="nc" id="L78">        held.users--;</span>
+<span class="nc bnc" id="L79" title="All 2 branches missed.">        if (held.users &gt; 0) {</span>
+<span class="nc" id="L80">            return;</span>
+        }
+<span class="nc" id="L82">        try (held.channel;</span>
+                held.file) {
+            // The OS lock must be released before another local thread opens the same lock file.
+<span class="nc bnc" id="L85" title="All 2 branches missed.">        } finally {</span>
+<span class="nc" id="L86">            Map&lt;Path, HeldLock&gt; locks = HELD.get();</span>
+<span class="nc" id="L87">            locks.remove(path);</span>
+<span class="nc bnc" id="L88" title="All 2 branches missed.">            if (locks.isEmpty()) {</span>
+<span class="nc" id="L89">                HELD.remove();</span>
+            }
+<span class="nc" id="L91">            held.local.unlock();</span>
+        }
+<span class="nc" id="L93">    }</span>
+
+    private static final class HeldLock {
+        private final Lock local;
+        private final FileChannel channel;
+        private final FileLock file;
+        private int users;
+
+<span class="nc" id="L101">        private HeldLock(Lock local, FileChannel channel, FileLock file) {</span>
+<span class="nc" id="L102">            this.local = local;</span>
+<span class="nc" id="L103">            this.channel = channel;</span>
+<span class="nc" id="L104">            this.file = file;</span>
+<span class="nc" id="L105">        }</span>
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

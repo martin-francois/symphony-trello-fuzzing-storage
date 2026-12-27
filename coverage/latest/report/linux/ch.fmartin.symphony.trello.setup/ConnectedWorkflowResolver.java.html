@@ -1,0 +1,270 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>ConnectedWorkflowResolver.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">ConnectedWorkflowResolver.java</span></div><h1>ConnectedWorkflowResolver.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import ch.fmartin.symphony.trello.config.ConfigResolver;
+import ch.fmartin.symphony.trello.config.CredentialSources;
+import ch.fmartin.symphony.trello.config.EffectiveConfig;
+import ch.fmartin.symphony.trello.process.ProcessEnvironment;
+import ch.fmartin.symphony.trello.workflow.WorkflowDefinition;
+import jakarta.enterprise.context.ApplicationScoped;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.function.Predicate;
+import org.jboss.logging.Logger;
+
+/// Selection uses registered metadata alone, so recovery works after a workflow or credential file
+/// becomes unreadable. Executing a workflow additionally checks its registered board identity.
+@ApplicationScoped
+public class ConnectedWorkflowResolver {
+<span class="nc" id="L24">    private static final Logger LOG = Logger.getLogger(ConnectedWorkflowResolver.class);</span>
+    static final String BOARD_NOT_FOUND_CODE = &quot;setup_worker_board_not_found&quot;;
+
+    private final Map&lt;String, String&gt; environment;
+
+    public ConnectedWorkflowResolver() {
+<span class="nc" id="L30">        this(System.getenv());</span>
+<span class="nc" id="L31">    }</span>
+
+<span class="nc" id="L33">    ConnectedWorkflowResolver(Map&lt;String, String&gt; environment) {</span>
+<span class="nc" id="L34">        this.environment = Map.copyOf(environment);</span>
+<span class="nc" id="L35">    }</span>
+
+    /// The config a worker starts with. An unresolvable connected board fails the start.
+    public EffectiveConfig resolveRuntime(WorkflowDefinition workflow, ConfigResolver configResolver) {
+<span class="nc" id="L39">        return protectSession(resolveOwnBoard(workflow, configResolver));</span>
+    }
+
+    /// The config after a workflow reload. It covers the worker's own board only, because every new
+    /// session resolves the other boards through [#protectSession(EffectiveConfig)] anyway.
+    public EffectiveConfig resolveOwnBoard(WorkflowDefinition workflow, ConfigResolver configResolver) {
+<span class="nc" id="L45">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
+<span class="nc" id="L46">                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), environment);</span>
+        try {
+<span class="nc" id="L48">            ConnectedBoardManifest manifest = loadManifest(paths);</span>
+<span class="nc" id="L49">            ConnectedBoard board = ownBoard(manifest, workflow.path(), paths.configDir());</span>
+<span class="nc" id="L50">            EffectiveConfig config = configResolver.resolve(workflow, board.referenceDirectory());</span>
+<span class="nc" id="L51">            configResolver.validateForDispatch(config);</span>
+<span class="nc" id="L52">            requireSelectedBoard(board, config);</span>
+<span class="nc" id="L53">            config = protectCredentials(config, board, paths.configDir());</span>
+<span class="nc" id="L54">            return config.withCredentialSources(config.credentialSources()</span>
+<span class="nc" id="L55">                            .withFiles(Set.of(</span>
+<span class="nc" id="L56">                                    paths.stateHome(),</span>
+<span class="nc" id="L57">                                    paths.manifestPath(),</span>
+<span class="nc" id="L58">                                    CardHelperFiles.from(paths).requests().getParent())))</span>
+<span class="nc" id="L59">                    .withProtectedLaunchPaths(InstalledLaunchPaths.resolve(paths, environment));</span>
+<span class="nc" id="L60">        } catch (IOException failure) {</span>
+<span class="nc" id="L61">            throw manifestUnavailable(failure);</span>
+        }
+    }
+
+    /// Re-reads the manifest before new agent sessions start, so a board connected after this worker
+    /// loaded is denied to them without a restart. Every session of one poll tick shares a call. A
+    /// board that cannot be resolved fails the launch closed; sessions already running keep the
+    /// profile they started with.
+    public EffectiveConfig protectSession(EffectiveConfig config) {
+<span class="nc" id="L70">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
+<span class="nc" id="L71">                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), environment);</span>
+        try {
+<span class="nc" id="L73">            ConnectedBoardManifest manifest = loadManifest(paths);</span>
+<span class="nc" id="L74">            ConnectedBoard board = ownBoard(manifest, config.workflowPath(), paths.configDir());</span>
+<span class="nc" id="L75">            return config.withCredentialSources(config.credentialSources()</span>
+<span class="nc" id="L76">                    .withAll(otherBoardsCredentialSources(manifest, board, paths))</span>
+<span class="nc" id="L77">                    .withAll(ownCredentialSources(board, paths)));</span>
+<span class="nc" id="L78">        } catch (IOException failure) {</span>
+<span class="nc" id="L79">            throw manifestUnavailable(failure);</span>
+        }
+    }
+
+    /// The config for one hook run, with the credential sources of every board connected now. Hooks
+    /// are operator-trusted code and include workspace cleanup, so a board that cannot be resolved
+    /// is reported and left out instead of stopping the hook. The sources the config already holds
+    /// from its own resolution stay.
+    public EffectiveConfig protectHook(EffectiveConfig config) {
+        LocalWorkerPaths paths;
+        List&lt;ConnectedBoard&gt; boards;
+        try {
+<span class="nc" id="L91">            paths = LocalWorkerPaths.from(</span>
+<span class="nc" id="L92">                    Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), environment);</span>
+<span class="nc" id="L93">            boards = loadManifest(paths).boards();</span>
+<span class="nc" id="L94">        } catch (IOException failure) {</span>
+<span class="nc" id="L95">            reportPartialHookProtection(manifestUnavailable(failure));</span>
+<span class="nc" id="L96">            return config;</span>
+<span class="nc" id="L97">        } catch (TrelloBoardSetupException failure) {</span>
+<span class="nc" id="L98">            reportPartialHookProtection(failure);</span>
+<span class="nc" id="L99">            return config;</span>
+<span class="nc" id="L100">        }</span>
+<span class="nc" id="L101">        CredentialSources sources = config.credentialSources();</span>
+<span class="nc bnc" id="L102" title="All 2 branches missed.">        for (ConnectedBoard board : boards) {</span>
+            try {
+<span class="nc" id="L104">                sources = sources.withAll(credentialSourcesOf(board, environment, paths.configDir()));</span>
+<span class="nc" id="L105">            } catch (TrelloBoardSetupException failure) {</span>
+<span class="nc" id="L106">                reportPartialHookProtection(failure);</span>
+<span class="nc" id="L107">            }</span>
+<span class="nc" id="L108">        }</span>
+<span class="nc" id="L109">        return config.withCredentialSources(sources);</span>
+    }
+
+    private static void reportPartialHookProtection(TrelloBoardSetupException failure) {
+<span class="nc" id="L113">        LOG.warnf(&quot;hook_credentials outcome=partial reason=%s&quot;, failure.getMessage());</span>
+<span class="nc" id="L114">    }</span>
+
+    /// A worker runs only the managed copy its board is registered with, not a source alias of it.
+    private static ConnectedBoard ownBoard(ConnectedBoardManifest manifest, Path workflow, Path configDir) {
+<span class="nc" id="L118">        ConnectedBoard board = registeredWorkflow(manifest, workflow);</span>
+<span class="nc bnc" id="L119" title="All 2 branches missed.">        if (!ManagedWorkflowImport.managed(board.workflowPath(), configDir)</span>
+<span class="nc bnc" id="L120" title="All 2 branches missed.">                || !PathsEqual.samePath(board.workflowPath(), workflow)) {</span>
+<span class="nc" id="L121">            throw notConnected();</span>
+        }
+<span class="nc" id="L123">        return board;</span>
+    }
+
+    private static ConnectedBoardManifest loadManifest(LocalWorkerPaths paths) throws IOException {
+<span class="nc" id="L127">        return new ConnectedBoardRepository(paths.manifestPath()).loadForLifecycle();</span>
+    }
+
+    /// The own board's credential sources as they are now, so a rotated key or token is recognized
+    /// before the worker reloads. A worker keeps running on its last valid configuration when its own
+    /// workflow or credential file becomes unusable, so that failure is only reported.
+    private CredentialSources ownCredentialSources(ConnectedBoard board, LocalWorkerPaths paths) {
+        try {
+<span class="nc" id="L135">            return credentialSourcesOf(board, environment, paths.configDir());</span>
+<span class="nc" id="L136">        } catch (TrelloBoardSetupException failure) {</span>
+<span class="nc" id="L137">            LOG.warnf(&quot;session_credentials outcome=partial reason=%s&quot;, failure.getMessage());</span>
+<span class="nc" id="L138">            return new CredentialSources(Set.of(), Set.of());</span>
+        }
+    }
+
+    private CredentialSources otherBoardsCredentialSources(
+            ConnectedBoardManifest manifest, ConnectedBoard selected, LocalWorkerPaths paths) {
+<span class="nc" id="L144">        List&lt;ConnectedBoard&gt; otherBoards = manifest.boards().stream()</span>
+<span class="nc" id="L145">                .filter(Predicate.not(selected::equals))</span>
+<span class="nc" id="L146">                .toList();</span>
+<span class="nc" id="L147">        return credentialSourcesOf(otherBoards, environment, paths.configDir());</span>
+    }
+
+    private static TrelloBoardSetupException manifestUnavailable(IOException failure) {
+<span class="nc" id="L151">        return new TrelloBoardSetupException(</span>
+                &quot;setup_manifest_unavailable&quot;,
+                &quot;cannot resolve connected workflow: repair the connected-board manifest from a trusted terminal&quot;,
+                failure);
+    }
+
+    static EffectiveConfig protectCredentials(EffectiveConfig config, ConnectedBoard board, Path configDir) {
+<span class="nc" id="L158">        Set&lt;Path&gt; files = new HashSet&lt;&gt;(Set.of(configDir, board.envPath()));</span>
+<span class="nc bnc" id="L159" title="All 2 branches missed.">        if (board.sourceWorkflowPath() != null) {</span>
+<span class="nc" id="L160">            files.add(board.sourceWorkflowPath());</span>
+        }
+<span class="nc" id="L162">        return config.withCredentialSources(config.credentialSources().withFiles(files));</span>
+    }
+
+    /// The credential files and variable names of every given board, resolved in the trusted
+    /// process. The names include every variable that holds a copy of a board's key or token under
+    /// another name. The secret values stay local to this resolution. A restricted worker or external
+    /// agent is confined by this union, so one board's dotenv, `file:` secret, source workflow or
+    /// custom variable stays hidden from another board's session. A board that cannot be resolved
+    /// fails the caller closed: the operator repairs or disconnects it from a trusted terminal.
+    static CredentialSources credentialSourcesOf(
+            List&lt;ConnectedBoard&gt; boards, Map&lt;String, String&gt; environment, Path configDir) {
+<span class="nc" id="L173">        var sources = new CredentialSources(Set.of(), Set.of());</span>
+<span class="nc bnc" id="L174" title="All 2 branches missed.">        for (ConnectedBoard board : boards) {</span>
+<span class="nc" id="L175">            sources = sources.withAll(credentialSourcesOf(board, environment, configDir));</span>
+<span class="nc" id="L176">        }</span>
+<span class="nc" id="L177">        return sources;</span>
+    }
+
+    private static CredentialSources credentialSourcesOf(
+            ConnectedBoard board, Map&lt;String, String&gt; environment, Path configDir) {
+        try {
+<span class="nc" id="L183">            EffectiveConfig config = new WorkflowConfigEditor()</span>
+<span class="nc" id="L184">                    .prepareConnectedWorkflow(</span>
+                            board,
+<span class="nc" id="L186">                            WorkflowEnvironmentResolver.resolver(environment, board.envPath()),</span>
+                            false,
+                            configDir);
+<span class="nc" id="L189">            requireSelectedBoard(board, config);</span>
+<span class="nc" id="L190">            return config.credentialSources()</span>
+<span class="nc" id="L191">                    .withEnvironmentVariables(ProcessEnvironment.variablesContainingCredentials(environment, config));</span>
+<span class="nc" id="L192">        } catch (TrelloBoardSetupException failure) {</span>
+            // The underlying message names &quot;the selected workflow&quot;, which is another board here.
+<span class="nc" id="L194">            throw new TrelloBoardSetupException(</span>
+<span class="nc" id="L195">                    failure.code(),</span>
+<span class="nc" id="L196">                    &quot;cannot protect credentials of connected board &quot; + DisplayNames.quotedName(board.boardName())</span>
+<span class="nc" id="L197">                            + &quot; (&quot; + DisplayNames.escapedText(board.boardId()) + &quot;, &quot; + board.workflowPath()</span>
+<span class="nc" id="L198">                            + &quot;): repair or disconnect it from a trusted terminal\n&quot; + failure.getMessage(),</span>
+                    failure);
+        }
+    }
+
+    static ConnectedBoard select(
+            ConnectedBoardManifest manifest, Optional&lt;String&gt; board, Optional&lt;Path&gt; workflow, String command) {
+<span class="nc" id="L205">        requireSingleSelector(board, workflow);</span>
+<span class="nc" id="L206">        return board.map(manifest::selectBoard)</span>
+<span class="nc" id="L207">                .or(() -&gt; workflow.map(path -&gt; registeredWorkflow(manifest, path)))</span>
+<span class="nc" id="L208">                .orElseGet(() -&gt; defaultBoard(manifest, command));</span>
+    }
+
+    static void requireSingleSelector(Optional&lt;String&gt; board, Optional&lt;Path&gt; workflow) {
+<span class="nc bnc" id="L212" title="All 4 branches missed.">        if (board.isPresent() &amp;&amp; workflow.isPresent()) {</span>
+<span class="nc" id="L213">            throw new TrelloBoardSetupException(</span>
+                    &quot;setup_worker_selection_conflict&quot;,
+                    &quot;cannot select connected board: use either --board or --workflow&quot;);
+        }
+<span class="nc" id="L217">    }</span>
+
+    private static ConnectedBoard registeredWorkflow(ConnectedBoardManifest manifest, Path path) {
+<span class="nc" id="L220">        return manifest.selectWorkflow(path.toAbsolutePath().normalize())</span>
+<span class="nc" id="L221">                .orElseThrow(ConnectedWorkflowResolver::notConnected);</span>
+    }
+
+    private static ConnectedBoard defaultBoard(ConnectedBoardManifest manifest, String command) {
+<span class="nc bnc" id="L225" title="All 2 branches missed.">        if (manifest.boards().isEmpty()) {</span>
+<span class="nc" id="L226">            throw notConnected();</span>
+        }
+<span class="nc bnc" id="L228" title="All 2 branches missed.">        if (manifest.boards().size() &gt; 1) {</span>
+<span class="nc" id="L229">            throw new TrelloBoardSetupException(</span>
+                    &quot;setup_worker_board_required&quot;,
+                    &quot;cannot select connected board: use --board or --workflow for &quot; + command);
+        }
+<span class="nc" id="L233">        return manifest.boards().getFirst();</span>
+    }
+
+    static TrelloBoardSetupException notConnected() {
+<span class="nc" id="L237">        return new TrelloBoardSetupException(</span>
+                BOARD_NOT_FOUND_CODE,
+                &quot;cannot resolve connected board: run symphony-trello start --workflow PATH from a trusted terminal&quot;);
+    }
+
+    static void requireSelectedBoard(ConnectedBoard selected, EffectiveConfig config) {
+<span class="nc" id="L243">        String configuredBoard =</span>
+<span class="nc" id="L244">                TrelloBoardIds.parseStoredBoardUrl(config.tracker().boardId());</span>
+<span class="nc bnc" id="L245" title="All 2 branches missed.">        if (!stableBoardIdentifiers(selected).contains(configuredBoard.toLowerCase(Locale.ROOT))) {</span>
+<span class="nc" id="L246">            throw new TrelloBoardSetupException(</span>
+                    &quot;setup_workflow_board_mismatch&quot;,
+<span class="nc" id="L248">                    &quot;cannot resolve connected board &quot; + DisplayNames.quotedName(selected.boardName())</span>
+                            + &quot;: restore tracker.board_id or reconnect the workflow from a trusted terminal&quot;);
+        }
+<span class="nc" id="L251">    }</span>
+
+    static Set&lt;String&gt; stableBoardIdentifiers(ConnectedBoard board) {
+<span class="nc" id="L254">        Set&lt;String&gt; identifiers = new HashSet&lt;&gt;();</span>
+<span class="nc" id="L255">        addBoardIdentifier(identifiers, board.boardId());</span>
+<span class="nc" id="L256">        addBoardIdentifier(identifiers, board.boardKey());</span>
+<span class="nc" id="L257">        String urlIdentifier = TrelloBoardIds.parseStoredBoardUrl(board.boardUrl());</span>
+<span class="nc bnc" id="L258" title="All 2 branches missed.">        if (!urlIdentifier.equals(board.boardUrl())) {</span>
+<span class="nc" id="L259">            addBoardIdentifier(identifiers, urlIdentifier);</span>
+        }
+<span class="nc" id="L261">        return Set.copyOf(identifiers);</span>
+    }
+
+    private static void addBoardIdentifier(Set&lt;String&gt; identifiers, String identifier) {
+<span class="nc bnc" id="L265" title="All 4 branches missed.">        if (identifier != null &amp;&amp; !identifier.isBlank()) {</span>
+<span class="nc" id="L266">            identifiers.add(identifier.toLowerCase(Locale.ROOT));</span>
+        }
+<span class="nc" id="L268">    }</span>
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

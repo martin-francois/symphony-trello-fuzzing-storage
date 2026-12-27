@@ -14,10 +14,12 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 final class TrelloBoardConnector {
     private static final String DEFAULT_BOARD_NAME = &quot;Symphony Work Queue&quot;;
+    private static final String BLANK_NAME_FALLBACK = &quot;trello-board&quot;;
 
     private final TrelloBoardSetup boardSetup;
     private final WorkflowConfigEditor workflowConfig;
@@ -29,13 +31,13 @@ final class TrelloBoardConnector {
             TrelloBoardSetup boardSetup,
             WorkflowConfigEditor workflowConfig,
             LocalWorkerManager workerManager,
-<span class="nc" id="L32">            Map&lt;String, String&gt; environment) {</span>
-<span class="nc" id="L33">        this.boardSetup = boardSetup;</span>
-<span class="nc" id="L34">        this.workflowConfig = workflowConfig;</span>
-<span class="nc" id="L35">        this.workerManager = workerManager;</span>
-<span class="nc" id="L36">        this.environment = Map.copyOf(environment);</span>
-<span class="nc" id="L37">        this.codexModelSelectionFlow = new CodexModelSelectionFlow();</span>
-<span class="nc" id="L38">    }</span>
+<span class="nc" id="L34">            Map&lt;String, String&gt; environment) {</span>
+<span class="nc" id="L35">        this.boardSetup = boardSetup;</span>
+<span class="nc" id="L36">        this.workflowConfig = workflowConfig;</span>
+<span class="nc" id="L37">        this.workerManager = workerManager;</span>
+<span class="nc" id="L38">        this.environment = Map.copyOf(environment);</span>
+<span class="nc" id="L39">        this.codexModelSelectionFlow = new CodexModelSelectionFlow();</span>
+<span class="nc" id="L40">    }</span>
 
     LocalSetup.SetupResult createOrConnectBoard(
             BoardSetupChoice choice,
@@ -46,53 +48,85 @@ final class TrelloBoardConnector {
             CredentialPersistence credentialPersistence,
             Terminal terminal)
             throws IOException {
-<span class="nc bnc" id="L49" title="All 2 branches missed.">        if (choice == BoardSetupChoice.EXISTING) {</span>
-<span class="nc" id="L50">            return importExistingBoard(</span>
+<span class="nc bnc" id="L51" title="All 2 branches missed.">        if (choice == BoardSetupChoice.EXISTING) {</span>
+<span class="nc" id="L52">            return importExistingBoard(</span>
                     options, credentials, githubIntegrationResolution, manifest, credentialPersistence, terminal);
         }
-<span class="nc" id="L53">        return createRecommendedBoard(</span>
+<span class="nc" id="L55">        return createRecommendedBoard(</span>
                 options, credentials, githubIntegrationResolution, manifest, credentialPersistence, terminal);
     }
 
     BoardSetupChoice chooseBoardSetup(LocalSetup.Options options, Terminal terminal) throws IOException {
-<span class="nc" id="L58">        BoardSetupChoice choice = boardSetupChoice(options, terminal);</span>
-<span class="nc" id="L59">        rejectNewBoardInProgress(options, choice);</span>
-<span class="nc" id="L60">        return choice;</span>
+<span class="nc" id="L60">        BoardSetupChoice choice = boardSetupChoice(options, terminal);</span>
+<span class="nc" id="L61">        rejectNewBoardInProgress(options, choice);</span>
+<span class="nc" id="L62">        return choice;</span>
     }
 
-    void preflightRequestedServerPort(LocalSetup.Options options, ConnectedBoardManifest manifest) {
-<span class="nc" id="L64">        options.serverPort()</span>
-<span class="nc" id="L65">                .ifPresent(ignored -&gt; preflightWorkflowPath(options)</span>
-<span class="nc" id="L66">                        .ifPresent(workflowPath -&gt; localSetupServerPort(options, manifest, workflowPath)));</span>
-<span class="nc" id="L67">    }</span>
+    /// Without a board selector, an existing board is still unknown here. It can be a connected board
+    /// that keeps its own port, so only the later check covers it.
+    ///
+    /// @param choice empty in a dry run, which does not ask
+    void preflightRequestedServerPort(
+            LocalSetup.Options options, Optional&lt;BoardSetupChoice&gt; choice, ConnectedBoardManifest manifest) {
+<span class="nc bnc" id="L71" title="All 2 branches missed.">        boolean unconnectedBoard = options.existingBoardId().isPresent()</span>
+<span class="nc bnc" id="L72" title="All 2 branches missed.">                || choice.filter(BoardSetupChoice.NEW::equals).isPresent();</span>
+<span class="nc" id="L73">        options.serverPort()</span>
+<span class="nc" id="L74">                .ifPresent(requestedPort -&gt; preflightWorkflowPath(options, manifest)</span>
+<span class="nc" id="L75">                        .ifPresentOrElse(workflowPath -&gt; localSetupServerPort(options, manifest, workflowPath), () -&gt; {</span>
+<span class="nc bnc" id="L76" title="All 2 branches missed.">                            if (unconnectedBoard) {</span>
+<span class="nc" id="L77">                                validatedRequestedServerPort(</span>
+<span class="nc" id="L78">                                        requestedPort, portsReservedFromUnconnectedBoard(options, manifest));</span>
+                            }
+<span class="nc" id="L80">                        }));</span>
+<span class="nc" id="L81">    }</span>
+
+    /// The workflow file name of a board that is not connected is unknown before Trello or a prompt
+    /// returns the board name. Its generated file never replaces a connection, but with `force` it can
+    /// replace an unconnected workflow file, so only the later check covers the ports of those files.
+    private Set&lt;Integer&gt; portsReservedFromUnconnectedBoard(
+            LocalSetup.Options options, ConnectedBoardManifest manifest) {
+<span class="nc" id="L88">        Set&lt;Integer&gt; reservedPorts = new HashSet&lt;&gt;(manifest.serverPorts());</span>
+<span class="nc bnc" id="L89" title="All 2 branches missed.">        if (!options.force()) {</span>
+<span class="nc" id="L90">            reservedPorts.addAll(workflowServerPorts(</span>
+<span class="nc" id="L91">                    options.configDir(),</span>
+<span class="nc" id="L92">                    ignored -&gt; true,</span>
+                    workflowConfig,
+<span class="nc" id="L94">                    name -&gt; LocalEnvironment.get(name, options.envPath())));</span>
+        }
+<span class="nc" id="L96">        return reservedPorts;</span>
+    }
 
     void rejectDryRunNewBoardInProgress(LocalSetup.Options options) {
-<span class="nc" id="L70">        BoardSetupChoice dryRunChoice = options.existingBoardId()</span>
-<span class="nc" id="L71">                .map(ignored -&gt; BoardSetupChoice.EXISTING)</span>
-<span class="nc" id="L72">                .orElse(BoardSetupChoice.NEW);</span>
-<span class="nc" id="L73">        rejectNewBoardInProgress(options, dryRunChoice);</span>
-<span class="nc" id="L74">    }</span>
+<span class="nc" id="L100">        BoardSetupChoice dryRunChoice = options.existingBoardId()</span>
+<span class="nc" id="L101">                .map(ignored -&gt; BoardSetupChoice.EXISTING)</span>
+<span class="nc" id="L102">                .orElse(BoardSetupChoice.NEW);</span>
+<span class="nc" id="L103">        rejectNewBoardInProgress(options, dryRunChoice);</span>
+<span class="nc" id="L104">    }</span>
 
     private static void rejectNewBoardInProgress(LocalSetup.Options options, BoardSetupChoice choice) {
-<span class="nc bnc" id="L77" title="All 4 branches missed.">        if (choice == BoardSetupChoice.NEW &amp;&amp; !blank(options.inProgressState())) {</span>
-<span class="nc" id="L78">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L107" title="All 4 branches missed.">        if (choice == BoardSetupChoice.NEW &amp;&amp; !blank(options.inProgressState())) {</span>
+<span class="nc" id="L108">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_invalid_arguments&quot;,
                     &quot;--in-progress is only supported when connecting an existing Trello board.&quot;);
         }
-<span class="nc" id="L82">    }</span>
+<span class="nc" id="L112">    }</span>
 
-    static Optional&lt;Path&gt; preflightWorkflowPath(LocalSetup.Options options) {
-<span class="nc bnc" id="L85" title="All 2 branches missed.">        if (options.workflowPathExplicit()) {</span>
-<span class="nc" id="L86">            return Optional.of(options.workflowPath());</span>
+    /// The workflow path that setup will write, or empty while only Trello or a prompt can tell.
+    static Optional&lt;Path&gt; preflightWorkflowPath(LocalSetup.Options options, ConnectedBoardManifest manifest) {
+<span class="nc bnc" id="L116" title="All 2 branches missed.">        if (options.workflowPathExplicit()) {</span>
+<span class="nc" id="L117">            return Optional.of(options.workflowPath());</span>
         }
-<span class="nc bnc" id="L88" title="All 2 branches missed.">        if (options.existingBoardId().isPresent()) {</span>
-<span class="nc" id="L89">            return Optional.empty();</span>
+<span class="nc bnc" id="L119" title="All 2 branches missed.">        if (options.existingBoardId().isPresent()) {</span>
+<span class="nc" id="L120">            return options.existingBoardId()</span>
+<span class="nc" id="L121">                    .flatMap(manifest::selectBoardIfPresent)</span>
+<span class="nc" id="L122">                    .map(board -&gt; resolveWorkflowPath(</span>
+<span class="nc" id="L123">                            options, board.boardName(), manifest.withoutBoard(board.boardId()), Optional.of(board)));</span>
         }
-<span class="nc" id="L91">        return options.boardName()</span>
-<span class="nc" id="L92">                .map(name -&gt; resolveWorkflowPath(options, name))</span>
-<span class="nc bnc" id="L93" title="All 2 branches missed.">                .or(() -&gt; options.nonInteractive()</span>
-<span class="nc" id="L94">                        ? Optional.of(resolveWorkflowPath(options, DEFAULT_BOARD_NAME))</span>
-<span class="nc" id="L95">                        : Optional.empty());</span>
+<span class="nc" id="L125">        return options.boardName()</span>
+<span class="nc" id="L126">                .map(name -&gt; resolveWorkflowPath(options, name, manifest, Optional.empty()))</span>
+<span class="nc bnc" id="L127" title="All 2 branches missed.">                .or(() -&gt; options.nonInteractive()</span>
+<span class="nc" id="L128">                        ? Optional.of(resolveWorkflowPath(options, DEFAULT_BOARD_NAME, manifest, Optional.empty()))</span>
+<span class="nc" id="L129">                        : Optional.empty());</span>
     }
 
     private LocalSetup.SetupResult importExistingBoard(
@@ -103,58 +137,63 @@ final class TrelloBoardConnector {
             CredentialPersistence credentialPersistence,
             Terminal terminal)
             throws IOException {
-<span class="nc" id="L106">        String boardId = requestedBoardSelector(options, terminal);</span>
-<span class="nc" id="L107">        String selector = boardId;</span>
-<span class="nc" id="L108">        List&lt;ConnectedBoard&gt; connectedMatches = manifest.boards().stream()</span>
-<span class="nc" id="L109">                .filter(board -&gt; board.boardName().equalsIgnoreCase(selector))</span>
-<span class="nc" id="L110">                .toList();</span>
-<span class="nc bnc" id="L111" title="All 2 branches missed.">        if (connectedMatches.size() &gt; 1) {</span>
-<span class="nc" id="L112">            throw new TrelloBoardSetupException(</span>
+<span class="nc" id="L140">        String boardId = requestedBoardSelector(options, terminal);</span>
+<span class="nc" id="L141">        String selector = boardId;</span>
+<span class="nc" id="L142">        List&lt;ConnectedBoard&gt; connectedMatches = manifest.boards().stream()</span>
+<span class="nc" id="L143">                .filter(board -&gt; board.boardName().equalsIgnoreCase(selector))</span>
+<span class="nc" id="L144">                .toList();</span>
+<span class="nc bnc" id="L145" title="All 2 branches missed.">        if (connectedMatches.size() &gt; 1) {</span>
+<span class="nc" id="L146">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_worker_board_ambiguous&quot;,
                     &quot;Multiple connected boards match --board. Re-run with a board id or short link.&quot;);
         }
-<span class="nc" id="L116">        boardId =</span>
-<span class="nc" id="L117">                connectedMatches.stream().findAny().map(ConnectedBoard::boardId).orElse(selector);</span>
-<span class="nc" id="L118">        String parsedBoardId = TrelloBoardIds.parseImportBoardSelector(boardId);</span>
-<span class="nc" id="L119">        TrelloBoardSetup.BoardInfo boardInfo = boardSetup.getBoardInfo(</span>
-<span class="nc" id="L120">                new TrelloBoardSetup.BoardInfoRequest(options.endpoint(), credentials, parsedBoardId));</span>
-<span class="nc" id="L121">        List&lt;String&gt; openLists = boardSetup.getOpenBoardListNames(</span>
-<span class="nc" id="L122">                new TrelloBoardSetup.BoardInfoRequest(options.endpoint(), credentials, boardInfo.boardId()));</span>
-<span class="nc" id="L123">        Path workflowPath = resolveWorkflowPath(options, boardInfo.boardName());</span>
-<span class="nc" id="L124">        options = configureCodexModel(options, workflowPath, terminal);</span>
-<span class="nc" id="L125">        GitHubIntegration githubIntegration = githubIntegrationResolution.resolve();</span>
-<span class="nc" id="L126">        ExistingBoardLists configuredLists = existingBoardLists(options, terminal, openLists, githubIntegration);</span>
-<span class="nc" id="L127">        MaxAgentsSelection maxAgents = configureMaxAgents(options, workflowPath, terminal);</span>
-<span class="nc" id="L128">        credentialPersistence.persist();</span>
-<span class="nc" id="L129">        TrelloBoardSetup.ImportBoardResult result = boardSetup(options)</span>
-<span class="nc" id="L130">                .importExistingBoard(new TrelloBoardSetup.ImportBoardRequest(</span>
-<span class="nc" id="L131">                        options.endpoint(),</span>
+<span class="nc" id="L150">        boardId =</span>
+<span class="nc" id="L151">                connectedMatches.stream().findAny().map(ConnectedBoard::boardId).orElse(selector);</span>
+<span class="nc" id="L152">        String parsedBoardId = TrelloBoardIds.parseImportBoardSelector(boardId);</span>
+<span class="nc" id="L153">        TrelloBoardSetup.BoardInfo boardInfo = boardSetup.getBoardInfo(</span>
+<span class="nc" id="L154">                new TrelloBoardSetup.BoardInfoRequest(options.endpoint(), credentials, parsedBoardId));</span>
+<span class="nc" id="L155">        List&lt;String&gt; openLists = boardSetup.getOpenBoardListNames(</span>
+<span class="nc" id="L156">                new TrelloBoardSetup.BoardInfoRequest(options.endpoint(), credentials, boardInfo.boardId()));</span>
+<span class="nc" id="L157">        Path workflowPath = resolveWorkflowPath(</span>
+                options,
+<span class="nc" id="L159">                boardInfo.boardName(),</span>
+<span class="nc" id="L160">                manifest.withoutBoard(boardInfo.boardId()),</span>
+<span class="nc" id="L161">                manifest.selectBoardIdIfPresent(boardInfo.boardId()));</span>
+<span class="nc" id="L162">        options = configureCodexModel(options, workflowPath, terminal);</span>
+<span class="nc" id="L163">        GitHubIntegration githubIntegration = githubIntegrationResolution.resolve();</span>
+<span class="nc" id="L164">        ExistingBoardLists configuredLists = existingBoardLists(options, terminal, openLists, githubIntegration);</span>
+<span class="nc" id="L165">        MaxAgentsSelection maxAgents = configureMaxAgents(options, workflowPath, terminal);</span>
+<span class="nc" id="L166">        credentialPersistence.persist();</span>
+<span class="nc" id="L167">        TrelloBoardSetup.ImportBoardResult result = boardSetup(options)</span>
+<span class="nc" id="L168">                .withConnectedBoards(manifest, workflowPath, options.force())</span>
+<span class="nc" id="L169">                .importExistingBoard(new TrelloBoardSetup.ImportBoardRequest(</span>
+<span class="nc" id="L170">                        options.endpoint(),</span>
                         credentials,
-<span class="nc" id="L133">                        boardInfo.boardId(),</span>
-<span class="nc" id="L134">                        configuredLists.activeStates(),</span>
-<span class="nc" id="L135">                        configuredLists.terminalStates(),</span>
-<span class="nc" id="L136">                        configuredLists.inProgressState(),</span>
-<span class="nc" id="L137">                        configuredLists.detectInProgressState(),</span>
-<span class="nc" id="L138">                        configuredLists.blockedState(),</span>
+<span class="nc" id="L172">                        boardInfo.boardId(),</span>
+<span class="nc" id="L173">                        configuredLists.activeStates(),</span>
+<span class="nc" id="L174">                        configuredLists.terminalStates(),</span>
+<span class="nc" id="L175">                        configuredLists.inProgressState(),</span>
+<span class="nc" id="L176">                        configuredLists.detectInProgressState(),</span>
+<span class="nc" id="L177">                        configuredLists.blockedState(),</span>
                         workflowPath,
-<span class="nc" id="L140">                        options.workspaceRoot(),</span>
-<span class="nc" id="L141">                        localSetupImportServerPort(options, manifest, workflowPath),</span>
-<span class="nc" id="L142">                        maxAgents.value(),</span>
-<span class="nc" id="L143">                        options.force(),</span>
+<span class="nc" id="L179">                        options.workspaceRoot(),</span>
+<span class="nc" id="L180">                        localSetupImportServerPort(options, manifest, workflowPath),</span>
+<span class="nc" id="L181">                        maxAgents.value(),</span>
+<span class="nc" id="L182">                        options.force(),</span>
                         githubIntegration,
-<span class="nc" id="L145">                        configuredLists.createMissingGithubLists(),</span>
-<span class="nc" id="L146">                        options.envPath(),</span>
-<span class="nc" id="L147">                        maxAgents.preservedFromWorkflow(),</span>
-<span class="nc" id="L148">                        repositoryDefaults(workflowPath, options)));</span>
-<span class="nc" id="L149">        return LocalSetup.SetupResult.from(result, githubIntegration);</span>
+<span class="nc" id="L184">                        configuredLists.createMissingGithubLists(),</span>
+<span class="nc" id="L185">                        options.envPath(),</span>
+<span class="nc" id="L186">                        maxAgents.preservedFromWorkflow(),</span>
+<span class="nc" id="L187">                        repositoryDefaults(workflowPath, options)));</span>
+<span class="nc" id="L188">        return LocalSetup.SetupResult.from(result, githubIntegration);</span>
     }
 
     private static String requestedBoardSelector(LocalSetup.Options options, Terminal terminal) throws IOException {
-<span class="nc bnc" id="L153" title="All 2 branches missed.">        Optional&lt;String&gt; boardId = options.existingBoardId().filter(id -&gt; !blank(id));</span>
-<span class="nc bnc" id="L154" title="All 2 branches missed.">        if (boardId.isEmpty()) {</span>
-<span class="nc" id="L155">            return terminal.readLine(&quot;Trello board URL, shortlink, or id: &quot;);</span>
+<span class="nc bnc" id="L192" title="All 2 branches missed.">        Optional&lt;String&gt; boardId = options.existingBoardId().filter(id -&gt; !blank(id));</span>
+<span class="nc bnc" id="L193" title="All 2 branches missed.">        if (boardId.isEmpty()) {</span>
+<span class="nc" id="L194">            return terminal.readLine(&quot;Trello board URL, shortlink, or id: &quot;);</span>
         }
-<span class="nc" id="L157">        return boardId.get();</span>
+<span class="nc" id="L196">        return boardId.get();</span>
     }
 
     private LocalSetup.SetupResult createRecommendedBoard(
@@ -165,146 +204,147 @@ final class TrelloBoardConnector {
             CredentialPersistence credentialPersistence,
             Terminal terminal)
             throws IOException {
-<span class="nc bnc" id="L168" title="All 2 branches missed.">        Optional&lt;String&gt; configuredBoardName = options.boardName().filter(name -&gt; !blank(name));</span>
-<span class="nc bnc" id="L169" title="All 4 branches missed.">        if (configuredBoardName.isEmpty() &amp;&amp; !options.nonInteractive()) {</span>
-<span class="nc" id="L170">            String answer = terminal.readLine(&quot;Board name [\&quot;&quot; + DEFAULT_BOARD_NAME + &quot;\&quot;]: &quot;);</span>
-<span class="nc bnc" id="L171" title="All 2 branches missed.">            configuredBoardName = Optional.ofNullable(answer).filter(name -&gt; !blank(name));</span>
+<span class="nc bnc" id="L207" title="All 2 branches missed.">        Optional&lt;String&gt; configuredBoardName = options.boardName().filter(name -&gt; !blank(name));</span>
+<span class="nc bnc" id="L208" title="All 4 branches missed.">        if (configuredBoardName.isEmpty() &amp;&amp; !options.nonInteractive()) {</span>
+<span class="nc" id="L209">            String answer = terminal.readLine(&quot;Board name [\&quot;&quot; + DEFAULT_BOARD_NAME + &quot;\&quot;]: &quot;);</span>
+<span class="nc bnc" id="L210" title="All 2 branches missed.">            configuredBoardName = Optional.ofNullable(answer).filter(name -&gt; !blank(name));</span>
         }
-<span class="nc" id="L173">        String boardName = configuredBoardName.orElse(DEFAULT_BOARD_NAME);</span>
-<span class="nc" id="L174">        List&lt;TrelloBoardSetup.WorkspaceInfo&gt; workspaces =</span>
-<span class="nc" id="L175">                boardSetup.listWorkspaces(new TrelloBoardSetup.WorkspaceListRequest(options.endpoint(), credentials));</span>
-<span class="nc" id="L176">        String workspaceId = workspaceId(options, workspaces, terminal);</span>
-<span class="nc" id="L177">        Path workflowPath = resolveWorkflowPath(options, boardName);</span>
-<span class="nc" id="L178">        options = configureCodexModel(options, workflowPath, terminal);</span>
-<span class="nc" id="L179">        GitHubIntegration githubIntegration = githubIntegrationResolution.resolve();</span>
-<span class="nc" id="L180">        MaxAgentsSelection maxAgents = configureMaxAgents(options, workflowPath, terminal);</span>
-<span class="nc" id="L181">        credentialPersistence.persist();</span>
-<span class="nc" id="L182">        return LocalSetup.SetupResult.from(</span>
-<span class="nc" id="L183">                boardSetup(options)</span>
-<span class="nc" id="L184">                        .createRecommendedBoard(new TrelloBoardSetup.NewBoardRequest(</span>
-<span class="nc" id="L185">                                options.endpoint(),</span>
+<span class="nc" id="L212">        String boardName = configuredBoardName.orElse(DEFAULT_BOARD_NAME);</span>
+<span class="nc" id="L213">        List&lt;TrelloBoardSetup.WorkspaceInfo&gt; workspaces =</span>
+<span class="nc" id="L214">                boardSetup.listWorkspaces(new TrelloBoardSetup.WorkspaceListRequest(options.endpoint(), credentials));</span>
+<span class="nc" id="L215">        String workspaceId = workspaceId(options, workspaces, terminal);</span>
+<span class="nc" id="L216">        Path workflowPath = resolveWorkflowPath(options, boardName, manifest, Optional.empty());</span>
+<span class="nc" id="L217">        options = configureCodexModel(options, workflowPath, terminal);</span>
+<span class="nc" id="L218">        GitHubIntegration githubIntegration = githubIntegrationResolution.resolve();</span>
+<span class="nc" id="L219">        MaxAgentsSelection maxAgents = configureMaxAgents(options, workflowPath, terminal);</span>
+<span class="nc" id="L220">        credentialPersistence.persist();</span>
+<span class="nc" id="L221">        return LocalSetup.SetupResult.from(</span>
+<span class="nc" id="L222">                boardSetup(options)</span>
+<span class="nc" id="L223">                        .withConnectedBoards(manifest, workflowPath, options.force())</span>
+<span class="nc" id="L224">                        .createRecommendedBoard(new TrelloBoardSetup.NewBoardRequest(</span>
+<span class="nc" id="L225">                                options.endpoint(),</span>
                                 credentials,
                                 boardName,
                                 workspaceId,
                                 workflowPath,
-<span class="nc" id="L190">                                options.workspaceRoot(),</span>
-<span class="nc" id="L191">                                localSetupServerPort(options, manifest, workflowPath),</span>
-<span class="nc" id="L192">                                maxAgents.value(),</span>
-<span class="nc" id="L193">                                options.force(),</span>
-<span class="nc bnc" id="L194" title="All 2 branches missed.">                                !options.workflowPathExplicit(),</span>
+<span class="nc" id="L230">                                options.workspaceRoot(),</span>
+<span class="nc" id="L231">                                localSetupServerPort(options, manifest, workflowPath),</span>
+<span class="nc" id="L232">                                maxAgents.value(),</span>
+<span class="nc" id="L233">                                options.force(),</span>
+<span class="nc bnc" id="L234" title="All 2 branches missed.">                                !options.workflowPathExplicit(),</span>
                                 githubIntegration,
-<span class="nc" id="L196">                                options.envPath(),</span>
-<span class="nc" id="L197">                                options.detectInProgressState(),</span>
-<span class="nc" id="L198">                                maxAgents.preservedFromWorkflow(),</span>
-<span class="nc" id="L199">                                repositoryDefaults(workflowPath, options))),</span>
+<span class="nc" id="L236">                                options.envPath(),</span>
+<span class="nc" id="L237">                                options.detectInProgressState(),</span>
+<span class="nc" id="L238">                                maxAgents.preservedFromWorkflow(),</span>
+<span class="nc" id="L239">                                repositoryDefaults(workflowPath, options))),</span>
                 githubIntegration);
     }
 
     private TrelloBoardSetup.RepositoryDefaults repositoryDefaults(Path workflowPath, LocalSetup.Options options) {
-<span class="nc" id="L204">        return workflowConfig</span>
-<span class="nc" id="L205">                .repositoryDefaults(workflowPath)</span>
-<span class="nc" id="L206">                .withExplicitDefaultUrl(options.repositoryUrl())</span>
-<span class="nc" id="L207">                .withExplicitCodexReviewer(options.codexReviewer());</span>
+<span class="nc" id="L244">        return workflowConfig</span>
+<span class="nc" id="L245">                .repositoryDefaults(workflowPath)</span>
+<span class="nc" id="L246">                .withExplicitDefaultUrl(options.repositoryUrl())</span>
+<span class="nc" id="L247">                .withExplicitCodexReviewer(options.codexReviewer());</span>
     }
 
     private LocalSetup.Options configureCodexModel(LocalSetup.Options options, Path workflowPath, Terminal terminal)
             throws IOException {
-<span class="nc" id="L212">        CodexModelSelectionDefaults catalog =</span>
-<span class="nc" id="L213">                options.codexModelCatalog().orElseGet(boardSetup::resolvedCodexModelSelectionDefaults);</span>
-<span class="nc" id="L214">        CodexModelSelectionFlow.Selection selected = codexModelSelectionFlow.resolve(</span>
-<span class="nc" id="L215">                options, boardSetup.codexModelSelectionDefaultsForWorkflow(workflowPath, catalog), terminal);</span>
-<span class="nc" id="L216">        return options.withCodexModelCatalog(catalog).withCodexModelSelection(selected);</span>
+<span class="nc" id="L252">        CodexModelSelectionDefaults catalog =</span>
+<span class="nc" id="L253">                options.codexModelCatalog().orElseGet(boardSetup::resolvedCodexModelSelectionDefaults);</span>
+<span class="nc" id="L254">        CodexModelSelectionFlow.Selection selected = codexModelSelectionFlow.resolve(</span>
+<span class="nc" id="L255">                options, boardSetup.codexModelSelectionDefaultsForWorkflow(workflowPath, catalog), terminal);</span>
+<span class="nc" id="L256">        return options.withCodexModelCatalog(catalog).withCodexModelSelection(selected);</span>
     }
 
     private TrelloBoardSetup boardSetup(LocalSetup.Options options) {
-<span class="nc" id="L220">        return options.codexModelDefaults()</span>
-<span class="nc bnc" id="L221" title="All 2 branches missed.">                .map(defaults -&gt; options.hasExplicitCodexModelRequest()</span>
-<span class="nc" id="L222">                        ? boardSetup.withCodexModelOverrides(</span>
-<span class="nc" id="L223">                                defaults, options.codexModel(), options.codexReasoningEffort())</span>
-<span class="nc" id="L224">                        : boardSetup.withCodexModelDefaults(defaults))</span>
-<span class="nc" id="L225">                .orElse(boardSetup);</span>
+<span class="nc" id="L260">        return options.codexModelDefaults()</span>
+<span class="nc bnc" id="L261" title="All 2 branches missed.">                .map(defaults -&gt; options.hasExplicitCodexModelRequest()</span>
+<span class="nc" id="L262">                        ? boardSetup.withCodexModelOverrides(</span>
+<span class="nc" id="L263">                                defaults, options.codexModel(), options.codexReasoningEffort())</span>
+<span class="nc" id="L264">                        : boardSetup.withCodexModelDefaults(defaults))</span>
+<span class="nc" id="L265">                .orElse(boardSetup);</span>
     }
 
     private MaxAgentsSelection configureMaxAgents(LocalSetup.Options options, Path workflowPath, Terminal terminal)
             throws IOException {
-<span class="nc bnc" id="L230" title="All 2 branches missed.">        if (options.maxAgentsExplicit()) {</span>
-<span class="nc" id="L231">            return new MaxAgentsSelection(options.maxAgents(), false);</span>
+<span class="nc bnc" id="L270" title="All 2 branches missed.">        if (options.maxAgentsExplicit()) {</span>
+<span class="nc" id="L271">            return new MaxAgentsSelection(options.maxAgents(), false);</span>
         }
-<span class="nc" id="L233">        MaxAgentsSelection currentMaxAgents = workflowConfig</span>
-<span class="nc" id="L234">                .maxAgents(workflowPath)</span>
-<span class="nc" id="L235">                .map(maxAgents -&gt; new MaxAgentsSelection(maxAgents, true))</span>
-<span class="nc" id="L236">                .orElseGet(() -&gt; new MaxAgentsSelection(TrelloBoardSetup.DEFAULT_MAX_CONCURRENT_AGENTS, false));</span>
-<span class="nc" id="L237">        int defaultMaxAgents = currentMaxAgents.value();</span>
-<span class="nc bnc" id="L238" title="All 2 branches missed.">        if (options.nonInteractive()) {</span>
-<span class="nc" id="L239">            return currentMaxAgents;</span>
+<span class="nc" id="L273">        MaxAgentsSelection currentMaxAgents = workflowConfig</span>
+<span class="nc" id="L274">                .maxAgents(workflowPath)</span>
+<span class="nc" id="L275">                .map(maxAgents -&gt; new MaxAgentsSelection(maxAgents, true))</span>
+<span class="nc" id="L276">                .orElseGet(() -&gt; new MaxAgentsSelection(TrelloBoardSetup.DEFAULT_MAX_CONCURRENT_AGENTS, false));</span>
+<span class="nc" id="L277">        int defaultMaxAgents = currentMaxAgents.value();</span>
+<span class="nc bnc" id="L278" title="All 2 branches missed.">        if (options.nonInteractive()) {</span>
+<span class="nc" id="L279">            return currentMaxAgents;</span>
         }
 
-<span class="nc" id="L242">        terminal.info(&quot;&quot;);</span>
-<span class="nc" id="L243">        terminal.info(&quot;Per-board concurrency&quot;);</span>
-<span class="nc bnc" id="L244" title="All 2 branches missed.">        terminal.info(&quot;Current value for this board: &quot; + defaultMaxAgents + &quot; card&quot; + (defaultMaxAgents == 1 ? &quot;&quot; : &quot;s&quot;)</span>
+<span class="nc" id="L282">        terminal.info(&quot;&quot;);</span>
+<span class="nc" id="L283">        terminal.info(&quot;Per-board concurrency&quot;);</span>
+<span class="nc bnc" id="L284" title="All 2 branches missed.">        terminal.info(&quot;Current value for this board: &quot; + defaultMaxAgents + &quot; card&quot; + (defaultMaxAgents == 1 ? &quot;&quot; : &quot;s&quot;)</span>
                 + &quot; processed concurrently.&quot;);
-<span class="nc" id="L246">        terminal.info(</span>
+<span class="nc" id="L286">        terminal.info(</span>
                 &quot;Higher values run multiple Codex agents for this board at once, including their builds, tests, package installs, and network calls.&quot;);
-<span class="nc" id="L248">        terminal.info(</span>
+<span class="nc" id="L288">        terminal.info(</span>
                 &quot;Only raise this when the machine and repository can handle parallel runs from separate workspaces.&quot;);
-<span class="nc" id="L250">        terminal.info(</span>
+<span class="nc" id="L290">        terminal.info(</span>
                 &quot;If Trello cards depend on each other, add prerequisite checklist items before moving them into Ready for Codex.&quot;);
-<span class="nc" id="L252">        terminal.info(&quot;If you are unsure, press Enter to keep the current value.&quot;);</span>
-<span class="nc" id="L253">        return new MaxAgentsSelection(</span>
-<span class="nc" id="L254">                promptedMaxAgents(terminal, currentMaxAgents), currentMaxAgents.preservedFromWorkflow());</span>
+<span class="nc" id="L292">        terminal.info(&quot;If you are unsure, press Enter to keep the current value.&quot;);</span>
+<span class="nc" id="L293">        return new MaxAgentsSelection(</span>
+<span class="nc" id="L294">                promptedMaxAgents(terminal, currentMaxAgents), currentMaxAgents.preservedFromWorkflow());</span>
     }
 
     private static int promptedMaxAgents(Terminal terminal, MaxAgentsSelection currentMaxAgents) throws IOException {
-<span class="nc" id="L258">        String answer = terminal.readLine(</span>
-<span class="nc" id="L259">                &quot;Maximum cards processed concurrently for this board [&quot; + currentMaxAgents.value() + &quot;]: &quot;);</span>
-<span class="nc bnc" id="L260" title="All 4 branches missed.">        if (answer == null || answer.isBlank()) {</span>
-<span class="nc" id="L261">            return currentMaxAgents.value();</span>
+<span class="nc" id="L298">        String answer = terminal.readLine(</span>
+<span class="nc" id="L299">                &quot;Maximum cards processed concurrently for this board [&quot; + currentMaxAgents.value() + &quot;]: &quot;);</span>
+<span class="nc bnc" id="L300" title="All 4 branches missed.">        if (answer == null || answer.isBlank()) {</span>
+<span class="nc" id="L301">            return currentMaxAgents.value();</span>
         }
-<span class="nc" id="L263">        return PromptSupport.parseBoundedChoice(answer, TrelloBoardSetup.MAX_SETUP_CONCURRENT_AGENTS);</span>
+<span class="nc" id="L303">        return PromptSupport.parseBoundedChoice(answer, TrelloBoardSetup.MAX_SETUP_CONCURRENT_AGENTS);</span>
     }
 
-<span class="nc" id="L266">    private record MaxAgentsSelection(int value, boolean preservedFromWorkflow) {}</span>
+<span class="nc" id="L306">    private record MaxAgentsSelection(int value, boolean preservedFromWorkflow) {}</span>
 
     private static String workspaceId(
             LocalSetup.Options options, List&lt;TrelloBoardSetup.WorkspaceInfo&gt; workspaces, Terminal terminal)
             throws IOException {
-<span class="nc" id="L271">        Optional&lt;String&gt; configuredWorkspaceId = options.workspaceId();</span>
-<span class="nc bnc" id="L272" title="All 2 branches missed.">        if (configuredWorkspaceId.isEmpty()) {</span>
-<span class="nc" id="L273">            return chooseWorkspaceId(workspaces, terminal, options.nonInteractive());</span>
+<span class="nc" id="L311">        Optional&lt;String&gt; configuredWorkspaceId = options.workspaceId();</span>
+<span class="nc bnc" id="L312" title="All 2 branches missed.">        if (configuredWorkspaceId.isEmpty()) {</span>
+<span class="nc" id="L313">            return chooseWorkspaceId(workspaces, terminal, options.nonInteractive());</span>
         }
-<span class="nc" id="L275">        return configuredWorkspaceId.get();</span>
+<span class="nc" id="L315">        return configuredWorkspaceId.get();</span>
     }
 
     private static String chooseWorkspaceId(
             List&lt;TrelloBoardSetup.WorkspaceInfo&gt; workspaces, Terminal terminal, boolean nonInteractive)
             throws IOException {
-<span class="nc bnc" id="L281" title="All 2 branches missed.">        if (workspaces.size() == 1) {</span>
-<span class="nc" id="L282">            terminal.info(&quot;  OK  Trello Workspace: &quot;</span>
-<span class="nc" id="L283">                    + DisplayNames.quotedName(workspaces.getFirst().displayName()));</span>
-<span class="nc" id="L284">            return workspaces.getFirst().id();</span>
+<span class="nc bnc" id="L321" title="All 2 branches missed.">        if (workspaces.size() == 1) {</span>
+<span class="nc" id="L322">            terminal.info(&quot;  OK  Trello Workspace: &quot;</span>
+<span class="nc" id="L323">                    + DisplayNames.quotedName(workspaces.getFirst().displayName()));</span>
+<span class="nc" id="L324">            return workspaces.getFirst().id();</span>
         }
-<span class="nc bnc" id="L286" title="All 2 branches missed.">        if (workspaces.isEmpty()) {</span>
-<span class="nc" id="L287">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L326" title="All 2 branches missed.">        if (workspaces.isEmpty()) {</span>
+<span class="nc" id="L327">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_workspace_required&quot;,
                     &quot;No Trello Workspace was found for this token. Create a Workspace in Trello, then rerun setup-local.&quot;);
         }
-<span class="nc" id="L291">        terminal.info(&quot;&quot;);</span>
-<span class="nc" id="L292">        terminal.info(&quot;Choose Trello Workspace:&quot;);</span>
-<span class="nc bnc" id="L293" title="All 2 branches missed.">        for (int i = 0; i &lt; workspaces.size(); i++) {</span>
-<span class="nc" id="L294">            terminal.info(&quot;  &quot; + (i + 1) + &quot;. &quot;</span>
-<span class="nc" id="L295">                    + DisplayNames.quotedName(workspaces.get(i).displayName()));</span>
+<span class="nc" id="L331">        terminal.info(&quot;&quot;);</span>
+<span class="nc" id="L332">        terminal.info(&quot;Choose Trello Workspace:&quot;);</span>
+<span class="nc bnc" id="L333" title="All 2 branches missed.">        for (int i = 0; i &lt; workspaces.size(); i++) {</span>
+<span class="nc" id="L334">            terminal.info(&quot;  &quot; + (i + 1) + &quot;. &quot;</span>
+<span class="nc" id="L335">                    + DisplayNames.quotedName(workspaces.get(i).displayName()));</span>
         }
-<span class="nc bnc" id="L297" title="All 2 branches missed.">        if (nonInteractive) {</span>
-<span class="nc" id="L298">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L337" title="All 2 branches missed.">        if (nonInteractive) {</span>
+<span class="nc" id="L338">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_workspace_id_required&quot;,
                     &quot;This token can access multiple Trello Workspaces. Re-run with --workspace-id.&quot;);
         }
-<span class="nc" id="L302">        int selected = PromptSupport.requiredChoice(</span>
-<span class="nc" id="L303">                terminal.readLine(&quot;Workspace: &quot;),</span>
-<span class="nc" id="L304">                workspaces.size(),</span>
+<span class="nc" id="L342">        int selected = PromptSupport.requiredChoice(</span>
+<span class="nc" id="L343">                terminal.readLine(&quot;Workspace: &quot;),</span>
+<span class="nc" id="L344">                workspaces.size(),</span>
                 &quot;setup_workspace_id_required&quot;,
                 &quot;Workspace selection is required.&quot;);
-<span class="nc" id="L307">        return workspaces.get(selected - 1).id();</span>
+<span class="nc" id="L347">        return workspaces.get(selected - 1).id();</span>
     }
 
     private static ExistingBoardLists existingBoardLists(
@@ -313,54 +353,54 @@ final class TrelloBoardConnector {
             List&lt;String&gt; openListNames,
             GitHubIntegration githubIntegration)
             throws IOException {
-<span class="nc bnc" id="L316" title="All 2 branches missed.">        List&lt;String&gt; activeStates = options.activeStates().isEmpty()</span>
-<span class="nc" id="L317">                ? detectedList(openListNames, TrelloBoardSetup.RECOMMENDED_ACTIVE_STATE)</span>
-<span class="nc" id="L318">                        .map(List::of)</span>
-<span class="nc" id="L319">                        .orElseGet(List::of)</span>
-<span class="nc" id="L320">                : options.activeStates();</span>
-<span class="nc bnc" id="L321" title="All 2 branches missed.">        List&lt;String&gt; terminalStates = options.terminalStates().isEmpty()</span>
-<span class="nc" id="L322">                ? detectedList(openListNames, &quot;Done&quot;).map(List::of).orElseGet(List::of)</span>
-<span class="nc" id="L323">                : options.terminalStates();</span>
-<span class="nc bnc" id="L324" title="All 2 branches missed.">        String inProgressState = options.detectInProgressState()</span>
-<span class="nc" id="L325">                ? detectedList(openListNames, TrelloBoardSetup.RECOMMENDED_IN_PROGRESS_STATE)</span>
-<span class="nc" id="L326">                        .orElse(null)</span>
-<span class="nc" id="L327">                : options.inProgressState();</span>
-<span class="nc" id="L328">        boolean detectInProgressState = false;</span>
-<span class="nc bnc" id="L329" title="All 2 branches missed.">        String blockedState = blank(options.blockedState())</span>
-<span class="nc" id="L330">                ? detectedList(openListNames, TrelloBoardSetup.RECOMMENDED_BLOCKED_STATE)</span>
-<span class="nc" id="L331">                        .orElse(null)</span>
-<span class="nc" id="L332">                : options.blockedState();</span>
-<span class="nc" id="L333">        boolean createMissingGithubLists = githubIntegration.enabled();</span>
-<span class="nc bnc" id="L334" title="All 2 branches missed.">        if (!options.nonInteractive()) {</span>
-<span class="nc" id="L335">            terminal.info(&quot;&quot;);</span>
-<span class="nc" id="L336">            terminal.info(&quot;Existing board lists&quot;);</span>
-<span class="nc" id="L337">            terminal.info(&quot;Open lists: &quot; + DisplayNames.quotedList(openListNames));</span>
-<span class="nc bnc" id="L338" title="All 2 branches missed.">            if (activeStates.isEmpty()) {</span>
-<span class="nc" id="L339">                activeStates = promptCommaSeparatedListNames(terminal, &quot;Queued-work list names, comma-separated: &quot;);</span>
+<span class="nc bnc" id="L356" title="All 2 branches missed.">        List&lt;String&gt; activeStates = options.activeStates().isEmpty()</span>
+<span class="nc" id="L357">                ? detectedList(openListNames, TrelloBoardSetup.RECOMMENDED_ACTIVE_STATE)</span>
+<span class="nc" id="L358">                        .map(List::of)</span>
+<span class="nc" id="L359">                        .orElseGet(List::of)</span>
+<span class="nc" id="L360">                : options.activeStates();</span>
+<span class="nc bnc" id="L361" title="All 2 branches missed.">        List&lt;String&gt; terminalStates = options.terminalStates().isEmpty()</span>
+<span class="nc" id="L362">                ? detectedList(openListNames, &quot;Done&quot;).map(List::of).orElseGet(List::of)</span>
+<span class="nc" id="L363">                : options.terminalStates();</span>
+<span class="nc bnc" id="L364" title="All 2 branches missed.">        String inProgressState = options.detectInProgressState()</span>
+<span class="nc" id="L365">                ? detectedList(openListNames, TrelloBoardSetup.RECOMMENDED_IN_PROGRESS_STATE)</span>
+<span class="nc" id="L366">                        .orElse(null)</span>
+<span class="nc" id="L367">                : options.inProgressState();</span>
+<span class="nc" id="L368">        boolean detectInProgressState = false;</span>
+<span class="nc bnc" id="L369" title="All 2 branches missed.">        String blockedState = blank(options.blockedState())</span>
+<span class="nc" id="L370">                ? detectedList(openListNames, TrelloBoardSetup.RECOMMENDED_BLOCKED_STATE)</span>
+<span class="nc" id="L371">                        .orElse(null)</span>
+<span class="nc" id="L372">                : options.blockedState();</span>
+<span class="nc" id="L373">        boolean createMissingGithubLists = githubIntegration.enabled();</span>
+<span class="nc bnc" id="L374" title="All 2 branches missed.">        if (!options.nonInteractive()) {</span>
+<span class="nc" id="L375">            terminal.info(&quot;&quot;);</span>
+<span class="nc" id="L376">            terminal.info(&quot;Existing board lists&quot;);</span>
+<span class="nc" id="L377">            terminal.info(&quot;Open lists: &quot; + DisplayNames.quotedList(openListNames));</span>
+<span class="nc bnc" id="L378" title="All 2 branches missed.">            if (activeStates.isEmpty()) {</span>
+<span class="nc" id="L379">                activeStates = promptCommaSeparatedListNames(terminal, &quot;Queued-work list names, comma-separated: &quot;);</span>
             }
-<span class="nc bnc" id="L341" title="All 2 branches missed.">            if (terminalStates.isEmpty()) {</span>
-<span class="nc" id="L342">                terminalStates = promptCommaSeparatedListNames(terminal, &quot;Done list names, comma-separated: &quot;);</span>
+<span class="nc bnc" id="L381" title="All 2 branches missed.">            if (terminalStates.isEmpty()) {</span>
+<span class="nc" id="L382">                terminalStates = promptCommaSeparatedListNames(terminal, &quot;Done list names, comma-separated: &quot;);</span>
             }
-<span class="nc bnc" id="L344" title="All 2 branches missed.">            if (options.detectInProgressState()) {</span>
-<span class="nc" id="L345">                inProgressState = promptOptionalList(terminal, &quot;In-progress list name&quot;, inProgressState, null);</span>
+<span class="nc bnc" id="L384" title="All 2 branches missed.">            if (options.detectInProgressState()) {</span>
+<span class="nc" id="L385">                inProgressState = promptOptionalList(terminal, &quot;In-progress list name&quot;, inProgressState, null);</span>
             }
-<span class="nc bnc" id="L347" title="All 2 branches missed.">            if (blank(options.blockedState())) {</span>
-<span class="nc" id="L348">                blockedState = promptOptionalList(terminal, &quot;Blocked list name&quot;, blockedState, &quot;-&quot;);</span>
+<span class="nc bnc" id="L387" title="All 2 branches missed.">            if (blank(options.blockedState())) {</span>
+<span class="nc" id="L388">                blockedState = promptOptionalList(terminal, &quot;Blocked list name&quot;, blockedState, &quot;-&quot;);</span>
             }
-<span class="nc bnc" id="L350" title="All 2 branches missed.">            if (githubIntegration.enabled()</span>
-<span class="nc" id="L351">                    &amp;&amp; openListNames.stream()</span>
-<span class="nc bnc" id="L352" title="All 2 branches missed.">                            .noneMatch(name -&gt; name.equalsIgnoreCase(TrelloBoardSetup.RECOMMENDED_MERGING_STATE))) {</span>
-<span class="nc" id="L353">                terminal.info(</span>
+<span class="nc bnc" id="L390" title="All 2 branches missed.">            if (githubIntegration.enabled()</span>
+<span class="nc" id="L391">                    &amp;&amp; openListNames.stream()</span>
+<span class="nc bnc" id="L392" title="All 2 branches missed.">                            .noneMatch(name -&gt; name.equalsIgnoreCase(TrelloBoardSetup.RECOMMENDED_MERGING_STATE))) {</span>
+<span class="nc" id="L393">                terminal.info(</span>
                         &quot;GitHub mode will create this missing list: &quot; + TrelloBoardSetup.RECOMMENDED_MERGING_STATE);
-<span class="nc" id="L355">                createMissingGithubLists = PromptSupport.yesDefaultTrue(terminal, &quot;Create missing GitHub list? [Y/n] &quot;);</span>
-<span class="nc bnc" id="L356" title="All 2 branches missed.">                if (!createMissingGithubLists) {</span>
-<span class="nc" id="L357">                    throw new TrelloBoardSetupException(</span>
+<span class="nc" id="L395">                createMissingGithubLists = PromptSupport.yesDefaultTrue(terminal, &quot;Create missing GitHub list? [Y/n] &quot;);</span>
+<span class="nc bnc" id="L396" title="All 2 branches missed.">                if (!createMissingGithubLists) {</span>
+<span class="nc" id="L397">                    throw new TrelloBoardSetupException(</span>
                             &quot;setup_github_import_list_declined&quot;,
                             &quot;GitHub workflow import needs a Merging list for merge approval.&quot;);
                 }
             }
         }
-<span class="nc" id="L363">        return new ExistingBoardLists(</span>
+<span class="nc" id="L403">        return new ExistingBoardLists(</span>
                 activeStates,
                 terminalStates,
                 inProgressState,
@@ -370,67 +410,65 @@ final class TrelloBoardConnector {
     }
 
     private static Optional&lt;String&gt; detectedList(List&lt;String&gt; openListNames, String expectedName) {
-<span class="nc" id="L373">        return openListNames.stream()</span>
-<span class="nc" id="L374">                .filter(name -&gt; name.equalsIgnoreCase(expectedName))</span>
-<span class="nc" id="L375">                .findAny();</span>
+<span class="nc" id="L413">        return openListNames.stream()</span>
+<span class="nc" id="L414">                .filter(name -&gt; name.equalsIgnoreCase(expectedName))</span>
+<span class="nc" id="L415">                .findAny();</span>
     }
 
     private static List&lt;String&gt; promptCommaSeparatedListNames(Terminal terminal, String prompt) throws IOException {
-<span class="nc" id="L379">        return javaTrimmedNonEmptyFields(terminal.readLine(prompt));</span>
+<span class="nc" id="L419">        return javaTrimmedNonEmptyFields(terminal.readLine(prompt));</span>
     }
 
     private static String promptOptionalList(Terminal terminal, String label, String detected, String disabledValue)
             throws IOException {
-<span class="nc bnc" id="L384" title="All 2 branches missed.">        String suffix = blank(detected) ? &quot;[enter - for none]: &quot; : &quot;[&quot; + detected + &quot;, enter - for none]: &quot;;</span>
-<span class="nc" id="L385">        String answer = terminal.readLine(label + &quot; &quot; + suffix);</span>
-<span class="nc bnc" id="L386" title="All 2 branches missed.">        if (&quot;-&quot;.equals(answer)) {</span>
-<span class="nc" id="L387">            return disabledValue;</span>
+<span class="nc bnc" id="L424" title="All 2 branches missed.">        String suffix = blank(detected) ? &quot;[enter - for none]: &quot; : &quot;[&quot; + detected + &quot;, enter - for none]: &quot;;</span>
+<span class="nc" id="L425">        String answer = terminal.readLine(label + &quot; &quot; + suffix);</span>
+<span class="nc bnc" id="L426" title="All 2 branches missed.">        if (&quot;-&quot;.equals(answer)) {</span>
+<span class="nc" id="L427">            return disabledValue;</span>
         }
-<span class="nc bnc" id="L389" title="All 2 branches missed.">        return blank(answer) ? detected : answer;</span>
+<span class="nc bnc" id="L429" title="All 2 branches missed.">        return blank(answer) ? detected : answer;</span>
     }
 
     private static BoardSetupChoice boardSetupChoice(LocalSetup.Options options, Terminal terminal) throws IOException {
-<span class="nc bnc" id="L393" title="All 2 branches missed.">        if (options.existingBoardId().isPresent()) {</span>
-<span class="nc" id="L394">            return BoardSetupChoice.EXISTING;</span>
+<span class="nc bnc" id="L433" title="All 2 branches missed.">        if (options.existingBoardId().isPresent()) {</span>
+<span class="nc" id="L434">            return BoardSetupChoice.EXISTING;</span>
         }
-<span class="nc bnc" id="L396" title="All 2 branches missed.">        if (options.boardName().isPresent()) {</span>
-<span class="nc" id="L397">            return BoardSetupChoice.NEW;</span>
+<span class="nc bnc" id="L436" title="All 2 branches missed.">        if (options.boardName().isPresent()) {</span>
+<span class="nc" id="L437">            return BoardSetupChoice.NEW;</span>
         }
-<span class="nc bnc" id="L399" title="All 2 branches missed.">        if (options.nonInteractive()) {</span>
-<span class="nc" id="L400">            return BoardSetupChoice.NEW;</span>
+<span class="nc bnc" id="L439" title="All 2 branches missed.">        if (options.nonInteractive()) {</span>
+<span class="nc" id="L440">            return BoardSetupChoice.NEW;</span>
         }
-<span class="nc" id="L402">        terminal.info(&quot;&quot;);</span>
-<span class="nc" id="L403">        terminal.info(&quot;Trello board&quot;);</span>
-<span class="nc" id="L404">        terminal.info(&quot;&quot;);</span>
-<span class="nc" id="L405">        terminal.info(&quot;Choose board setup:&quot;);</span>
-<span class="nc" id="L406">        terminal.info(&quot;  1. Create a new Trello board with recommended lists&quot;);</span>
-<span class="nc" id="L407">        terminal.info(&quot;  2. Use an existing Trello board&quot;);</span>
-<span class="nc" id="L408">        terminal.info(&quot;&quot;);</span>
-<span class="nc bnc" id="L409" title="All 2 branches missed.">        return PromptSupport.choice(terminal.readLine(&quot;Board setup [1]: &quot;), 1, 2) == 2</span>
-<span class="nc" id="L410">                ? BoardSetupChoice.EXISTING</span>
-<span class="nc" id="L411">                : BoardSetupChoice.NEW;</span>
+<span class="nc" id="L442">        terminal.info(&quot;&quot;);</span>
+<span class="nc" id="L443">        terminal.info(&quot;Trello board&quot;);</span>
+<span class="nc" id="L444">        terminal.info(&quot;&quot;);</span>
+<span class="nc" id="L445">        terminal.info(&quot;Choose board setup:&quot;);</span>
+<span class="nc" id="L446">        terminal.info(&quot;  1. Create a new Trello board with recommended lists&quot;);</span>
+<span class="nc" id="L447">        terminal.info(&quot;  2. Use an existing Trello board&quot;);</span>
+<span class="nc" id="L448">        terminal.info(&quot;&quot;);</span>
+<span class="nc bnc" id="L449" title="All 2 branches missed.">        return PromptSupport.choice(terminal.readLine(&quot;Board setup [1]: &quot;), 1, 2) == 2</span>
+<span class="nc" id="L450">                ? BoardSetupChoice.EXISTING</span>
+<span class="nc" id="L451">                : BoardSetupChoice.NEW;</span>
     }
 
-    static Path resolveWorkflowPath(LocalSetup.Options options, String boardName) {
-<span class="nc bnc" id="L415" title="All 2 branches missed.">        if (options.workflowPathExplicit()) {</span>
-<span class="nc" id="L416">            return options.workflowPath();</span>
+    /// A connected board keeps its own path, unless that would overwrite its file without `--force`.
+    /// `--force` also permits overwriting the file with the board's unnumbered name, but never one that
+    /// belongs to another connected board.
+    private static Path resolveWorkflowPath(
+            LocalSetup.Options options,
+            String boardName,
+            ConnectedBoardManifest otherBoards,
+            Optional&lt;ConnectedBoard&gt; reconnected) {
+<span class="nc bnc" id="L462" title="All 2 branches missed.">        if (options.workflowPathExplicit()) {</span>
+<span class="nc" id="L463">            return options.workflowPath();</span>
         }
-<span class="nc" id="L418">        Path requested = options.configDir().resolve(WorkflowFileNames.generatedFileName(boardName, &quot;trello-board&quot;, 1));</span>
-<span class="nc bnc" id="L419" title="All 4 branches missed.">        if (options.force() || !Files.exists(requested.toAbsolutePath().normalize())) {</span>
-<span class="nc" id="L420">            return requested;</span>
-        }
-<span class="nc" id="L422">        Path parent = requested.getParent();</span>
-<span class="nc" id="L423">        Path candidate =</span>
-<span class="nc" id="L424">                parentOrCurrent(parent).resolve(WorkflowFileNames.generatedFileName(boardName, &quot;trello-board&quot;, 2));</span>
-<span class="nc bnc" id="L425" title="All 2 branches missed.">        for (int suffix = 3; Files.exists(candidate.toAbsolutePath().normalize()); suffix++) {</span>
-<span class="nc" id="L426">            candidate = parentOrCurrent(parent)</span>
-<span class="nc" id="L427">                    .resolve(WorkflowFileNames.generatedFileName(boardName, &quot;trello-board&quot;, suffix));</span>
-        }
-<span class="nc" id="L429">        return candidate;</span>
-    }
-
-    private static Path parentOrCurrent(Path parent) {
-<span class="nc bnc" id="L433" title="All 2 branches missed.">        return parent == null ? Path.of(&quot;.&quot;) : parent;</span>
+<span class="nc" id="L465">        Path unnumbered =</span>
+<span class="nc" id="L466">                options.configDir().resolve(WorkflowFileNames.generatedFileName(boardName, BLANK_NAME_FALLBACK, 1));</span>
+<span class="nc" id="L467">        Path preferred = reconnected.map(ConnectedBoard::workflowPath).orElse(unnumbered);</span>
+<span class="nc bnc" id="L468" title="All 2 branches missed.">        boolean taken = options.force()</span>
+<span class="nc" id="L469">                ? otherBoards.findByWorkflow(preferred).isPresent()</span>
+<span class="nc" id="L470">                : otherBoards.workflowPathTaken(preferred);</span>
+<span class="nc bnc" id="L471" title="All 2 branches missed.">        return taken ? otherBoards.freeWorkflowPath(options.configDir(), boardName, BLANK_NAME_FALLBACK) : preferred;</span>
     }
 
     int localSetupServerPort(
@@ -438,93 +476,93 @@ final class TrelloBoardConnector {
             ConnectedBoardManifest manifest,
             Path workflowPath,
             WorkflowConfigEditor editor) {
-<span class="nc" id="L441">        Set&lt;Integer&gt; reservedPorts = reservedWorkflowServerPorts(</span>
-<span class="nc" id="L442">                manifest, workflowPath, options.force(), editor, ignored -&gt; Optional.empty());</span>
-<span class="nc" id="L443">        return options.serverPort()</span>
-<span class="nc" id="L444">                .map(requestedPort -&gt; validatedRequestedServerPort(requestedPort, reservedPorts))</span>
-<span class="nc" id="L445">                .orElseGet(() -&gt; firstAvailableServerPort(reservedPorts));</span>
+<span class="nc" id="L479">        Set&lt;Integer&gt; reservedPorts = reservedWorkflowServerPorts(</span>
+<span class="nc" id="L480">                manifest, workflowPath, options.force(), editor, ignored -&gt; Optional.empty());</span>
+<span class="nc" id="L481">        return options.serverPort()</span>
+<span class="nc" id="L482">                .map(requestedPort -&gt; validatedRequestedServerPort(requestedPort, reservedPorts))</span>
+<span class="nc" id="L483">                .orElseGet(() -&gt; firstAvailableServerPort(reservedPorts));</span>
     }
 
     private int firstAvailableServerPort(Set&lt;Integer&gt; reservedPorts) {
-<span class="nc bnc" id="L449" title="All 2 branches missed.">        for (int port = TrelloBoardSetup.DEFAULT_SERVER_PORT; port &lt;= LocalPort.MAX; port++) {</span>
-<span class="nc bnc" id="L450" title="All 4 branches missed.">            if (!reservedPorts.contains(port) &amp;&amp; !boardSetup.portInUse(port)) {</span>
-<span class="nc" id="L451">                return port;</span>
+<span class="nc bnc" id="L487" title="All 2 branches missed.">        for (int port = TrelloBoardSetup.DEFAULT_SERVER_PORT; port &lt;= LocalPort.MAX; port++) {</span>
+<span class="nc bnc" id="L488" title="All 4 branches missed.">            if (!reservedPorts.contains(port) &amp;&amp; !boardSetup.portInUse(port)) {</span>
+<span class="nc" id="L489">                return port;</span>
             }
         }
-<span class="nc" id="L454">        throw new TrelloBoardSetupException(&quot;setup_server_port_unavailable&quot;, &quot;No free local server port was found.&quot;);</span>
+<span class="nc" id="L492">        throw new TrelloBoardSetupException(&quot;setup_server_port_unavailable&quot;, &quot;No free local server port was found.&quot;);</span>
     }
 
     private int validatedRequestedServerPort(int port, Set&lt;Integer&gt; reservedPorts) {
-<span class="nc bnc" id="L458" title="All 2 branches missed.">        if (reservedPorts.contains(port)) {</span>
-<span class="nc" id="L459">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L496" title="All 2 branches missed.">        if (reservedPorts.contains(port)) {</span>
+<span class="nc" id="L497">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_server_port_conflict&quot;,
-<span class="nc" id="L461">                    &quot;--server-port %d is already reserved by another connected workflow.&quot;.formatted(port));</span>
+<span class="nc" id="L499">                    &quot;--server-port %d is already reserved by another connected workflow.&quot;.formatted(port));</span>
         }
-<span class="nc bnc" id="L463" title="All 2 branches missed.">        if (boardSetup.portInUse(port)) {</span>
-<span class="nc" id="L464">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L501" title="All 2 branches missed.">        if (boardSetup.portInUse(port)) {</span>
+<span class="nc" id="L502">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_server_port_conflict&quot;,
-<span class="nc" id="L466">                    &quot;--server-port %d is already in use on %s.&quot;.formatted(port, LocalHealthChecker.LOOPBACK_HOST));</span>
+<span class="nc" id="L504">                    &quot;--server-port %d is already in use on %s.&quot;.formatted(port, LocalHealthChecker.LOOPBACK_HOST));</span>
         }
-<span class="nc" id="L468">        return port;</span>
+<span class="nc" id="L506">        return port;</span>
     }
 
     private int localSetupServerPort(LocalSetup.Options options, ConnectedBoardManifest manifest, Path workflowPath) {
-<span class="nc" id="L472">        Set&lt;Integer&gt; reservedPorts = reservedWorkflowServerPorts(</span>
+<span class="nc" id="L510">        Set&lt;Integer&gt; reservedPorts = reservedWorkflowServerPorts(</span>
                 manifest,
                 workflowPath,
-<span class="nc" id="L475">                options.force(),</span>
+<span class="nc" id="L513">                options.force(),</span>
                 workflowConfig,
-<span class="nc" id="L477">                name -&gt; LocalEnvironment.get(name, options.envPath()));</span>
-<span class="nc" id="L478">        return options.serverPort()</span>
-<span class="nc" id="L479">                .map(requestedPort -&gt;</span>
-<span class="nc" id="L480">                        validatedRequestedServerPort(options, manifest, workflowPath, requestedPort, reservedPorts))</span>
-<span class="nc" id="L481">                .orElseGet(() -&gt; firstAvailableServerPort(reservedPorts));</span>
+<span class="nc" id="L515">                name -&gt; LocalEnvironment.get(name, options.envPath()));</span>
+<span class="nc" id="L516">        return options.serverPort()</span>
+<span class="nc" id="L517">                .map(requestedPort -&gt;</span>
+<span class="nc" id="L518">                        validatedRequestedServerPort(options, manifest, workflowPath, requestedPort, reservedPorts))</span>
+<span class="nc" id="L519">                .orElseGet(() -&gt; firstAvailableServerPort(reservedPorts));</span>
     }
 
     private Integer localSetupImportServerPort(
             LocalSetup.Options options, ConnectedBoardManifest manifest, Path workflowPath) throws IOException {
-<span class="nc" id="L486">        Set&lt;Integer&gt; reservedPorts = reservedWorkflowServerPorts(</span>
+<span class="nc" id="L524">        Set&lt;Integer&gt; reservedPorts = reservedWorkflowServerPorts(</span>
                 manifest,
                 workflowPath,
-<span class="nc" id="L489">                options.force(),</span>
+<span class="nc" id="L527">                options.force(),</span>
                 workflowConfig,
-<span class="nc" id="L491">                name -&gt; LocalEnvironment.get(name, options.envPath()));</span>
-<span class="nc" id="L492">        Optional&lt;Integer&gt; serverPort = options.serverPort();</span>
-<span class="nc bnc" id="L493" title="All 2 branches missed.">        if (serverPort.isEmpty()) {</span>
-<span class="nc" id="L494">            return selectedImportServerPort(options, manifest, workflowPath, reservedPorts);</span>
+<span class="nc" id="L529">                name -&gt; LocalEnvironment.get(name, options.envPath()));</span>
+<span class="nc" id="L530">        Optional&lt;Integer&gt; serverPort = options.serverPort();</span>
+<span class="nc bnc" id="L531" title="All 2 branches missed.">        if (serverPort.isEmpty()) {</span>
+<span class="nc" id="L532">            return selectedImportServerPort(options, manifest, workflowPath, reservedPorts);</span>
         }
-<span class="nc" id="L496">        return validatedRequestedServerPort(options, manifest, workflowPath, serverPort.get(), reservedPorts);</span>
+<span class="nc" id="L534">        return validatedRequestedServerPort(options, manifest, workflowPath, serverPort.get(), reservedPorts);</span>
     }
 
     private Integer selectedImportServerPort(
             LocalSetup.Options options, ConnectedBoardManifest manifest, Path workflowPath, Set&lt;Integer&gt; reservedPorts)
             throws IOException {
-<span class="nc" id="L502">        return replaceableWorkflowServerPort(options, manifest, workflowPath, reservedPorts)</span>
-<span class="nc" id="L503">                .orElseGet(() -&gt; firstAvailableServerPort(reservedPorts));</span>
+<span class="nc" id="L540">        return replaceableWorkflowServerPort(options, manifest, workflowPath, reservedPorts)</span>
+<span class="nc" id="L541">                .orElseGet(() -&gt; firstAvailableServerPort(reservedPorts));</span>
     }
 
     private Optional&lt;Integer&gt; replaceableWorkflowServerPort(
             LocalSetup.Options options, ConnectedBoardManifest manifest, Path workflowPath, Set&lt;Integer&gt; reservedPorts)
             throws IOException {
-<span class="nc bnc" id="L509" title="All 2 branches missed.">        if (!options.force()</span>
-<span class="nc bnc" id="L510" title="All 2 branches missed.">                || !Files.isRegularFile(workflowPath.toAbsolutePath().normalize())) {</span>
-<span class="nc" id="L511">            return Optional.empty();</span>
+<span class="nc bnc" id="L547" title="All 2 branches missed.">        if (!options.force()</span>
+<span class="nc bnc" id="L548" title="All 2 branches missed.">                || !Files.isRegularFile(workflowPath.toAbsolutePath().normalize())) {</span>
+<span class="nc" id="L549">            return Optional.empty();</span>
         }
-<span class="nc" id="L513">        Optional&lt;Integer&gt; existingPort = workflowConfig</span>
-<span class="nc" id="L514">                .serverPort(workflowPath, name -&gt; LocalEnvironment.get(name, options.envPath()))</span>
-<span class="nc bnc" id="L515" title="All 2 branches missed.">                .filter(port -&gt; port != 0)</span>
-<span class="nc bnc" id="L516" title="All 2 branches missed.">                .filter(port -&gt; !reservedPorts.contains(port));</span>
-<span class="nc" id="L517">        return existingPort.map(port -&gt; replaceableExistingPort(options, manifest, workflowPath, port));</span>
+<span class="nc" id="L551">        Optional&lt;Integer&gt; existingPort = workflowConfig</span>
+<span class="nc" id="L552">                .serverPort(workflowPath, name -&gt; LocalEnvironment.get(name, options.envPath()))</span>
+<span class="nc bnc" id="L553" title="All 2 branches missed.">                .filter(port -&gt; port != 0)</span>
+<span class="nc bnc" id="L554" title="All 2 branches missed.">                .filter(port -&gt; !reservedPorts.contains(port));</span>
+<span class="nc" id="L555">        return existingPort.map(port -&gt; replaceableExistingPort(options, manifest, workflowPath, port));</span>
     }
 
     private int replaceableExistingPort(
             LocalSetup.Options options, ConnectedBoardManifest manifest, Path workflowPath, int port) {
-<span class="nc bnc" id="L522" title="All 4 branches missed.">        if (boardSetup.portInUse(port) &amp;&amp; !canStopManagedWorkflow(options, manifest, workflowPath, port)) {</span>
-<span class="nc" id="L523">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L560" title="All 4 branches missed.">        if (boardSetup.portInUse(port) &amp;&amp; !canStopManagedWorkflow(options, manifest, workflowPath, port)) {</span>
+<span class="nc" id="L561">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_server_port_conflict&quot;,
-<span class="nc" id="L525">                    &quot;--server-port %d is already in use on %s.&quot;.formatted(port, LocalHealthChecker.LOOPBACK_HOST));</span>
+<span class="nc" id="L563">                    &quot;--server-port %d is already in use on %s.&quot;.formatted(port, LocalHealthChecker.LOOPBACK_HOST));</span>
         }
-<span class="nc" id="L527">        return port;</span>
+<span class="nc" id="L565">        return port;</span>
     }
 
     private int validatedRequestedServerPort(
@@ -533,37 +571,37 @@ final class TrelloBoardConnector {
             Path workflowPath,
             int port,
             Set&lt;Integer&gt; reservedPorts) {
-<span class="nc bnc" id="L536" title="All 2 branches missed.">        if (reservedPorts.contains(port)) {</span>
-<span class="nc" id="L537">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L574" title="All 2 branches missed.">        if (reservedPorts.contains(port)) {</span>
+<span class="nc" id="L575">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_server_port_conflict&quot;,
-<span class="nc" id="L539">                    &quot;--server-port %d is already reserved by another connected workflow.&quot;.formatted(port));</span>
+<span class="nc" id="L577">                    &quot;--server-port %d is already reserved by another connected workflow.&quot;.formatted(port));</span>
         }
-<span class="nc bnc" id="L541" title="All 4 branches missed.">        if (boardSetup.portInUse(port) &amp;&amp; !canStopManagedWorkflow(options, manifest, workflowPath, port)) {</span>
-<span class="nc" id="L542">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L579" title="All 4 branches missed.">        if (boardSetup.portInUse(port) &amp;&amp; !canStopManagedWorkflow(options, manifest, workflowPath, port)) {</span>
+<span class="nc" id="L580">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_server_port_conflict&quot;,
-<span class="nc" id="L544">                    &quot;--server-port %d is already in use on %s.&quot;.formatted(port, LocalHealthChecker.LOOPBACK_HOST));</span>
+<span class="nc" id="L582">                    &quot;--server-port %d is already in use on %s.&quot;.formatted(port, LocalHealthChecker.LOOPBACK_HOST));</span>
         }
-<span class="nc" id="L546">        return port;</span>
+<span class="nc" id="L584">        return port;</span>
     }
 
     private boolean canStopManagedWorkflow(
             LocalSetup.Options options, ConnectedBoardManifest manifest, Path workflowPath, int port) {
-<span class="nc" id="L551">        List&lt;ConnectedBoard&gt; matches = manifest.boards().stream()</span>
-<span class="nc bnc" id="L552" title="All 2 branches missed.">                .filter(board -&gt; board.serverPort() == port)</span>
-<span class="nc" id="L553">                .filter(board -&gt; PathsEqual.samePath(board.workflowPath(), workflowPath))</span>
-<span class="nc" id="L554">                .toList();</span>
-<span class="nc bnc" id="L555" title="All 2 branches missed.">        if (matches.isEmpty()) {</span>
-<span class="nc" id="L556">            return false;</span>
-        }
+<span class="nc" id="L589">        return manifest.selectWorkflow(workflowPath)</span>
+<span class="nc bnc" id="L590" title="All 2 branches missed.">                .filter(board -&gt; board.serverPort() == port)</span>
+<span class="nc" id="L591">                .map(board -&gt; canStopManagedWorker(options, board))</span>
+<span class="nc" id="L592">                .orElse(false);</span>
+    }
+
+    private boolean canStopManagedWorker(LocalSetup.Options options, ConnectedBoard board) {
         try {
-<span class="nc" id="L559">            return workerManager.canStopManagedWorker(localWorkerPaths(options), matches.getFirst());</span>
-<span class="nc" id="L560">        } catch (IOException e) {</span>
-<span class="nc" id="L561">            return false;</span>
+<span class="nc" id="L597">            return workerManager.canStopManagedWorker(localWorkerPaths(options), board);</span>
+<span class="nc" id="L598">        } catch (IOException e) {</span>
+<span class="nc" id="L599">            return false;</span>
         }
     }
 
     private LocalWorkerPaths localWorkerPaths(LocalSetup.Options options) {
-<span class="nc" id="L566">        return LocalWorkerPaths.from(options, environment);</span>
+<span class="nc" id="L604">        return LocalWorkerPaths.from(options, environment).withManifestPath(options.manifestPath());</span>
     }
 
     private static Set&lt;Integer&gt; reservedWorkflowServerPorts(
@@ -572,51 +610,72 @@ final class TrelloBoardConnector {
             boolean replacingTarget,
             WorkflowConfigEditor editor,
             Function&lt;String, Optional&lt;String&gt;&gt; environmentResolver) {
-<span class="nc" id="L575">        Set&lt;Integer&gt; reservedPorts = manifest.boards().stream()</span>
-<span class="nc bnc" id="L576" title="All 2 branches missed.">                .filter(board -&gt; !PathsEqual.samePath(board.workflowPath(), workflowPath))</span>
-<span class="nc" id="L577">                .map(ConnectedBoard::serverPort)</span>
-                // Keep this mutable because sibling workflow ports are merged before returning the
-                // reserved-port set to setup validation.
-<span class="nc" id="L580">                .collect(Collectors.toCollection(HashSet::new));</span>
-<span class="nc" id="L581">        reservedPorts.addAll(siblingWorkflowServerPorts(workflowPath, replacingTarget, editor, environmentResolver));</span>
-<span class="nc" id="L582">        return reservedPorts;</span>
+<span class="nc" id="L613">        Optional&lt;ConnectedBoard&gt; selected = manifest.selectWorkflow(workflowPath);</span>
+        // Keep this mutable because sibling workflow ports are merged before returning the
+        // reserved-port set to setup validation.
+<span class="nc" id="L616">        Set&lt;Integer&gt; reservedPorts =</span>
+<span class="nc" id="L617">                new HashSet&lt;&gt;(manifest.withoutWorkflow(workflowPath).serverPorts());</span>
+<span class="nc" id="L618">        Path managedPath = selected.map(ConnectedBoard::workflowPath).orElse(workflowPath);</span>
+<span class="nc" id="L619">        reservedPorts.addAll(</span>
+<span class="nc" id="L620">                siblingWorkflowServerPorts(workflowPath, managedPath, replacingTarget, editor, environmentResolver));</span>
+<span class="nc" id="L621">        return reservedPorts;</span>
     }
 
     private static Set&lt;Integer&gt; siblingWorkflowServerPorts(
             Path workflowPath,
+            Path managedPath,
             boolean replacingTarget,
             WorkflowConfigEditor editor,
             Function&lt;String, Optional&lt;String&gt;&gt; environmentResolver) {
-<span class="nc" id="L590">        Path absolute = workflowPath.toAbsolutePath().normalize();</span>
-<span class="nc" id="L591">        Path parent = absolute.getParent();</span>
-<span class="nc bnc" id="L592" title="All 4 branches missed.">        if (parent == null || !Files.isDirectory(parent)) {</span>
-<span class="nc" id="L593">            return Set.of();</span>
+<span class="nc" id="L630">        Path absolute = workflowPath.toAbsolutePath().normalize();</span>
+<span class="nc" id="L631">        Path parent = absolute.getParent();</span>
+<span class="nc bnc" id="L632" title="All 2 branches missed.">        if (parent == null) {</span>
+<span class="nc" id="L633">            return Set.of();</span>
         }
-<span class="nc" id="L595">        try (var stream = Files.list(parent)) {</span>
-<span class="nc" id="L596">            return stream.filter(path -&gt; PathNames.fileName(path).matches(&quot;WORKFLOW(\\..*)?\\.md&quot;))</span>
-<span class="nc" id="L597">                    .map(Path::toAbsolutePath)</span>
-<span class="nc" id="L598">                    .map(Path::normalize)</span>
-<span class="nc bnc" id="L599" title="All 4 branches missed.">                    .filter(path -&gt; !replacingTarget || !path.equals(absolute))</span>
-<span class="nc" id="L600">                    .flatMap(path -&gt; editor.serverPort(path, environmentResolver).stream())</span>
-<span class="nc" id="L601">                    .collect(Collectors.toUnmodifiableSet());</span>
-<span class="nc" id="L602">        } catch (IOException ignored) {</span>
-<span class="nc" id="L603">            return Set.of();</span>
+<span class="nc" id="L635">        return workflowServerPorts(</span>
+                parent,
+<span class="nc bnc" id="L637" title="All 4 branches missed.">                path -&gt; !replacingTarget || !isReplacedWorkflowFile(path, absolute, managedPath),</span>
+                editor,
+                environmentResolver);
+    }
+
+    private static Set&lt;Integer&gt; workflowServerPorts(
+            Path directory,
+            Predicate&lt;Path&gt; included,
+            WorkflowConfigEditor editor,
+            Function&lt;String, Optional&lt;String&gt;&gt; environmentResolver) {
+<span class="nc bnc" id="L647" title="All 2 branches missed.">        if (!Files.isDirectory(directory)) {</span>
+<span class="nc" id="L648">            return Set.of();</span>
         }
+<span class="nc" id="L650">        try (var stream = Files.list(directory)) {</span>
+<span class="nc" id="L651">            return stream.filter(path -&gt; PathNames.fileName(path).matches(&quot;WORKFLOW(\\..*)?\\.md&quot;))</span>
+<span class="nc" id="L652">                    .map(Path::toAbsolutePath)</span>
+<span class="nc" id="L653">                    .map(Path::normalize)</span>
+<span class="nc" id="L654">                    .filter(included)</span>
+<span class="nc" id="L655">                    .flatMap(path -&gt; editor.serverPort(path, environmentResolver).stream())</span>
+<span class="nc" id="L656">                    .collect(Collectors.toUnmodifiableSet());</span>
+<span class="nc" id="L657">        } catch (IOException ignored) {</span>
+<span class="nc" id="L658">            return Set.of();</span>
+        }
+    }
+
+    private static boolean isReplacedWorkflowFile(Path candidate, Path source, Path managed) {
+<span class="nc bnc" id="L663" title="All 4 branches missed.">        return PathsEqual.samePath(candidate, source) || PathsEqual.samePath(candidate, managed);</span>
     }
 
     static String slug(String value) {
-<span class="nc" id="L608">        return WorkflowFileNames.slug(value, &quot;trello-board&quot;);</span>
+<span class="nc" id="L667">        return WorkflowFileNames.slug(value, BLANK_NAME_FALLBACK);</span>
     }
 
     static String fallbackSlug(String value) {
-<span class="nc bnc" id="L612" title="All 2 branches missed.">        return slug(blank(value) ? DEFAULT_BOARD_NAME : value);</span>
+<span class="nc bnc" id="L671" title="All 2 branches missed.">        return slug(blank(value) ? DEFAULT_BOARD_NAME : value);</span>
     }
 
     private static boolean blank(String value) {
-<span class="nc bnc" id="L616" title="All 4 branches missed.">        return value == null || value.isBlank();</span>
+<span class="nc bnc" id="L675" title="All 4 branches missed.">        return value == null || value.isBlank();</span>
     }
 
-<span class="nc" id="L619">    private record ExistingBoardLists(</span>
+<span class="nc" id="L678">    private record ExistingBoardLists(</span>
             List&lt;String&gt; activeStates,
             List&lt;String&gt; terminalStates,
             String inProgressState,
@@ -624,9 +683,9 @@ final class TrelloBoardConnector {
             String blockedState,
             boolean createMissingGithubLists) {}
 
-<span class="nc" id="L627">    enum BoardSetupChoice {</span>
-<span class="nc" id="L628">        NEW,</span>
-<span class="nc" id="L629">        EXISTING</span>
+<span class="nc" id="L686">    enum BoardSetupChoice {</span>
+<span class="nc" id="L687">        NEW,</span>
+<span class="nc" id="L688">        EXISTING</span>
     }
 
     @FunctionalInterface

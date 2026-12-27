@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>LocalWorkerManager.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">LocalWorkerManager.java</span></div><h1>LocalWorkerManager.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
 
+import static ch.fmartin.symphony.trello.setup.ConnectedWorkflowResolver.requireSelectedBoard;
+import static ch.fmartin.symphony.trello.setup.ConnectedWorkflowResolver.stableBoardIdentifiers;
+import static ch.fmartin.symphony.trello.setup.SetupEnvironmentVariables.APP_HOME_ENV;
 import static ch.fmartin.symphony.trello.setup.SetupEnvironmentVariables.CONFIG_DIR_ENV;
+import static ch.fmartin.symphony.trello.setup.SetupEnvironmentVariables.MANIFEST_ENV;
 import static ch.fmartin.symphony.trello.setup.SetupEnvironmentVariables.STATE_HOME_ENV;
 import static ch.fmartin.symphony.trello.setup.SetupEnvironmentVariables.WORKSPACE_ROOT_ENV;
 
@@ -10,29 +14,25 @@ import ch.fmartin.symphony.trello.config.EnvironmentReferences;
 import ch.fmartin.symphony.trello.config.EnvironmentSources;
 import ch.fmartin.symphony.trello.process.PlatformEnvironment;
 import ch.fmartin.symphony.trello.setup.TrelloCredentialResolver.CredentialValue;
-import com.google.common.util.concurrent.Striped;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.locks.Lock;
 
 final class LocalWorkerManager {
+<span class="nc" id="L33">    private static final Set&lt;BoardHealthKind&gt; REGISTERED_PORT_EVIDENCE =</span>
+<span class="nc" id="L34">            Set.of(BoardHealthKind.SAME_WORKFLOW, BoardHealthKind.PORT_USED);</span>
     private static final int STARTUP_LOG_BYTE_LIMIT = 128 * 1024;
-<span class="nc" id="L35">    private static final Striped&lt;Lock&gt; PROCESS_LOCKS = Striped.lazyWeakLock(1024);</span>
     /// How long stop waits for a worker to exit after TERM before it sends KILL.
 <span class="nc" id="L37">    static final Duration WORKER_STOP_GRACE = Duration.ofSeconds(15);</span>
     /// How long stop waits for a worker to exit after KILL before it reports the stop as failed.
@@ -46,6 +46,8 @@ final class LocalWorkerManager {
     private final ManagedProcessPlatform platform;
     private final LocalLogTailer logTailer;
     private final TrelloCredentialPreflight credentialPreflight;
+    private final CardHelperManager cardHelper;
+    private final ManagedWorkflowImport workflowImport;
 
     /// Verifies resolved Trello credentials against the configured endpoint before a worker launch.
     /// Implementations throw [TrelloBoardSetupException] with code `trello_auth_failed`
@@ -57,18 +59,20 @@ final class LocalWorkerManager {
     }
 
     LocalWorkerManager(Map&lt;String, String&gt; environment) {
-<span class="nc" id="L60">        this(environment, new WorkflowConfigEditor());</span>
-<span class="nc" id="L61">    }</span>
+<span class="nc" id="L62">        this(environment, new WorkflowConfigEditor());</span>
+<span class="nc" id="L63">    }</span>
 
     LocalWorkerManager(Map&lt;String, String&gt; environment, WorkflowConfigEditor workflowConfig) {
-<span class="nc" id="L64">        this(</span>
+<span class="nc" id="L66">        this(</span>
                 environment,
                 workflowConfig,
                 new LocalHealthChecker(environment, workflowConfig),
-<span class="nc" id="L68">                platformForCurrentOs(),</span>
+<span class="nc" id="L70">                platformForCurrentOs(),</span>
                 new LocalLogTailer(),
-<span class="nc" id="L70">                defaultCredentialPreflight());</span>
-<span class="nc" id="L71">    }</span>
+<span class="nc" id="L72">                defaultCredentialPreflight(),</span>
+                new CardHelperManager(),
+                new ManagedWorkflowImport(workflowConfig, environment));
+<span class="nc" id="L75">    }</span>
 
     LocalWorkerManager(
             Map&lt;String, String&gt; environment,
@@ -76,233 +80,273 @@ final class LocalWorkerManager {
             LocalHealthChecker healthChecker,
             ManagedProcessPlatform platform,
             LocalLogTailer logTailer,
-<span class="nc" id="L79">            TrelloCredentialPreflight credentialPreflight) {</span>
-<span class="nc" id="L80">        this.environment = Map.copyOf(environment);</span>
-<span class="nc" id="L81">        this.workflowConfig = workflowConfig;</span>
-<span class="nc" id="L82">        this.healthChecker = healthChecker;</span>
-<span class="nc" id="L83">        this.platform = platform;</span>
-<span class="nc" id="L84">        this.logTailer = logTailer;</span>
-<span class="nc" id="L85">        this.credentialPreflight = credentialPreflight;</span>
-<span class="nc" id="L86">    }</span>
+            TrelloCredentialPreflight credentialPreflight,
+            CardHelperManager cardHelper,
+<span class="nc" id="L85">            ManagedWorkflowImport workflowImport) {</span>
+<span class="nc" id="L86">        this.environment = Map.copyOf(environment);</span>
+<span class="nc" id="L87">        this.workflowConfig = workflowConfig;</span>
+<span class="nc" id="L88">        this.healthChecker = healthChecker;</span>
+<span class="nc" id="L89">        this.platform = platform;</span>
+<span class="nc" id="L90">        this.logTailer = logTailer;</span>
+<span class="nc" id="L91">        this.credentialPreflight = credentialPreflight;</span>
+<span class="nc" id="L92">        this.cardHelper = cardHelper;</span>
+<span class="nc" id="L93">        this.workflowImport = workflowImport;</span>
+<span class="nc" id="L94">    }</span>
 
     private static TrelloCredentialPreflight defaultCredentialPreflight() {
-<span class="nc" id="L89">        return (endpoint, apiKey, apiToken) -&gt; new TrelloBoardSetup(ConnectedBoardRepository.jsonMapper())</span>
-<span class="nc" id="L90">                .getMemberInfo(new TrelloBoardSetup.MemberInfoRequest(</span>
+<span class="nc" id="L97">        return (endpoint, apiKey, apiToken) -&gt; new TrelloBoardSetup(ConnectedBoardRepository.jsonMapper())</span>
+<span class="nc" id="L98">                .getMemberInfo(new TrelloBoardSetup.MemberInfoRequest(</span>
                         endpoint, new TrelloBoardSetup.TrelloCredentials(apiKey, apiToken)));
     }
 
     int start(StartWorkerRequest request, PrintStream out) throws IOException {
-<span class="nc" id="L95">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
-<span class="nc" id="L96">                request.appHome(), request.configDir(), request.workspaceRoot(), request.stateHome(), environment);</span>
-<span class="nc" id="L97">        ConnectedBoardManifest manifest = new ConnectedBoardRepository(paths.manifestPath()).loadForLifecycle();</span>
-<span class="nc bnc" id="L98" title="All 2 branches missed.">        if (!request.all()</span>
-<span class="nc bnc" id="L99" title="All 2 branches missed.">                &amp;&amp; request.envPath().isPresent()</span>
-<span class="nc bnc" id="L100" title="All 2 branches missed.">                &amp;&amp; request.board().isEmpty()</span>
-<span class="nc bnc" id="L101" title="All 2 branches missed.">                &amp;&amp; request.workflow().isEmpty()) {</span>
-<span class="nc" id="L102">            throw new TrelloBoardSetupException(</span>
+<span class="nc" id="L103">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
+<span class="nc" id="L104">                request.appHome(), request.configDir(), request.workspaceRoot(), request.stateHome(), environment);</span>
+<span class="nc" id="L105">        ConnectedBoardManifest manifest = new ConnectedBoardRepository(paths.manifestPath()).loadForLifecycle();</span>
+<span class="nc bnc" id="L106" title="All 2 branches missed.">        if (!request.all()</span>
+<span class="nc bnc" id="L107" title="All 2 branches missed.">                &amp;&amp; request.envPath().isPresent()</span>
+<span class="nc bnc" id="L108" title="All 2 branches missed.">                &amp;&amp; request.board().isEmpty()</span>
+<span class="nc bnc" id="L109" title="All 2 branches missed.">                &amp;&amp; request.workflow().isEmpty()) {</span>
+<span class="nc" id="L110">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_worker_selection_conflict&quot;, &quot;--env requires --board or --workflow.&quot;);
         }
-<span class="nc bnc" id="L105" title="All 4 branches missed.">        if (request.all() || request.plainStart()) {</span>
-<span class="nc" id="L106">            startAll(paths, manifest, request, out);</span>
-<span class="nc" id="L107">            return 0;</span>
+<span class="nc bnc" id="L113" title="All 4 branches missed.">        if (request.all() || request.plainStart()) {</span>
+<span class="nc" id="L114">            startAll(paths, manifest, request, out);</span>
+<span class="nc" id="L115">            startCardHelper(paths, out);</span>
+<span class="nc" id="L116">            return 0;</span>
         }
-<span class="nc" id="L109">        Optional&lt;Path&gt; explicitEnvPath =</span>
-<span class="nc" id="L110">                request.envPath().map(path -&gt; path.toAbsolutePath().normalize());</span>
-<span class="nc" id="L111">        Path fallbackEnvPath = paths.defaultEnvPath().toAbsolutePath().normalize();</span>
-<span class="nc" id="L112">        ConnectedBoard selectedBoard = selectOne(</span>
-<span class="nc" id="L113">                manifest, request.board(), request.workflow(), &quot;start&quot;, explicitEnvPath, fallbackEnvPath, true);</span>
-<span class="nc" id="L114">        Path envPath = request.envPath()</span>
-<span class="nc bnc" id="L115" title="All 2 branches missed.">                .orElseGet(() -&gt; selectedBoard.envPath() == null ? paths.defaultEnvPath() : selectedBoard.envPath())</span>
-<span class="nc" id="L116">                .toAbsolutePath()</span>
-<span class="nc" id="L117">                .normalize();</span>
-<span class="nc bnc" id="L118" title="All 4 branches missed.">        ConnectedBoard board = request.workflow().isPresent() &amp;&amp; selectedBoard.envPath() == null</span>
-<span class="nc" id="L119">                ? workflowBoard(selectedBoard.workflowPath(), envPath)</span>
-<span class="nc" id="L120">                : selectedBoard;</span>
-<span class="nc" id="L121">        rejectBoardManagedByAnotherWorkflow(paths, manifest, board);</span>
-<span class="nc" id="L122">        start(paths, board, envPath, request.envPath().isPresent(), out);</span>
-<span class="nc" id="L123">        return 0;</span>
+<span class="nc" id="L118">        ConnectedWorkflowResolver.requireSingleSelector(request.board(), request.workflow());</span>
+        ConnectedBoard board;
+<span class="nc bnc" id="L120" title="All 2 branches missed.">        if (request.workflow().isPresent()) {</span>
+<span class="nc" id="L121">            Path workflow = request.workflow().orElseThrow();</span>
+<span class="nc" id="L122">            Path importEnvPath = request.envPath()</span>
+<span class="nc" id="L123">                    .or(() -&gt; manifest.selectWorkflow(workflow).map(ConnectedBoard::envPath))</span>
+<span class="nc" id="L124">                    .orElseGet(paths::defaultEnvPath);</span>
+<span class="nc" id="L125">            board = importWorkflow(paths, workflow, importEnvPath, request.envPath(), out);</span>
+<span class="nc" id="L126">        } else {</span>
+<span class="nc" id="L127">            board = ConnectedWorkflowResolver.select(manifest, request.board(), Optional.empty(), &quot;start&quot;);</span>
+        }
+<span class="nc" id="L129">        Path envPath = request.envPath()</span>
+<span class="nc" id="L130">                .or(() -&gt; Optional.ofNullable(board.envPath()))</span>
+<span class="nc" id="L131">                .orElseGet(paths::defaultEnvPath)</span>
+<span class="nc" id="L132">                .toAbsolutePath()</span>
+<span class="nc" id="L133">                .normalize();</span>
+<span class="nc" id="L134">        rejectBoardManagedByAnotherWorkflow(paths, manifest, board);</span>
+<span class="nc" id="L135">        start(paths, board, envPath, request.envPath().isPresent(), out);</span>
+<span class="nc" id="L136">        startCardHelper(paths, out);</span>
+<span class="nc" id="L137">        return 0;</span>
     }
 
-    /// The board, workflow configuration, and Trello credentials that a `symphony-trello card`
-    /// command uses. Board selection, the credential file, and the credential checks match
-    /// `start`, so the card commands read the same key and token as the worker and send them only
-    /// to the endpoint those credentials are bound to, which `prepareLaunchWorkflow` enforces.
-    /// Unlike `start`, the workflow must belong to a connected board: that limits which boards an
-    /// agent may change, not where the credentials go. The workflow must also name the selected
-    /// board, so the output never shows one board while the command works on another. The managed
-    /// worker itself is neither inspected nor changed.
+    /// Workers and the card helper run independently, so a helper failure never undoes or hides the
+    /// worker starts that came before it; see
+    /// docs/adr/0171-report-a-card-helper-start-failure-separately.md.
+    private void startCardHelper(LocalWorkerPaths paths, PrintStream out) {
+        try {
+<span class="nc" id="L145">            cardHelper.start(paths, out);</span>
+<span class="nc" id="L146">        } catch (IOException | RuntimeException failure) {</span>
+<span class="nc" id="L147">            throw SetupFailureCauses.setupFailure(</span>
+                    CardHelperProtocol.START_FAILED_CODE,
+                    &quot;The selected workers are running, but the card helper did not start, so symphony-trello card commands are unavailable&quot;,
+                    failure);
+<span class="nc" id="L151">        }</span>
+<span class="nc" id="L152">    }</span>
+
+    /// Resolves registered metadata and credentials for the trusted card helper. Selection and
+    /// board identity checks are shared with worker startup; worker liveness is not required.
     CardCommandTarget cardCommandTarget(
             LocalWorkerPaths paths, Optional&lt;String&gt; board, Optional&lt;Path&gt; workflow, String command)
             throws IOException {
-<span class="nc" id="L137">        ConnectedBoardManifest manifest = loadLifecycleManifest(paths, workflow);</span>
-<span class="nc" id="L138">        workflow.ifPresent(path -&gt; requireConnectedWorkflow(manifest, path));</span>
-<span class="nc" id="L139">        Path fallbackEnvPath = paths.defaultEnvPath().toAbsolutePath().normalize();</span>
-<span class="nc" id="L140">        ConnectedBoard selected =</span>
-<span class="nc" id="L141">                selectOne(manifest, board, workflow, command, Optional.empty(), fallbackEnvPath, false);</span>
-<span class="nc" id="L142">        Path envPath = Optional.ofNullable(selected.envPath())</span>
-<span class="nc" id="L143">                .orElse(fallbackEnvPath)</span>
-<span class="nc" id="L144">                .toAbsolutePath()</span>
-<span class="nc" id="L145">                .normalize();</span>
-<span class="nc" id="L146">        validateWorkerEnvPath(envPath);</span>
-<span class="nc" id="L147">        Optional&lt;WorkerCredentialUsage&gt; credentialUsage = workerCredentialUsage(selected.workflowPath(), envPath);</span>
-<span class="nc" id="L148">        EffectiveConfig config = workflowConfig.prepareLaunchWorkflow(</span>
-<span class="nc" id="L149">                selected.workflowPath(),</span>
-<span class="nc" id="L150">                WorkflowEnvironmentResolver.resolver(environment, envPath),</span>
-                false,
-<span class="nc" id="L152">                paths.configDir());</span>
-<span class="nc" id="L153">        requireSelectedBoard(selected, config);</span>
-<span class="nc" id="L154">        credentialUsage.ifPresent(usage -&gt; validateWorkerCredentials(usage, command));</span>
-<span class="nc" id="L155">        return new CardCommandTarget(selected, config, failure -&gt; withCredentialContext(failure, credentialUsage));</span>
+<span class="nc" id="L159">        ConnectedBoardManifest manifest = loadLifecycleManifest(paths);</span>
+<span class="nc" id="L160">        Path fallbackEnvPath = paths.defaultEnvPath().toAbsolutePath().normalize();</span>
+<span class="nc" id="L161">        ConnectedBoard selected = ConnectedWorkflowResolver.select(manifest, board, workflow, command);</span>
+<span class="nc" id="L162">        Path envPath = Optional.ofNullable(selected.envPath())</span>
+<span class="nc" id="L163">                .orElse(fallbackEnvPath)</span>
+<span class="nc" id="L164">                .toAbsolutePath()</span>
+<span class="nc" id="L165">                .normalize();</span>
+<span class="nc" id="L166">        validateWorkerEnvPath(envPath);</span>
+<span class="nc" id="L167">        Optional&lt;WorkerCredentialUsage&gt; credentialUsage = workerCredentialUsage(selected.workflowPath(), envPath);</span>
+<span class="nc" id="L168">        EffectiveConfig config = workflowConfig.prepareConnectedWorkflow(</span>
+<span class="nc" id="L169">                selected, WorkflowEnvironmentResolver.resolver(environment, envPath), false, paths.configDir());</span>
+<span class="nc" id="L170">        requireSelectedBoard(selected, config);</span>
+<span class="nc" id="L171">        credentialUsage.ifPresent(usage -&gt; validateWorkerCredentials(usage, command));</span>
+<span class="nc" id="L172">        return new CardCommandTarget(selected, config, failure -&gt; withCredentialContext(failure, credentialUsage));</span>
     }
-
-    private static void requireConnectedWorkflow(ConnectedBoardManifest manifest, Path workflow) {
-<span class="nc bnc" id="L159" title="All 2 branches missed.">        if (manifest.selectWorkflow(workflow.toAbsolutePath().normalize()).isEmpty()) {</span>
-<span class="nc" id="L160">            throw new TrelloBoardSetupException(</span>
-                    &quot;setup_card_workflow_not_connected&quot;,
-                    &quot;--workflow must name the workflow of a connected board. Card commands use only the workflows&quot;
-                            + &quot; in &quot; + ConnectedBoardManifest.FILE_NAME
-                            + &quot;; run symphony-trello status to list them.&quot;);
-        }
-<span class="nc" id="L166">    }</span>
-
-    private static void requireSelectedBoard(ConnectedBoard selected, EffectiveConfig config) {
-<span class="nc" id="L169">        String configuredBoard =</span>
-<span class="nc" id="L170">                TrelloBoardIds.parseStoredBoardUrl(config.tracker().boardId());</span>
-<span class="nc bnc" id="L171" title="All 2 branches missed.">        if (!stableBoardIdentifiers(selected).contains(configuredBoard.toLowerCase(Locale.ROOT))) {</span>
-<span class="nc" id="L172">            throw new TrelloBoardSetupException(</span>
-                    &quot;setup_card_workflow_board_mismatch&quot;,
-                    &quot;The workflow names a different Trello board than the connected board &quot;
-<span class="nc" id="L175">                            + DisplayNames.quotedName(selected.boardName())</span>
-                            + &quot;. Fix tracker.board_id in the workflow, or connect the board again.&quot;);
-        }
-<span class="nc" id="L178">    }</span>
 
     private void rejectBoardManagedByAnotherWorkflow(
             LocalWorkerPaths paths, ConnectedBoardManifest manifest, ConnectedBoard board) throws IOException {
-<span class="nc" id="L182">        boardManagedByAnotherRunningWorkflow(paths, manifest, board).ifPresent(row -&gt; {</span>
-<span class="nc" id="L183">            throw new TrelloBoardSetupException(</span>
+<span class="nc" id="L177">        boardManagedByAnotherRunningWorkflow(paths, manifest, board).ifPresent(row -&gt; {</span>
+<span class="nc" id="L178">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_worker_board_already_managed&quot;,
-<span class="nc" id="L185">                    &quot;Trello board &quot; + DisplayNames.quotedName(row.boardName())</span>
+<span class="nc" id="L180">                    &quot;Trello board &quot; + DisplayNames.quotedName(row.boardName())</span>
                             + &quot; is already managed by a running worker for another workflow.&quot;
                             + &quot;\nStop that worker first with symphony-trello stop --workflow, or start that workflow instead.&quot;);
         });
-<span class="nc" id="L189">    }</span>
+<span class="nc" id="L184">    }</span>
 
     private Optional&lt;ConnectedBoard&gt; boardManagedByAnotherRunningWorkflow(
             LocalWorkerPaths paths, ConnectedBoardManifest manifest, ConnectedBoard board) throws IOException {
-<span class="nc bnc" id="L193" title="All 2 branches missed.">        for (ConnectedBoard row : manifest.boards()) {</span>
-<span class="nc bnc" id="L194" title="All 2 branches missed.">            if (PathsEqual.samePath(row.workflowPath(), board.workflowPath())) {</span>
-<span class="nc" id="L195">                continue;</span>
+<span class="nc bnc" id="L188" title="All 2 branches missed.">        for (ConnectedBoard row : manifest.boards()) {</span>
+<span class="nc bnc" id="L189" title="All 2 branches missed.">            if (PathsEqual.samePath(row.workflowPath(), board.workflowPath())) {</span>
+<span class="nc" id="L190">                continue;</span>
             }
-<span class="nc bnc" id="L197" title="All 2 branches missed.">            if (!sameTrelloBoard(row, board)) {</span>
-<span class="nc" id="L198">                continue;</span>
+<span class="nc bnc" id="L192" title="All 2 branches missed.">            if (!sameTrelloBoard(row, board)) {</span>
+<span class="nc" id="L193">                continue;</span>
             }
-<span class="nc bnc" id="L200" title="All 2 branches missed.">            if (isRunningManagedWorker(paths, row)) {</span>
-<span class="nc" id="L201">                return Optional.of(row);</span>
+<span class="nc bnc" id="L195" title="All 2 branches missed.">            if (isRunningManagedWorker(paths, row)) {</span>
+<span class="nc" id="L196">                return Optional.of(row);</span>
             }
-<span class="nc" id="L203">        }</span>
-<span class="nc" id="L204">        return Optional.empty();</span>
+<span class="nc" id="L198">        }</span>
+<span class="nc" id="L199">        return Optional.empty();</span>
     }
 
     private static boolean sameTrelloBoard(ConnectedBoard row, ConnectedBoard board) {
-<span class="nc" id="L208">        Set&lt;String&gt; rowIdentifiers = stableBoardIdentifiers(row);</span>
-<span class="nc" id="L209">        return stableBoardIdentifiers(board).stream().anyMatch(rowIdentifiers::contains);</span>
+<span class="nc" id="L203">        Set&lt;String&gt; rowIdentifiers = stableBoardIdentifiers(row);</span>
+<span class="nc" id="L204">        return stableBoardIdentifiers(board).stream().anyMatch(rowIdentifiers::contains);</span>
     }
-
-    /// Collects every stable Trello identifier of a board row. Created-board manifest rows can
-    /// store the 24-character board id in boardKey, leaving the short link only recoverable from
-    /// the stored board URL. Identifiers are lowercased to match connected-board selector
-    /// case handling.
-    private static Set&lt;String&gt; stableBoardIdentifiers(ConnectedBoard board) {
-<span class="nc" id="L217">        Set&lt;String&gt; identifiers = new HashSet&lt;&gt;();</span>
-<span class="nc" id="L218">        addBoardIdentifier(identifiers, board.boardId());</span>
-<span class="nc" id="L219">        addBoardIdentifier(identifiers, board.boardKey());</span>
-<span class="nc" id="L220">        String urlIdentifier = TrelloBoardIds.parseStoredBoardUrl(board.boardUrl());</span>
-<span class="nc bnc" id="L221" title="All 2 branches missed.">        if (!urlIdentifier.equals(board.boardUrl())) {</span>
-<span class="nc" id="L222">            addBoardIdentifier(identifiers, urlIdentifier);</span>
-        }
-<span class="nc" id="L224">        return identifiers;</span>
-    }
-
-    private static void addBoardIdentifier(Set&lt;String&gt; identifiers, String identifier) {
-<span class="nc bnc" id="L228" title="All 4 branches missed.">        if (identifier != null &amp;&amp; !identifier.isBlank()) {</span>
-<span class="nc" id="L229">            identifiers.add(identifier.toLowerCase(Locale.ROOT));</span>
-        }
-<span class="nc" id="L231">    }</span>
 
     private boolean isRunningManagedWorker(LocalWorkerPaths paths, ConnectedBoard row) throws IOException {
-<span class="nc bnc" id="L234" title="All 2 branches missed.">        if (canStopManagedWorker(paths, row)) {</span>
-<span class="nc" id="L235">            return true;</span>
+<span class="nc bnc" id="L208" title="All 2 branches missed.">        if (canStopManagedWorker(paths, row)) {</span>
+<span class="nc" id="L209">            return true;</span>
         }
         try {
-<span class="nc bnc" id="L238" title="All 2 branches missed.">            return healthChecker.boardHealth(row).kind() == BoardHealthKind.SAME_WORKFLOW;</span>
-<span class="nc" id="L239">        } catch (TrelloBoardSetupException e) {</span>
+<span class="nc bnc" id="L212" title="All 2 branches missed.">            return healthChecker.boardHealth(row).kind() == BoardHealthKind.SAME_WORKFLOW;</span>
+<span class="nc" id="L213">        } catch (TrelloBoardSetupException e) {</span>
             // A row with unresolvable port configuration cannot be probed; do not block this start
             // because of an unrelated broken manifest row.
-<span class="nc" id="L242">            return false;</span>
+<span class="nc" id="L216">            return false;</span>
         }
     }
 
     private void startAll(
             LocalWorkerPaths paths, ConnectedBoardManifest manifest, StartWorkerRequest request, PrintStream out)
             throws IOException {
-<span class="nc bnc" id="L249" title="All 2 branches missed.">        if (request.board().isPresent()</span>
-<span class="nc bnc" id="L250" title="All 2 branches missed.">                || request.workflow().isPresent()</span>
-<span class="nc bnc" id="L251" title="All 2 branches missed.">                || request.envPath().isPresent()) {</span>
-<span class="nc" id="L252">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L223" title="All 2 branches missed.">        if (request.board().isPresent()</span>
+<span class="nc bnc" id="L224" title="All 2 branches missed.">                || request.workflow().isPresent()</span>
+<span class="nc bnc" id="L225" title="All 2 branches missed.">                || request.envPath().isPresent()) {</span>
+<span class="nc" id="L226">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_worker_selection_conflict&quot;, &quot;--all cannot be used with --board, --workflow, or --env.&quot;);
         }
-<span class="nc bnc" id="L255" title="All 2 branches missed.">        if (manifest.boards().isEmpty()) {</span>
-<span class="nc" id="L256">            throw new TrelloBoardSetupException(</span>
-                    &quot;setup_worker_board_not_found&quot;, &quot;No Trello boards are connected to Symphony.&quot;);
+<span class="nc bnc" id="L229" title="All 2 branches missed.">        if (manifest.boards().isEmpty()) {</span>
+<span class="nc" id="L230">            throw new TrelloBoardSetupException(</span>
+                    ConnectedWorkflowResolver.BOARD_NOT_FOUND_CODE, &quot;No Trello boards are connected to Symphony.&quot;);
         }
-<span class="nc bnc" id="L259" title="All 2 branches missed.">        for (ConnectedBoard board : manifest.boards()) {</span>
+<span class="nc bnc" id="L233" title="All 2 branches missed.">        for (ConnectedBoard board : manifest.boards()) {</span>
             // Plain branching because the absent branch starts the worker with checked IO.
-<span class="nc" id="L261">            Optional&lt;ConnectedBoard&gt; managedElsewhere = boardManagedByAnotherRunningWorkflow(paths, manifest, board);</span>
-<span class="nc bnc" id="L262" title="All 2 branches missed.">            if (managedElsewhere.isPresent()) {</span>
-<span class="nc" id="L263">                ConnectedBoard running = managedElsewhere.get();</span>
-<span class="nc" id="L264">                out.println(&quot;Skipped workflow file because Trello board &quot;</span>
-<span class="nc" id="L265">                        + DisplayNames.quotedName(running.boardName())</span>
+<span class="nc" id="L235">            Optional&lt;ConnectedBoard&gt; managedElsewhere = boardManagedByAnotherRunningWorkflow(paths, manifest, board);</span>
+<span class="nc bnc" id="L236" title="All 2 branches missed.">            if (managedElsewhere.isPresent()) {</span>
+<span class="nc" id="L237">                ConnectedBoard running = managedElsewhere.get();</span>
+<span class="nc" id="L238">                out.println(&quot;Skipped workflow file because Trello board &quot;</span>
+<span class="nc" id="L239">                        + DisplayNames.quotedName(running.boardName())</span>
                         + &quot; is already managed by another running workflow.&quot;);
-<span class="nc" id="L267">                continue;</span>
+<span class="nc" id="L241">                continue;</span>
             }
-<span class="nc bnc" id="L269" title="All 2 branches missed.">            Path envPath = (board.envPath() == null ? paths.defaultEnvPath() : board.envPath())</span>
-<span class="nc" id="L270">                    .toAbsolutePath()</span>
-<span class="nc" id="L271">                    .normalize();</span>
-<span class="nc" id="L272">            start(paths, board, envPath, out);</span>
-<span class="nc" id="L273">        }</span>
-<span class="nc" id="L274">    }</span>
+<span class="nc bnc" id="L243" title="All 2 branches missed.">            Path envPath = (board.envPath() == null ? paths.defaultEnvPath() : board.envPath())</span>
+<span class="nc" id="L244">                    .toAbsolutePath()</span>
+<span class="nc" id="L245">                    .normalize();</span>
+<span class="nc" id="L246">            start(paths, board, envPath, out);</span>
+<span class="nc" id="L247">        }</span>
+<span class="nc" id="L248">    }</span>
 
     void start(LocalWorkerPaths paths, ConnectedBoard board, Path envPath, PrintStream out) throws IOException {
-<span class="nc" id="L277">        start(paths, board, envPath, false, out);</span>
-<span class="nc" id="L278">    }</span>
+<span class="nc" id="L251">        start(paths, board, envPath, false, out);</span>
+<span class="nc" id="L252">    }</span>
 
     private void start(
             LocalWorkerPaths paths, ConnectedBoard board, Path envPath, boolean explicitEnvOverride, PrintStream out)
             throws IOException {
-<span class="nc" id="L283">        validateWorkerWorkflowPath(board.workflowPath());</span>
-<span class="nc" id="L284">        validateWorkerEnvPath(envPath);</span>
-<span class="nc" id="L285">        workflowConfig.requireLaunchableWorkflowFile(board.workflowPath());</span>
-<span class="nc" id="L286">        EnvironmentSources workflowEnvironment = WorkflowEnvironmentResolver.resolver(environment, envPath);</span>
-<span class="nc" id="L287">        var store = new ManagedProcessStore(paths.stateHome());</span>
-<span class="nc" id="L288">        ManagedProcessStore.ManagedProcessFiles files = store.files(board.workflowPath());</span>
-<span class="nc" id="L289">        Files.createDirectories(paths.stateHome());</span>
-<span class="nc" id="L290">        startWithProcessLock(paths, board, envPath, explicitEnvOverride, out, store, files, workflowEnvironment);</span>
-<span class="nc" id="L291">    }</span>
+<span class="nc" id="L257">        try (var ignored = new ConnectedBoardRepository(paths.manifestPath()).lock()) {</span>
+<span class="nc" id="L258">            startConnected(paths, board, envPath, explicitEnvOverride, out);</span>
+        }
+<span class="nc" id="L260">    }</span>
+
+    private void startConnected(
+            LocalWorkerPaths paths, ConnectedBoard board, Path envPath, boolean explicitEnvOverride, PrintStream out)
+            throws IOException {
+<span class="nc bnc" id="L265" title="All 2 branches missed.">        if (!ManagedWorkflowImport.managed(board.workflowPath(), paths.configDir())) {</span>
+<span class="nc" id="L266">            board = importWorkflow(paths, board.workflowPath(), envPath, Optional.of(envPath), out);</span>
+        }
+<span class="nc" id="L268">        validateWorkerWorkflowPath(board.workflowPath());</span>
+<span class="nc" id="L269">        validateWorkerEnvPath(envPath);</span>
+<span class="nc" id="L270">        workflowConfig.requireLaunchableWorkflowFile(board.workflowPath());</span>
+<span class="nc" id="L271">        EnvironmentSources workflowEnvironment = WorkflowEnvironmentResolver.resolver(environment, envPath);</span>
+<span class="nc" id="L272">        var store = new ManagedProcessStore(paths.stateHome());</span>
+<span class="nc" id="L273">        ManagedProcessStore.ManagedProcessFiles files = store.files(board.workflowPath());</span>
+<span class="nc" id="L274">        Files.createDirectories(paths.stateHome());</span>
+<span class="nc" id="L275">        startWithProcessLock(paths, board, envPath, explicitEnvOverride, out, store, files, workflowEnvironment);</span>
+<span class="nc" id="L276">        settleUpdateRestart(paths, board, out);</span>
+<span class="nc" id="L277">    }</span>
+
+    /// The worker already runs or stopped as asked, so a record that cannot be updated is reported
+    /// instead of failing the command.
+    private static void settleUpdateRestart(LocalWorkerPaths paths, ConnectedBoard board, PrintStream out) {
+        try {
+<span class="nc" id="L283">            var record = new UpdateRestartRecord(paths.configDir());</span>
+<span class="nc" id="L284">            record.forget(board.workflowPath());</span>
+<span class="nc bnc" id="L285" title="All 2 branches missed.">            if (board.sourceWorkflowPath() != null) {</span>
+<span class="nc" id="L286">                record.forget(board.sourceWorkflowPath());</span>
+            }
+<span class="nc" id="L288">        } catch (IOException e) {</span>
+<span class="nc" id="L289">            out.println(SetupFailureCauses.withCause(</span>
+                    &quot;cannot update &quot; + UpdateRestartRecord.FILE_NAME
+                            + &quot;: the next installer update may start this worker again; delete the file in the config directory&quot;,
+                    e));
+<span class="nc" id="L293">        }</span>
+<span class="nc" id="L294">    }</span>
+
+    /// Records the start of a workflow that is imported first, because the import already resolves
+    /// its secret files. The process lock is released before the import: the import takes the
+    /// connected-board manifest lock, and other commands take the process lock while holding that one.
+    private ConnectedBoard importWorkflow(
+            LocalWorkerPaths paths, Path workflow, Path recordedEnvPath, Optional&lt;Path&gt; envPath, PrintStream out)
+            throws IOException {
+<span class="nc" id="L302">        workflowConfig.requireLaunchableWorkflowFile(workflow);</span>
+<span class="nc" id="L303">        validateWorkerEnvPath(recordedEnvPath);</span>
+<span class="nc" id="L304">        recordImportAttempt(paths, workflow, recordedEnvPath);</span>
+<span class="nc" id="L305">        ManagedWorkflowImport.StopReplaced stop = replaced -&gt; {</span>
+<span class="nc" id="L306">            stopWorker(paths, new ManagedProcessStore(paths.stateHome()), replaced, out);</span>
+            // That stop also forgets the source, but this attempt can still fail and print its paths.
+<span class="nc" id="L308">            recordImportAttempt(paths, workflow, recordedEnvPath);</span>
+<span class="nc" id="L309">        };</span>
+<span class="nc" id="L310">        return workflowImport.connect(paths, workflow, envPath, stop, out);</span>
+    }
+
+    private static void recordImportAttempt(LocalWorkerPaths paths, Path workflow, Path envPath) throws IOException {
+<span class="nc" id="L314">        Files.createDirectories(paths.stateHome());</span>
+<span class="nc" id="L315">        var store = new ManagedProcessStore(paths.stateHome());</span>
+<span class="nc" id="L316">        try (var ignored = acquireProcessLock(store.files(workflow))) {</span>
+<span class="nc" id="L317">            store.recordStartAttempt(workflow, envPath);</span>
+        }
+<span class="nc" id="L319">    }</span>
+
+    /// A start from outside the config directory also records the source it imported, which has no
+    /// worker of its own. A source with a PID file is a worker that this stop did not reach.
+    private static void forgetImportAttempt(LocalWorkerPaths paths, ManagedProcessStore store, ConnectedBoard board)
+            throws IOException {
+<span class="nc" id="L325">        Path source = board.sourceWorkflowPath();</span>
+<span class="nc bnc" id="L326" title="All 4 branches missed.">        if (source == null || !Files.isDirectory(paths.stateHome())) {</span>
+<span class="nc" id="L327">            return;</span>
+        }
+<span class="nc" id="L329">        ManagedProcessStore.ManagedProcessFiles files = store.files(source);</span>
+<span class="nc" id="L330">        try (var ignored = acquireProcessLock(files)) {</span>
+<span class="nc bnc" id="L331" title="All 2 branches missed.">            if (!Files.exists(files.pidFile())) {</span>
+<span class="nc" id="L332">                store.deleteWorkflowPathRecord(files);</span>
+            }
+        }
+<span class="nc" id="L335">    }</span>
 
     private static void validateWorkerEnvPath(Path envPath) {
-<span class="nc bnc" id="L294" title="All 4 branches missed.">        if (Files.exists(envPath) &amp;&amp; !Files.isRegularFile(envPath)) {</span>
-<span class="nc" id="L295">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L338" title="All 4 branches missed.">        if (Files.exists(envPath) &amp;&amp; !Files.isRegularFile(envPath)) {</span>
+<span class="nc" id="L339">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_invalid_arguments&quot;, &quot;--env must point to a regular dotenv file.&quot;);
         }
-<span class="nc" id="L298">    }</span>
+<span class="nc" id="L342">    }</span>
 
     private static void validateWorkerWorkflowPath(Path workflowPath) {
-<span class="nc bnc" id="L301" title="All 4 branches missed.">        if (Files.exists(workflowPath) &amp;&amp; !Files.isRegularFile(workflowPath)) {</span>
-<span class="nc" id="L302">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L345" title="All 4 branches missed.">        if (Files.exists(workflowPath) &amp;&amp; !Files.isRegularFile(workflowPath)) {</span>
+<span class="nc" id="L346">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_invalid_arguments&quot;, &quot;--workflow must point to a regular workflow file.&quot;);
         }
-<span class="nc" id="L305">    }</span>
+<span class="nc" id="L349">    }</span>
 
     private void startWithProcessLock(
             LocalWorkerPaths paths,
@@ -314,12 +358,12 @@ final class LocalWorkerManager {
             ManagedProcessStore.ManagedProcessFiles files,
             EnvironmentSources workflowEnvironment)
             throws IOException {
-<span class="nc" id="L317">        try (var ignored = acquireProcessLock(files)) {</span>
+<span class="nc" id="L361">        try (var ignored = acquireProcessLock(files)) {</span>
             // Recorded before the workflow is resolved, so a failed start can still be looked up.
-<span class="nc" id="L319">            store.recordWorkflowPath(board.workflowPath());</span>
-<span class="nc" id="L320">            startLocked(paths, board, envPath, explicitEnvOverride, out, store, files, workflowEnvironment);</span>
+<span class="nc" id="L363">            store.recordStartAttempt(board.workflowPath(), envPath);</span>
+<span class="nc" id="L364">            startLocked(paths, board, envPath, explicitEnvOverride, out, store, files, workflowEnvironment);</span>
         }
-<span class="nc" id="L322">    }</span>
+<span class="nc" id="L366">    }</span>
 
     private void startLocked(
             LocalWorkerPaths paths,
@@ -331,24 +375,31 @@ final class LocalWorkerManager {
             ManagedProcessStore.ManagedProcessFiles files,
             EnvironmentSources workflowEnvironment)
             throws IOException {
-<span class="nc" id="L334">        int healthPort = healthChecker.managedHealthPort(board.workflowPath(), board.serverPort(), envPath);</span>
-<span class="nc" id="L335">        Optional&lt;WorkerCredentialUsage&gt; credentialUsage = workerCredentialUsage(board.workflowPath(), envPath);</span>
+<span class="nc" id="L378">        ConnectedBoard registered = ConnectedWorkflowResolver.select(</span>
+<span class="nc" id="L379">                loadLifecycleManifest(paths), Optional.empty(), Optional.of(board.workflowPath()), &quot;start&quot;);</span>
+<span class="nc bnc" id="L380" title="All 2 branches missed.">        if (!registered.equals(board)) {</span>
+<span class="nc" id="L381">            throw new TrelloBoardSetupException(</span>
+                    &quot;setup_connection_changed&quot;,
+                    &quot;cannot start connected board: its connection changed during startup; rerun start&quot;);
+        }
+<span class="nc" id="L385">        int healthPort = healthChecker.managedHealthPort(board.workflowPath(), board.serverPort(), envPath);</span>
+<span class="nc" id="L386">        Optional&lt;WorkerCredentialUsage&gt; credentialUsage = workerCredentialUsage(board.workflowPath(), envPath);</span>
 
-<span class="nc" id="L337">        Long existingPid = store.readPid(files.pidFile());</span>
-<span class="nc" id="L338">        boolean restartManagedWorker = false;</span>
+<span class="nc" id="L388">        Long existingPid = store.readPid(files.pidFile());</span>
+<span class="nc" id="L389">        boolean restartManagedWorker = false;</span>
         BoardHealth existingHealth;
-<span class="nc bnc" id="L340" title="All 4 branches missed.">        if (existingPid != null &amp;&amp; platform.isAlive(existingPid)) {</span>
-<span class="nc bnc" id="L341" title="All 2 branches missed.">            if (!platform.isManaged(existingPid, paths.appHome(), board.workflowPath())) {</span>
-<span class="nc" id="L342">                String pidToken = pathToken(paths, files.pidFile());</span>
-<span class="nc" id="L343">                throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L391" title="All 4 branches missed.">        if (existingPid != null &amp;&amp; platform.isAlive(existingPid)) {</span>
+<span class="nc bnc" id="L392" title="All 2 branches missed.">            if (!platform.isManaged(existingPid, paths.appHome(), board.workflowPath())) {</span>
+<span class="nc" id="L393">                String pidToken = pathToken(paths, files.pidFile());</span>
+<span class="nc" id="L394">                throw new TrelloBoardSetupException(</span>
                         &quot;setup_worker_pid_unmanaged&quot;,
                         &quot;State file belongs to another process for selected workflow file pid=&quot; + existingPid
-<span class="nc" id="L346">                                + &quot; pid_file_token=&quot; + pidToken + lookupHint(pidToken));</span>
+<span class="nc" id="L397">                                + &quot; pid_file_token=&quot; + pidToken + lookupHint(pidToken));</span>
             }
-<span class="nc" id="L348">            BoardHealth health =</span>
-<span class="nc" id="L349">                    healthChecker.workflowHealth(board.workflowPath(), board.boardId(), board.boardKey(), healthPort);</span>
-<span class="nc bnc" id="L350" title="All 2 branches missed.">            if (health.kind() == BoardHealthKind.SAME_WORKFLOW) {</span>
-<span class="nc" id="L351">                handleSameWorkflowWorker(</span>
+<span class="nc" id="L399">            BoardHealth health =</span>
+<span class="nc" id="L400">                    healthChecker.workflowHealth(board.workflowPath(), board.boardId(), board.boardKey(), healthPort);</span>
+<span class="nc bnc" id="L401" title="All 2 branches missed.">            if (health.kind() == BoardHealthKind.SAME_WORKFLOW) {</span>
+<span class="nc" id="L402">                handleSameWorkflowWorker(</span>
                         paths,
                         board,
                         envPath,
@@ -357,96 +408,101 @@ final class LocalWorkerManager {
                         store,
                         files,
                         out,
-<span class="nc" id="L360">                        Optional.of(existingPid));</span>
-<span class="nc" id="L361">                return;</span>
+<span class="nc" id="L411">                        Optional.of(existingPid));</span>
+<span class="nc" id="L412">                return;</span>
             }
-<span class="nc" id="L363">            existingHealth = health;</span>
-<span class="nc" id="L364">            restartManagedWorker = true;</span>
-<span class="nc" id="L365">        } else {</span>
-<span class="nc" id="L366">            existingHealth =</span>
-<span class="nc" id="L367">                    healthChecker.workflowHealth(board.workflowPath(), board.boardId(), board.boardKey(), healthPort);</span>
+<span class="nc" id="L414">            existingHealth = health;</span>
+<span class="nc" id="L415">            restartManagedWorker = true;</span>
+<span class="nc" id="L416">        } else {</span>
+<span class="nc" id="L417">            existingHealth =</span>
+<span class="nc" id="L418">                    healthChecker.workflowHealth(board.workflowPath(), board.boardId(), board.boardKey(), healthPort);</span>
         }
 
-<span class="nc bnc" id="L370" title="All 2 branches missed.">        if (existingHealth.kind() == BoardHealthKind.SAME_WORKFLOW) {</span>
-<span class="nc" id="L371">            handleSameWorkflowWorker(</span>
-<span class="nc" id="L372">                    paths, board, envPath, explicitEnvOverride, existingHealth, store, files, out, Optional.empty());</span>
-<span class="nc" id="L373">            return;</span>
+<span class="nc bnc" id="L421" title="All 2 branches missed.">        if (existingHealth.kind() == BoardHealthKind.SAME_WORKFLOW) {</span>
+<span class="nc" id="L422">            handleSameWorkflowWorker(</span>
+<span class="nc" id="L423">                    paths, board, envPath, explicitEnvOverride, existingHealth, store, files, out, Optional.empty());</span>
+<span class="nc" id="L424">            return;</span>
         }
 
-<span class="nc" id="L376">        boolean workflowServerPortUsed = workflowServerPortUsed(envPath);</span>
-<span class="nc" id="L377">        EffectiveConfig launchConfig = workflowConfig.prepareLaunchWorkflow(</span>
-<span class="nc" id="L378">                board.workflowPath(), workflowEnvironment, workflowServerPortUsed, paths.configDir());</span>
-<span class="nc" id="L379">        credentialUsage.ifPresent(usage -&gt; validateWorkerCredentials(usage, &quot;worker start&quot;));</span>
-<span class="nc" id="L380">        workflowConfig.validateLaunchDispatch(launchConfig);</span>
+<span class="nc" id="L427">        boolean workflowServerPortUsed = workflowServerPortUsed(envPath);</span>
+<span class="nc" id="L428">        EffectiveConfig launchConfig = workflowConfig.prepareConnectedWorkflow(</span>
+<span class="nc" id="L429">                board, workflowEnvironment, workflowServerPortUsed, paths.configDir());</span>
+<span class="nc" id="L430">        credentialUsage.ifPresent(usage -&gt; validateWorkerCredentials(usage, &quot;worker start&quot;));</span>
+<span class="nc" id="L431">        workflowConfig.validateLaunchDispatch(launchConfig);</span>
+<span class="nc" id="L432">        requireSelectedBoard(board, launchConfig);</span>
 
-<span class="nc bnc" id="L382" title="All 2 branches missed.">        if (!restartManagedWorker) {</span>
-<span class="nc" id="L383">            rejectPortConflict(board, existingHealth, healthPort);</span>
+<span class="nc bnc" id="L434" title="All 2 branches missed.">        if (!restartManagedWorker) {</span>
+<span class="nc" id="L435">            rejectPortConflict(board, existingHealth, healthPort);</span>
         }
 
-<span class="nc" id="L386">        verifyTrelloCredentialsBeforeLaunch(launchConfig, credentialUsage);</span>
-<span class="nc bnc" id="L387" title="All 2 branches missed.">        if (restartManagedWorker) {</span>
-<span class="nc" id="L388">            stopPid(store, files, existingPid);</span>
-<span class="nc" id="L389">            BoardHealth postStopHealth =</span>
-<span class="nc" id="L390">                    healthChecker.workflowHealth(board.workflowPath(), board.boardId(), board.boardKey(), healthPort);</span>
-<span class="nc bnc" id="L391" title="All 2 branches missed.">            if (handlePostStopHealth(paths, board, envPath, explicitEnvOverride, store, files, out, postStopHealth)) {</span>
-<span class="nc" id="L392">                return;</span>
+<span class="nc" id="L438">        verifyTrelloCredentialsBeforeLaunch(launchConfig, credentialUsage);</span>
+<span class="nc bnc" id="L439" title="All 2 branches missed.">        if (restartManagedWorker) {</span>
+<span class="nc" id="L440">            stopPid(store, files, existingPid);</span>
+<span class="nc" id="L441">            BoardHealth postStopHealth =</span>
+<span class="nc" id="L442">                    healthChecker.workflowHealth(board.workflowPath(), board.boardId(), board.boardKey(), healthPort);</span>
+<span class="nc bnc" id="L443" title="All 2 branches missed.">            if (handlePostStopHealth(paths, board, envPath, explicitEnvOverride, store, files, out, postStopHealth)) {</span>
+<span class="nc" id="L444">                return;</span>
             }
-<span class="nc bnc" id="L394" title="All 4 branches missed.">        } else if (existingPid != null &amp;&amp; !platform.isAlive(existingPid)) {</span>
-<span class="nc" id="L395">            store.deletePid(files.pidFile());</span>
+<span class="nc bnc" id="L446" title="All 4 branches missed.">        } else if (existingPid != null &amp;&amp; !platform.isAlive(existingPid)) {</span>
+<span class="nc" id="L447">            store.deletePid(files.pidFile());</span>
         }
 
-<span class="nc" id="L398">        List&lt;String&gt; command = List.of(</span>
-<span class="nc" id="L399">                javaExecutable(),</span>
+<span class="nc" id="L450">        List&lt;String&gt; command = List.of(</span>
+<span class="nc" id="L451">                javaExecutable(),</span>
                 // Telemetry platform detection uses the Foreign Function and Memory API; without this
                 // flag the JDK prints a restricted-method warning into the worker log.
                 ENABLE_NATIVE_ACCESS_FLAG,
-<span class="nc" id="L403">                &quot;-Dsymphony.trello.managed.app_home=&quot; + paths.appHome(),</span>
+<span class="nc" id="L455">                &quot;-Dsymphony.trello.managed.app_home=&quot; + paths.appHome(),</span>
                 &quot;-jar&quot;,
-<span class="nc" id="L405">                paths.appHome().resolve(&quot;target/quarkus-app/quarkus-run.jar&quot;).toString(),</span>
-<span class="nc" id="L406">                board.workflowPath().toString());</span>
-<span class="nc" id="L407">        Map&lt;String, String&gt; processEnvironment = Map.of(</span>
+<span class="nc" id="L457">                paths.appHome().resolve(&quot;target/quarkus-app/quarkus-run.jar&quot;).toString(),</span>
+<span class="nc" id="L458">                board.workflowPath().toString());</span>
+<span class="nc" id="L459">        Map&lt;String, String&gt; processEnvironment = Map.of(</span>
+                APP_HOME_ENV,
+<span class="nc" id="L461">                paths.appHome().toString(),</span>
                 &quot;SYMPHONY_TRELLO_DOTENV&quot;,
-<span class="nc" id="L409">                envPath.toString(),</span>
+<span class="nc" id="L463">                envPath.toString(),</span>
                 CONFIG_DIR_ENV,
-<span class="nc" id="L411">                paths.configDir().toString(),</span>
+<span class="nc" id="L465">                paths.configDir().toString(),</span>
+                MANIFEST_ENV,
+<span class="nc" id="L467">                paths.manifestPath().toString(),</span>
                 WORKSPACE_ROOT_ENV,
-<span class="nc" id="L413">                paths.workspaceRoot().toString(),</span>
+<span class="nc" id="L469">                paths.workspaceRoot().toString(),</span>
                 STATE_HOME_ENV,
-<span class="nc" id="L415">                paths.stateHome().toString());</span>
-<span class="nc" id="L416">        StartupLogOffsets logOffsets = StartupLogOffsets.capture(files);</span>
-<span class="nc" id="L417">        ManagedProcessHandle handle =</span>
-<span class="nc" id="L418">                platform.start(command, paths.appHome(), processEnvironment, files.stdoutLog(), files.stderrLog());</span>
-<span class="nc" id="L419">        store.writePid(files.pidFile(), handle.pid());</span>
-<span class="nc" id="L420">        BoardHealth health = healthChecker.waitForSameWorkflow(board, healthPort, () -&gt; platform.isAlive(handle.pid()));</span>
-<span class="nc bnc" id="L421" title="All 2 branches missed.">        if (health.kind() != BoardHealthKind.SAME_WORKFLOW) {</span>
-<span class="nc" id="L422">            stopPid(store, files, handle.pid());</span>
-<span class="nc" id="L423">            throwKnownStartupFailure(files, logOffsets, platform.appendsToExistingLogs(), credentialUsage);</span>
-<span class="nc" id="L424">            throw new TrelloBoardSetupException(</span>
+<span class="nc" id="L471">                paths.stateHome().toString());</span>
+<span class="nc" id="L472">        StartupLogOffsets logOffsets = StartupLogOffsets.capture(files);</span>
+<span class="nc" id="L473">        ManagedProcessHandle handle =</span>
+<span class="nc" id="L474">                platform.start(command, paths.appHome(), processEnvironment, files.stdoutLog(), files.stderrLog());</span>
+<span class="nc" id="L475">        store.writePid(files.pidFile(), handle.pid());</span>
+<span class="nc" id="L476">        BoardHealth health = healthChecker.waitForSameWorkflow(board, healthPort, () -&gt; platform.isAlive(handle.pid()));</span>
+<span class="nc bnc" id="L477" title="All 2 branches missed.">        if (health.kind() != BoardHealthKind.SAME_WORKFLOW) {</span>
+<span class="nc" id="L478">            stopPid(store, files, handle.pid());</span>
+<span class="nc" id="L479">            throwKnownStartupFailure(files, logOffsets, platform.appendsToExistingLogs(), credentialUsage);</span>
+<span class="nc" id="L480">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_start_unhealthy&quot;,
-<span class="nc" id="L426">                    &quot;Symphony start returned successfully, but &quot; + LocalHealthChecker.localStateUrl(health.port())</span>
+<span class="nc" id="L482">                    &quot;Symphony start returned successfully, but &quot; + LocalHealthChecker.localStateUrl(health.port())</span>
                             + &quot; did not report the expected workflow and board for &quot;
-<span class="nc" id="L428">                            + DisplayNames.quotedName(board.boardName()) + &quot;. Run symphony-trello diagnostics &quot;</span>
+<span class="nc" id="L484">                            + DisplayNames.quotedName(board.boardName()) + &quot;. Run symphony-trello diagnostics &quot;</span>
                             + &quot;to collect safe troubleshooting details, or rerun symphony-trello logs with the same &quot;
                             + &quot;board or workflow selector for local log output.&quot;
-<span class="nc" id="L431">                            + startupPrivateContextHint(paths, board, files));</span>
+<span class="nc" id="L487">                            + startupPrivateContextHint(paths, board, files));</span>
         }
-<span class="nc bnc" id="L433" title="All 2 branches missed.">        if (!platform.isAlive(handle.pid())</span>
-<span class="nc bnc" id="L434" title="All 2 branches missed.">                || !platform.isManaged(handle.pid(), paths.appHome(), board.workflowPath())) {</span>
-<span class="nc" id="L435">            stopStartedProcess(store, files, handle.pid());</span>
-<span class="nc" id="L436">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L489" title="All 2 branches missed.">        if (!platform.isAlive(handle.pid())</span>
+<span class="nc bnc" id="L490" title="All 2 branches missed.">                || !platform.isManaged(handle.pid(), paths.appHome(), board.workflowPath())) {</span>
+<span class="nc" id="L491">            stopStartedProcess(store, files, handle.pid());</span>
+<span class="nc" id="L492">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_start_unhealthy&quot;,
                     &quot;Symphony reported the expected workflow and board on &quot;
-<span class="nc" id="L439">                            + LocalHealthChecker.localStateUrl(health.port())</span>
+<span class="nc" id="L495">                            + LocalHealthChecker.localStateUrl(health.port())</span>
                             + &quot;, but the newly started managed process is not running for this install. &quot;
                             + &quot;Run symphony-trello diagnostics to collect safe troubleshooting details, &quot;
                             + &quot;or rerun symphony-trello logs with the same board or workflow selector for local log output.&quot;
-<span class="nc" id="L443">                            + startupPrivateContextHint(paths, board, files));</span>
+<span class="nc" id="L499">                            + startupPrivateContextHint(paths, board, files));</span>
         }
-<span class="nc" id="L445">        out.println(&quot;Started Symphony for Trello: &quot; + DisplayNames.quotedName(board.boardName()));</span>
-<span class="nc" id="L446">    }</span>
+<span class="nc" id="L501">        out.println(&quot;Started Symphony for Trello: &quot; + DisplayNames.quotedName(board.boardName()));</span>
+<span class="nc" id="L502">    }</span>
 
     private boolean workflowServerPortUsed(Path envPath) {
-<span class="nc" id="L449">        return healthChecker.externalHttpPortOverrideSource(envPath).isEmpty();</span>
+<span class="nc" id="L505">        return healthChecker.externalHttpPortOverrideSource(envPath).isEmpty();</span>
     }
 
     private boolean handlePostStopHealth(
@@ -459,14 +515,14 @@ final class LocalWorkerManager {
             PrintStream out,
             BoardHealth postStopHealth)
             throws IOException {
-<span class="nc bnc" id="L462" title="All 3 branches missed.">        return switch (postStopHealth.kind()) {</span>
-<span class="nc" id="L463">            case STOPPED -&gt; false;</span>
+<span class="nc bnc" id="L518" title="All 3 branches missed.">        return switch (postStopHealth.kind()) {</span>
+<span class="nc" id="L519">            case STOPPED -&gt; false;</span>
             case PORT_USED, WRONG_WORKFLOW -&gt; {
-<span class="nc" id="L465">                rejectPortConflict(board, postStopHealth, postStopHealth.port());</span>
-<span class="nc" id="L466">                yield true;</span>
+<span class="nc" id="L521">                rejectPortConflict(board, postStopHealth, postStopHealth.port());</span>
+<span class="nc" id="L522">                yield true;</span>
             }
             case SAME_WORKFLOW -&gt; {
-<span class="nc" id="L469">                handleSameWorkflowWorker(</span>
+<span class="nc" id="L525">                handleSameWorkflowWorker(</span>
                         paths,
                         board,
                         envPath,
@@ -475,35 +531,35 @@ final class LocalWorkerManager {
                         store,
                         files,
                         out,
-<span class="nc" id="L478">                        Optional.empty());</span>
-<span class="nc" id="L479">                yield true;</span>
+<span class="nc" id="L534">                        Optional.empty());</span>
+<span class="nc" id="L535">                yield true;</span>
             }
         };
     }
 
     private static void rejectPortConflict(ConnectedBoard board, BoardHealth health, int healthPort) {
-<span class="nc bnc" id="L485" title="All 3 branches missed.">        switch (health.kind()) {</span>
+<span class="nc bnc" id="L541" title="All 3 branches missed.">        switch (health.kind()) {</span>
             case PORT_USED -&gt;
-<span class="nc" id="L487">                throw new TrelloBoardSetupException(</span>
+<span class="nc" id="L543">                throw new TrelloBoardSetupException(</span>
                         &quot;setup_worker_port_in_use&quot;,
                         &quot;Local HTTP status port &quot; + healthPort
                                 + &quot; is already in use by another process, so the worker for &quot;
-<span class="nc" id="L491">                                + DisplayNames.quotedName(board.boardName())</span>
+<span class="nc" id="L547">                                + DisplayNames.quotedName(board.boardName())</span>
                                 + &quot; cannot start.\nFree the port or change the workflow server.port, then rerun symphony-trello start.&quot;);
             case WRONG_WORKFLOW -&gt; {
-<span class="nc" id="L494">                String servingWorkflow = health.actualWorkflowPath()</span>
-<span class="nc" id="L495">                        .map(ignored -&gt; &quot; It currently serves another Symphony workflow.&quot;)</span>
-<span class="nc" id="L496">                        .orElse(&quot;&quot;);</span>
-<span class="nc" id="L497">                throw new TrelloBoardSetupException(</span>
+<span class="nc" id="L550">                String servingWorkflow = health.actualWorkflowPath()</span>
+<span class="nc" id="L551">                        .map(ignored -&gt; &quot; It currently serves another Symphony workflow.&quot;)</span>
+<span class="nc" id="L552">                        .orElse(&quot;&quot;);</span>
+<span class="nc" id="L553">                throw new TrelloBoardSetupException(</span>
                         &quot;setup_worker_port_in_use&quot;,
                         &quot;Local HTTP status port &quot; + healthPort
                                 + &quot; is already serving another Symphony workflow, so the worker for &quot;
-<span class="nc" id="L501">                                + DisplayNames.quotedName(board.boardName()) + &quot; cannot start.&quot; + servingWorkflow</span>
+<span class="nc" id="L557">                                + DisplayNames.quotedName(board.boardName()) + &quot; cannot start.&quot; + servingWorkflow</span>
                                 + &quot;\nStop that worker or change the workflow server.port, then rerun symphony-trello start.&quot;);
             }
             case SAME_WORKFLOW, STOPPED -&gt; {}
         }
-<span class="nc" id="L506">    }</span>
+<span class="nc" id="L562">    }</span>
 
     private void handleSameWorkflowWorker(
             LocalWorkerPaths paths,
@@ -516,17 +572,17 @@ final class LocalWorkerManager {
             PrintStream out,
             Optional&lt;Long&gt; recordedManagedPid)
             throws IOException {
-<span class="nc" id="L519">        printIgnoredEnvOverride(paths, board, envPath, explicitEnvOverride, out);</span>
-<span class="nc" id="L520">        recordedManagedPid.ifPresentOrElse(</span>
-<span class="nc" id="L521">                pid -&gt; out.println(&quot;Symphony for Trello is already running for &quot;</span>
-<span class="nc" id="L522">                        + DisplayNames.quotedName(board.boardName()) + &quot; pid=&quot; + pid),</span>
-<span class="nc" id="L523">                () -&gt; out.println(&quot;Symphony for Trello is already running for &quot;</span>
-<span class="nc" id="L524">                        + DisplayNames.quotedName(board.boardName()) + &quot; at &quot;</span>
-<span class="nc" id="L525">                        + LocalHealthChecker.localServerUrl(health.port())));</span>
-<span class="nc bnc" id="L526" title="All 2 branches missed.">        if (recordedManagedPid.isEmpty()) {</span>
-<span class="nc" id="L527">            repairOrReportUntrackedWorker(paths, board, health, store, files, out);</span>
+<span class="nc" id="L575">        printIgnoredEnvOverride(paths, board, envPath, explicitEnvOverride, out);</span>
+<span class="nc" id="L576">        recordedManagedPid.ifPresentOrElse(</span>
+<span class="nc" id="L577">                pid -&gt; out.println(&quot;Symphony for Trello is already running for &quot;</span>
+<span class="nc" id="L578">                        + DisplayNames.quotedName(board.boardName()) + &quot; pid=&quot; + pid),</span>
+<span class="nc" id="L579">                () -&gt; out.println(&quot;Symphony for Trello is already running for &quot;</span>
+<span class="nc" id="L580">                        + DisplayNames.quotedName(board.boardName()) + &quot; at &quot;</span>
+<span class="nc" id="L581">                        + LocalHealthChecker.localServerUrl(health.port())));</span>
+<span class="nc bnc" id="L582" title="All 2 branches missed.">        if (recordedManagedPid.isEmpty()) {</span>
+<span class="nc" id="L583">            repairOrReportUntrackedWorker(paths, board, health, store, files, out);</span>
         }
-<span class="nc" id="L529">    }</span>
+<span class="nc" id="L585">    }</span>
 
     private void repairOrReportUntrackedWorker(
             LocalWorkerPaths paths,
@@ -536,61 +592,61 @@ final class LocalWorkerManager {
             ManagedProcessStore.ManagedProcessFiles files,
             PrintStream out)
             throws IOException {
-<span class="nc" id="L539">        Optional&lt;Long&gt; verifiedPid = verifiedManagedWorkerPid(paths, board, health);</span>
+<span class="nc" id="L595">        Optional&lt;Long&gt; verifiedPid = verifiedManagedWorkerPid(paths, board, health);</span>
         // Plain branching because the present branch writes the pid file with checked IO.
-<span class="nc bnc" id="L541" title="All 2 branches missed.">        if (verifiedPid.isPresent()) {</span>
-<span class="nc" id="L542">            store.writePid(files.pidFile(), verifiedPid.get());</span>
-<span class="nc" id="L543">            out.println(&quot;Restored missing managed worker tracking pid=&quot; + verifiedPid.get());</span>
-<span class="nc" id="L544">            return;</span>
+<span class="nc bnc" id="L597" title="All 2 branches missed.">        if (verifiedPid.isPresent()) {</span>
+<span class="nc" id="L598">            store.writePid(files.pidFile(), verifiedPid.get());</span>
+<span class="nc" id="L599">            out.println(&quot;Restored missing managed worker tracking pid=&quot; + verifiedPid.get());</span>
+<span class="nc" id="L600">            return;</span>
         }
-<span class="nc" id="L546">        out.println(&quot;This worker is untracked because it has no managed pid for this install.&quot;);</span>
-<span class="nc" id="L547">        health.workerPid()</span>
-<span class="nc" id="L548">                .ifPresentOrElse(</span>
-<span class="nc" id="L549">                        pid -&gt; out.println(</span>
+<span class="nc" id="L602">        out.println(&quot;This worker is untracked because it has no managed pid for this install.&quot;);</span>
+<span class="nc" id="L603">        health.workerPid()</span>
+<span class="nc" id="L604">                .ifPresentOrElse(</span>
+<span class="nc" id="L605">                        pid -&gt; out.println(</span>
                                 &quot;Stop the worker process manually, then rerun symphony-trello start. Reported worker pid=&quot;
                                         + pid),
-<span class="nc" id="L552">                        () -&gt; out.println(&quot;Stop the worker process manually, then rerun symphony-trello start.&quot;));</span>
-<span class="nc" id="L553">    }</span>
+<span class="nc" id="L608">                        () -&gt; out.println(&quot;Stop the worker process manually, then rerun symphony-trello start.&quot;));</span>
+<span class="nc" id="L609">    }</span>
 
     private Optional&lt;Long&gt; verifiedManagedWorkerPid(LocalWorkerPaths paths, ConnectedBoard board, BoardHealth health) {
-<span class="nc bnc" id="L556" title="All 2 branches missed.">        if (health.kind() != BoardHealthKind.SAME_WORKFLOW) {</span>
-<span class="nc" id="L557">            return Optional.empty();</span>
+<span class="nc bnc" id="L612" title="All 2 branches missed.">        if (health.kind() != BoardHealthKind.SAME_WORKFLOW) {</span>
+<span class="nc" id="L613">            return Optional.empty();</span>
         }
-<span class="nc" id="L559">        return health.workerPid()</span>
-<span class="nc bnc" id="L560" title="All 4 branches missed.">                .filter(pid -&gt; platform.isAlive(pid) &amp;&amp; platform.isManaged(pid, paths.appHome(), board.workflowPath()));</span>
+<span class="nc" id="L615">        return health.workerPid()</span>
+<span class="nc bnc" id="L616" title="All 4 branches missed.">                .filter(pid -&gt; platform.isAlive(pid) &amp;&amp; platform.isManaged(pid, paths.appHome(), board.workflowPath()));</span>
     }
 
     private static void printIgnoredEnvOverride(
             LocalWorkerPaths paths, ConnectedBoard board, Path envPath, boolean explicitEnvOverride, PrintStream out) {
-<span class="nc bnc" id="L565" title="All 2 branches missed.">        if (!explicitEnvOverride) {</span>
-<span class="nc" id="L566">            return;</span>
+<span class="nc bnc" id="L621" title="All 2 branches missed.">        if (!explicitEnvOverride) {</span>
+<span class="nc" id="L622">            return;</span>
         }
-<span class="nc bnc" id="L568" title="All 2 branches missed.">        Path configuredEnvPath = (board.envPath() == null ? paths.defaultEnvPath() : board.envPath())</span>
-<span class="nc" id="L569">                .toAbsolutePath()</span>
-<span class="nc" id="L570">                .normalize();</span>
-<span class="nc bnc" id="L571" title="All 2 branches missed.">        if (PathsEqual.samePath(envPath, configuredEnvPath)) {</span>
-<span class="nc" id="L572">            return;</span>
+<span class="nc bnc" id="L624" title="All 2 branches missed.">        Path configuredEnvPath = (board.envPath() == null ? paths.defaultEnvPath() : board.envPath())</span>
+<span class="nc" id="L625">                .toAbsolutePath()</span>
+<span class="nc" id="L626">                .normalize();</span>
+<span class="nc bnc" id="L627" title="All 2 branches missed.">        if (PathsEqual.samePath(envPath, configuredEnvPath)) {</span>
+<span class="nc" id="L628">            return;</span>
         }
-<span class="nc" id="L574">        out.println(&quot;Supplied --env was not applied because Symphony for Trello is already running.&quot;);</span>
-<span class="nc" id="L575">        out.println(&quot;Stop and start this worker to use: &quot; + envPath);</span>
-<span class="nc" id="L576">    }</span>
+<span class="nc" id="L630">        out.println(&quot;Supplied --env was not applied because Symphony for Trello is already running.&quot;);</span>
+<span class="nc" id="L631">        out.println(&quot;Stop and start this worker to use: &quot; + envPath);</span>
+<span class="nc" id="L632">    }</span>
 
     private Optional&lt;WorkerCredentialUsage&gt; workerCredentialUsage(Path workflowPath, Path envPath) {
-<span class="nc" id="L579">        return workflowConfig</span>
-<span class="nc" id="L580">                .trackerCredentialReferences(workflowPath)</span>
-<span class="nc" id="L581">                .map(references -&gt; workerCredentialUsage(</span>
+<span class="nc" id="L635">        return workflowConfig</span>
+<span class="nc" id="L636">                .trackerCredentialReferences(workflowPath)</span>
+<span class="nc" id="L637">                .map(references -&gt; workerCredentialUsage(</span>
                         envPath,
-<span class="nc" id="L583">                        requiredEnvironmentCredential(references.apiKey(), TrelloEnvironment.API_KEY),</span>
-<span class="nc" id="L584">                        requiredEnvironmentCredential(references.apiToken(), TrelloEnvironment.API_TOKEN)));</span>
+<span class="nc" id="L639">                        requiredEnvironmentCredential(references.apiKey(), TrelloEnvironment.API_KEY),</span>
+<span class="nc" id="L640">                        requiredEnvironmentCredential(references.apiToken(), TrelloEnvironment.API_TOKEN)));</span>
     }
 
     private WorkerCredentialUsage workerCredentialUsage(
             Path envPath, Optional&lt;String&gt; apiKeyEnvironment, Optional&lt;String&gt; apiTokenEnvironment) {
-<span class="nc" id="L589">        var resolver = new TrelloCredentialResolver(environment, envPath);</span>
-<span class="nc" id="L590">        return new WorkerCredentialUsage(</span>
+<span class="nc" id="L645">        var resolver = new TrelloCredentialResolver(environment, envPath);</span>
+<span class="nc" id="L646">        return new WorkerCredentialUsage(</span>
                 envPath,
-<span class="nc" id="L592">                workerCredential(resolver, apiKeyEnvironment, TrelloEnvironment.API_KEY),</span>
-<span class="nc" id="L593">                workerCredential(resolver, apiTokenEnvironment, TrelloEnvironment.API_TOKEN));</span>
+<span class="nc" id="L648">                workerCredential(resolver, apiKeyEnvironment, TrelloEnvironment.API_KEY),</span>
+<span class="nc" id="L649">                workerCredential(resolver, apiTokenEnvironment, TrelloEnvironment.API_TOKEN));</span>
     }
 
     /// The worker reads a credential from the shell environment or the credential file only when
@@ -598,27 +654,27 @@ final class LocalWorkerManager {
     /// variable for a workflow-configured value, as the remediation hints expect.
     private static CredentialValue workerCredential(
             TrelloCredentialResolver resolver, Optional&lt;String&gt; environmentName, String defaultEnvironmentName) {
-<span class="nc" id="L601">        return environmentName</span>
-<span class="nc" id="L602">                .map(name -&gt; resolver.resolve(name, Optional.empty()))</span>
-<span class="nc" id="L603">                .orElseGet(() -&gt; CredentialValue.workflowConfig(defaultEnvironmentName));</span>
+<span class="nc" id="L657">        return environmentName</span>
+<span class="nc" id="L658">                .map(name -&gt; resolver.resolve(name, Optional.empty()))</span>
+<span class="nc" id="L659">                .orElseGet(() -&gt; CredentialValue.workflowConfig(defaultEnvironmentName));</span>
     }
 
     private void verifyTrelloCredentialsBeforeLaunch(
             EffectiveConfig launchConfig, Optional&lt;WorkerCredentialUsage&gt; credentialUsage) {
         try {
-<span class="nc" id="L609">            credentialPreflight.verify(</span>
-<span class="nc" id="L610">                    URI.create(launchConfig.tracker().endpoint()),</span>
-<span class="nc" id="L611">                    launchConfig.tracker().apiKey(),</span>
-<span class="nc" id="L612">                    launchConfig.tracker().apiToken());</span>
-<span class="nc" id="L613">        } catch (TrelloBoardSetupException e) {</span>
-<span class="nc bnc" id="L614" title="All 2 branches missed.">            if (isCredentialFailure(e)) {</span>
-<span class="nc" id="L615">                throw withCredentialContext(e, credentialUsage);</span>
+<span class="nc" id="L665">            credentialPreflight.verify(</span>
+<span class="nc" id="L666">                    URI.create(launchConfig.tracker().endpoint()),</span>
+<span class="nc" id="L667">                    launchConfig.tracker().apiKey(),</span>
+<span class="nc" id="L668">                    launchConfig.tracker().apiToken());</span>
+<span class="nc" id="L669">        } catch (TrelloBoardSetupException e) {</span>
+<span class="nc bnc" id="L670" title="All 2 branches missed.">            if (isCredentialFailure(e)) {</span>
+<span class="nc" id="L671">                throw withCredentialContext(e, credentialUsage);</span>
             }
-<span class="nc bnc" id="L617" title="All 2 branches missed.">            if (isMalformedCredentialRejection(e)) {</span>
+<span class="nc bnc" id="L673" title="All 2 branches missed.">            if (isMalformedCredentialRejection(e)) {</span>
                 // The preflight request only carries the resolved key and token, so a Trello
                 // invalid-request rejection here means the resolved credential values are
                 // malformed, not that the request shape is wrong.
-<span class="nc" id="L621">                throw withCredentialContext(</span>
+<span class="nc" id="L677">                throw withCredentialContext(</span>
                         new TrelloBoardSetupException(
                                 &quot;trello_auth_failed&quot;,
                                 &quot;Trello rejected the resolved API credentials while starting Symphony.&quot;,
@@ -627,83 +683,83 @@ final class LocalWorkerManager {
             }
             // Transport or transient Trello API problems must not block the launch; the worker
             // retries them and the post-start health check still classifies startup failures.
-<span class="nc" id="L630">        }</span>
-<span class="nc" id="L631">    }</span>
+<span class="nc" id="L686">        }</span>
+<span class="nc" id="L687">    }</span>
 
     private static boolean isCredentialFailure(TrelloBoardSetupException e) {
-<span class="nc bnc" id="L634" title="All 4 branches missed.">        return &quot;trello_auth_failed&quot;.equals(e.code()) || &quot;trello_permission_denied&quot;.equals(e.code());</span>
+<span class="nc bnc" id="L690" title="All 4 branches missed.">        return &quot;trello_auth_failed&quot;.equals(e.code()) || &quot;trello_permission_denied&quot;.equals(e.code());</span>
     }
 
     private static boolean isMalformedCredentialRejection(TrelloBoardSetupException e) {
-<span class="nc" id="L638">        return &quot;trello_invalid_request&quot;.equals(e.code());</span>
+<span class="nc" id="L694">        return &quot;trello_invalid_request&quot;.equals(e.code());</span>
     }
 
     private static TrelloBoardSetupException withCredentialContext(
             TrelloBoardSetupException exception, Optional&lt;WorkerCredentialUsage&gt; credentialUsage) {
-<span class="nc" id="L643">        return credentialUsage</span>
-<span class="nc" id="L644">                .map(usage -&gt; exception</span>
-<span class="nc" id="L645">                        .withDotenvPath(usage.envPath())</span>
-<span class="nc" id="L646">                        .withTrelloCredentialEnvironmentNames(</span>
-<span class="nc" id="L647">                                usage.apiKey().name(), usage.apiToken().name())</span>
-<span class="nc" id="L648">                        .withTrelloCredentialSources(</span>
-<span class="nc" id="L649">                                usage.apiKey().source(), usage.apiToken().source()))</span>
-<span class="nc" id="L650">                .orElse(exception);</span>
+<span class="nc" id="L699">        return credentialUsage</span>
+<span class="nc" id="L700">                .map(usage -&gt; exception</span>
+<span class="nc" id="L701">                        .withDotenvPath(usage.envPath())</span>
+<span class="nc" id="L702">                        .withTrelloCredentialEnvironmentNames(</span>
+<span class="nc" id="L703">                                usage.apiKey().name(), usage.apiToken().name())</span>
+<span class="nc" id="L704">                        .withTrelloCredentialSources(</span>
+<span class="nc" id="L705">                                usage.apiKey().source(), usage.apiToken().source()))</span>
+<span class="nc" id="L706">                .orElse(exception);</span>
     }
 
     /// `purpose` completes &quot;Missing Trello credentials for ...&quot;, so an error names the command
     /// that needed them.
     private void validateWorkerCredentials(WorkerCredentialUsage usage, String purpose) {
-<span class="nc bnc" id="L656" title="All 2 branches missed.">        boolean hasApiKey = usage.apiKey().source() != TrelloCredentialSource.MISSING;</span>
-<span class="nc bnc" id="L657" title="All 2 branches missed.">        boolean hasApiToken = usage.apiToken().source() != TrelloCredentialSource.MISSING;</span>
-<span class="nc bnc" id="L658" title="All 4 branches missed.">        if (!hasApiKey &amp;&amp; !hasApiToken) {</span>
-<span class="nc" id="L659">            throw missingWorkerCredentialException(</span>
+<span class="nc bnc" id="L712" title="All 2 branches missed.">        boolean hasApiKey = usage.apiKey().source() != TrelloCredentialSource.MISSING;</span>
+<span class="nc bnc" id="L713" title="All 2 branches missed.">        boolean hasApiToken = usage.apiToken().source() != TrelloCredentialSource.MISSING;</span>
+<span class="nc bnc" id="L714" title="All 4 branches missed.">        if (!hasApiKey &amp;&amp; !hasApiToken) {</span>
+<span class="nc" id="L715">            throw missingWorkerCredentialException(</span>
                     &quot;setup_worker_missing_trello_credentials&quot;,
                     &quot;Missing Trello credentials for &quot; + purpose + &quot;.&quot;,
                     usage);
         }
-<span class="nc bnc" id="L664" title="All 2 branches missed.">        if (!hasApiKey) {</span>
-<span class="nc" id="L665">            throw missingWorkerCredentialException(</span>
+<span class="nc bnc" id="L720" title="All 2 branches missed.">        if (!hasApiKey) {</span>
+<span class="nc" id="L721">            throw missingWorkerCredentialException(</span>
                     &quot;setup_worker_missing_api_key&quot;, &quot;Missing Trello API key for &quot; + purpose + &quot;.&quot;, usage);
         }
-<span class="nc bnc" id="L668" title="All 2 branches missed.">        if (!hasApiToken) {</span>
-<span class="nc" id="L669">            throw missingWorkerCredentialException(</span>
+<span class="nc bnc" id="L724" title="All 2 branches missed.">        if (!hasApiToken) {</span>
+<span class="nc" id="L725">            throw missingWorkerCredentialException(</span>
                     &quot;setup_worker_missing_api_token&quot;, &quot;Missing Trello API token for &quot; + purpose + &quot;.&quot;, usage);
         }
-<span class="nc" id="L672">        requireLiteralCredentialFileValue(usage.envPath(), usage.apiKey());</span>
-<span class="nc" id="L673">        requireLiteralCredentialFileValue(usage.envPath(), usage.apiToken());</span>
-<span class="nc" id="L674">    }</span>
+<span class="nc" id="L728">        requireLiteralCredentialFileValue(usage.envPath(), usage.apiKey());</span>
+<span class="nc" id="L729">        requireLiteralCredentialFileValue(usage.envPath(), usage.apiToken());</span>
+<span class="nc" id="L730">    }</span>
 
     /// Runs the shared credential-file check after the missing-credential checks and before the
     /// Trello credential preflight and the worker launch, so a reference-looking value fails
     /// locally instead of reaching Trello as a literal credential.
     private static void requireLiteralCredentialFileValue(Path envPath, CredentialValue credential) {
         try {
-<span class="nc" id="L681">            credential.requireLiteralCredentialFileValue();</span>
-<span class="nc" id="L682">        } catch (TrelloBoardSetupException e) {</span>
+<span class="nc" id="L737">            credential.requireLiteralCredentialFileValue();</span>
+<span class="nc" id="L738">        } catch (TrelloBoardSetupException e) {</span>
             // withDotenvPath copies code, message, and cause into a context-enriched copy,
             // and the fresh trace still names this rejection site.
-<span class="nc" id="L685">            throw e.withDotenvPath(envPath); // NOPMD - PreserveStackTrace: enriched copy</span>
-<span class="nc" id="L686">        }</span>
-<span class="nc" id="L687">    }</span>
+<span class="nc" id="L741">            throw e.withDotenvPath(envPath); // NOPMD - PreserveStackTrace: enriched copy</span>
+<span class="nc" id="L742">        }</span>
+<span class="nc" id="L743">    }</span>
 
     private static TrelloBoardSetupException missingWorkerCredentialException(
             String code, String message, WorkerCredentialUsage usage) {
-<span class="nc" id="L691">        return new TrelloBoardSetupException(code, message)</span>
-<span class="nc" id="L692">                .withDotenvPath(usage.envPath())</span>
-<span class="nc" id="L693">                .withTrelloCredentialEnvironmentNames(</span>
-<span class="nc" id="L694">                        usage.apiKey().name(), usage.apiToken().name());</span>
+<span class="nc" id="L747">        return new TrelloBoardSetupException(code, message)</span>
+<span class="nc" id="L748">                .withDotenvPath(usage.envPath())</span>
+<span class="nc" id="L749">                .withTrelloCredentialEnvironmentNames(</span>
+<span class="nc" id="L750">                        usage.apiKey().name(), usage.apiToken().name());</span>
     }
 
     private static Optional&lt;String&gt; requiredEnvironmentCredential(
             Optional&lt;String&gt; configuredValue, String defaultEnvironmentName) {
-<span class="nc bnc" id="L699" title="All 2 branches missed.">        if (configuredValue.isEmpty()) {</span>
-<span class="nc" id="L700">            return Optional.of(defaultEnvironmentName);</span>
+<span class="nc bnc" id="L755" title="All 2 branches missed.">        if (configuredValue.isEmpty()) {</span>
+<span class="nc" id="L756">            return Optional.of(defaultEnvironmentName);</span>
         }
-<span class="nc" id="L702">        return configuredValue.map(String::trim).flatMap(LocalWorkerManager::environmentCredentialName);</span>
+<span class="nc" id="L758">        return configuredValue.map(String::trim).flatMap(LocalWorkerManager::environmentCredentialName);</span>
     }
 
     private static Optional&lt;String&gt; environmentCredentialName(String configuredValue) {
-<span class="nc" id="L706">        return EnvironmentReferences.referenceName(configuredValue);</span>
+<span class="nc" id="L762">        return EnvironmentReferences.referenceName(configuredValue);</span>
     }
 
     private static void throwKnownStartupFailure(
@@ -711,144 +767,163 @@ final class LocalWorkerManager {
             StartupLogOffsets logOffsets,
             boolean appendsToExistingLogs,
             Optional&lt;WorkerCredentialUsage&gt; credentialUsage) {
-<span class="nc" id="L714">        String logs = startupLogs(files, logOffsets, appendsToExistingLogs);</span>
-<span class="nc bnc" id="L715" title="All 2 branches missed.">        if (logs.contains(&quot;Trello authentication failed&quot;)) {</span>
-<span class="nc" id="L716">            throw withCredentialContext(</span>
+<span class="nc" id="L770">        String logs = startupLogs(files, logOffsets, appendsToExistingLogs);</span>
+<span class="nc bnc" id="L771" title="All 2 branches missed.">        if (logs.contains(&quot;Trello authentication failed&quot;)) {</span>
+<span class="nc" id="L772">            throw withCredentialContext(</span>
                     new TrelloBoardSetupException(
                             &quot;trello_auth_failed&quot;, &quot;Trello authentication failed while starting Symphony.&quot;),
                     credentialUsage);
         }
-<span class="nc bnc" id="L721" title="All 2 branches missed.">        if (logs.contains(&quot;Trello permission denied&quot;)) {</span>
-<span class="nc" id="L722">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L777" title="All 2 branches missed.">        if (logs.contains(&quot;Trello permission denied&quot;)) {</span>
+<span class="nc" id="L778">            throw new TrelloBoardSetupException(</span>
                     &quot;trello_permission_denied&quot;, &quot;Trello permission denied while starting Symphony.&quot;);
         }
-<span class="nc bnc" id="L725" title="All 2 branches missed.">        if (logs.contains(&quot;Trello board is archived&quot;)) {</span>
-<span class="nc" id="L726">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L781" title="All 2 branches missed.">        if (logs.contains(&quot;Trello board is archived&quot;)) {</span>
+<span class="nc" id="L782">            throw new TrelloBoardSetupException(</span>
                     &quot;trello_board_closed&quot;, &quot;Configured Trello board is archived while starting Symphony.&quot;);
         }
-<span class="nc" id="L729">    }</span>
+<span class="nc" id="L785">    }</span>
 
     private static String startupLogs(
             ManagedProcessStore.ManagedProcessFiles files,
             StartupLogOffsets logOffsets,
             boolean appendsToExistingLogs) {
-<span class="nc" id="L735">        return startupLog(files.stdoutLog(), logOffsets.stdoutOffset(), appendsToExistingLogs) + &quot;\n&quot;</span>
-<span class="nc" id="L736">                + startupLog(files.stderrLog(), logOffsets.stderrOffset(), appendsToExistingLogs);</span>
+<span class="nc" id="L791">        return startupLog(files.stdoutLog(), logOffsets.stdoutOffset(), appendsToExistingLogs) + &quot;\n&quot;</span>
+<span class="nc" id="L792">                + startupLog(files.stderrLog(), logOffsets.stderrOffset(), appendsToExistingLogs);</span>
     }
 
     private static String startupLog(Path path, StartupLogSnapshot snapshot, boolean appendsToExistingLogs) {
-<span class="nc bnc" id="L740" title="All 2 branches missed.">        if (!Files.isRegularFile(path)) {</span>
-<span class="nc" id="L741">            return &quot;&quot;;</span>
+<span class="nc bnc" id="L796" title="All 2 branches missed.">        if (!Files.isRegularFile(path)) {</span>
+<span class="nc" id="L797">            return &quot;&quot;;</span>
         }
         try {
-<span class="nc" id="L744">            long size = Files.size(path);</span>
-<span class="nc" id="L745">            long start = startupLogStart(path, snapshot, size, appendsToExistingLogs);</span>
-<span class="nc bnc" id="L746" title="All 2 branches missed.">            if (start &lt; 0L) {</span>
-<span class="nc" id="L747">                return &quot;&quot;;</span>
+<span class="nc" id="L800">            long size = Files.size(path);</span>
+<span class="nc" id="L801">            long start = startupLogStart(path, snapshot, size, appendsToExistingLogs);</span>
+<span class="nc bnc" id="L802" title="All 2 branches missed.">            if (start &lt; 0L) {</span>
+<span class="nc" id="L803">                return &quot;&quot;;</span>
             }
-<span class="nc" id="L749">            try (FileChannel channel = FileChannel.open(path)) {</span>
-<span class="nc" id="L750">                channel.position(start);</span>
-<span class="nc" id="L751">                ByteBuffer buffer = ByteBuffer.allocate((int) (size - start));</span>
-<span class="nc" id="L752">                channel.read(buffer);</span>
-<span class="nc" id="L753">                buffer.flip();</span>
-<span class="nc" id="L754">                return StandardCharsets.UTF_8.decode(buffer).toString();</span>
+<span class="nc" id="L805">            try (FileChannel channel = FileChannel.open(path)) {</span>
+<span class="nc" id="L806">                channel.position(start);</span>
+<span class="nc" id="L807">                ByteBuffer buffer = ByteBuffer.allocate((int) (size - start));</span>
+<span class="nc" id="L808">                channel.read(buffer);</span>
+<span class="nc" id="L809">                buffer.flip();</span>
+<span class="nc" id="L810">                return StandardCharsets.UTF_8.decode(buffer).toString();</span>
             }
-<span class="nc" id="L756">        } catch (IOException ignored) {</span>
-<span class="nc" id="L757">            return &quot;&quot;;</span>
+<span class="nc" id="L812">        } catch (IOException ignored) {</span>
+<span class="nc" id="L813">            return &quot;&quot;;</span>
         }
     }
 
     private static long startupLogStart(
             Path path, StartupLogSnapshot snapshot, long size, boolean appendsToExistingLogs) throws IOException {
-<span class="nc bnc" id="L763" title="All 2 branches missed.">        if (!appendsToExistingLogs) {</span>
-<span class="nc bnc" id="L764" title="All 4 branches missed.">            return size != snapshot.size() || modifiedAfterSnapshot(path, snapshot)</span>
-<span class="nc" id="L765">                    ? Math.max(0L, size - STARTUP_LOG_BYTE_LIMIT)</span>
-<span class="nc" id="L766">                    : -1L;</span>
+<span class="nc bnc" id="L819" title="All 2 branches missed.">        if (!appendsToExistingLogs) {</span>
+<span class="nc bnc" id="L820" title="All 4 branches missed.">            return size != snapshot.size() || modifiedAfterSnapshot(path, snapshot)</span>
+<span class="nc" id="L821">                    ? Math.max(0L, size - STARTUP_LOG_BYTE_LIMIT)</span>
+<span class="nc" id="L822">                    : -1L;</span>
         }
-<span class="nc bnc" id="L768" title="All 2 branches missed.">        if (size &gt; snapshot.size()) {</span>
-<span class="nc" id="L769">            return Math.max(snapshot.size(), size - STARTUP_LOG_BYTE_LIMIT);</span>
+<span class="nc bnc" id="L824" title="All 2 branches missed.">        if (size &gt; snapshot.size()) {</span>
+<span class="nc" id="L825">            return Math.max(snapshot.size(), size - STARTUP_LOG_BYTE_LIMIT);</span>
         }
-<span class="nc bnc" id="L771" title="All 4 branches missed.">        if (size &lt; snapshot.size() || modifiedAfterSnapshot(path, snapshot)) {</span>
-<span class="nc" id="L772">            return Math.max(0L, size - STARTUP_LOG_BYTE_LIMIT);</span>
+<span class="nc bnc" id="L827" title="All 4 branches missed.">        if (size &lt; snapshot.size() || modifiedAfterSnapshot(path, snapshot)) {</span>
+<span class="nc" id="L828">            return Math.max(0L, size - STARTUP_LOG_BYTE_LIMIT);</span>
         }
-<span class="nc" id="L774">        return -1L;</span>
+<span class="nc" id="L830">        return -1L;</span>
     }
 
     private static boolean modifiedAfterSnapshot(Path path, StartupLogSnapshot snapshot) throws IOException {
-<span class="nc" id="L778">        long modifiedMillis = Files.getLastModifiedTime(path).toMillis();</span>
-<span class="nc bnc" id="L779" title="All 2 branches missed.">        return modifiedMillis &gt; snapshot.modifiedMillis();</span>
+<span class="nc" id="L834">        long modifiedMillis = Files.getLastModifiedTime(path).toMillis();</span>
+<span class="nc bnc" id="L835" title="All 2 branches missed.">        return modifiedMillis &gt; snapshot.modifiedMillis();</span>
     }
 
-<span class="nc" id="L782">    private record StartupLogOffsets(StartupLogSnapshot stdoutOffset, StartupLogSnapshot stderrOffset) {</span>
+<span class="nc" id="L838">    private record StartupLogOffsets(StartupLogSnapshot stdoutOffset, StartupLogSnapshot stderrOffset) {</span>
         static StartupLogOffsets capture(ManagedProcessStore.ManagedProcessFiles files) {
-<span class="nc" id="L784">            return new StartupLogOffsets(</span>
-<span class="nc" id="L785">                    StartupLogSnapshot.snapshot(files.stdoutLog()), StartupLogSnapshot.snapshot(files.stderrLog()));</span>
+<span class="nc" id="L840">            return new StartupLogOffsets(</span>
+<span class="nc" id="L841">                    StartupLogSnapshot.snapshot(files.stdoutLog()), StartupLogSnapshot.snapshot(files.stderrLog()));</span>
         }
     }
 
-<span class="nc" id="L789">    private record WorkerCredentialUsage(Path envPath, CredentialValue apiKey, CredentialValue apiToken) {}</span>
+<span class="nc" id="L845">    private record WorkerCredentialUsage(Path envPath, CredentialValue apiKey, CredentialValue apiToken) {}</span>
 
-<span class="nc" id="L791">    private record StartupLogSnapshot(long size, long modifiedMillis) {</span>
+<span class="nc" id="L847">    private record StartupLogSnapshot(long size, long modifiedMillis) {</span>
         private static StartupLogSnapshot snapshot(Path path) {
             try {
-<span class="nc bnc" id="L794" title="All 2 branches missed.">                if (!Files.isRegularFile(path)) {</span>
-<span class="nc" id="L795">                    return new StartupLogSnapshot(0L, 0L);</span>
+<span class="nc bnc" id="L850" title="All 2 branches missed.">                if (!Files.isRegularFile(path)) {</span>
+<span class="nc" id="L851">                    return new StartupLogSnapshot(0L, 0L);</span>
                 }
-<span class="nc" id="L797">                return new StartupLogSnapshot(</span>
-<span class="nc" id="L798">                        Files.size(path), Files.getLastModifiedTime(path).toMillis());</span>
-<span class="nc" id="L799">            } catch (IOException ignored) {</span>
-<span class="nc" id="L800">                return new StartupLogSnapshot(0L, 0L);</span>
+<span class="nc" id="L853">                return new StartupLogSnapshot(</span>
+<span class="nc" id="L854">                        Files.size(path), Files.getLastModifiedTime(path).toMillis());</span>
+<span class="nc" id="L855">            } catch (IOException ignored) {</span>
+<span class="nc" id="L856">                return new StartupLogSnapshot(0L, 0L);</span>
             }
         }
     }
 
     private void stopStartedProcess(ManagedProcessStore store, ManagedProcessStore.ManagedProcessFiles files, long pid)
             throws IOException {
-<span class="nc bnc" id="L807" title="All 2 branches missed.">        if (platform.isAlive(pid)) {</span>
-<span class="nc" id="L808">            stopPid(store, files, pid);</span>
+<span class="nc bnc" id="L863" title="All 2 branches missed.">        if (platform.isAlive(pid)) {</span>
+<span class="nc" id="L864">            stopPid(store, files, pid);</span>
         } else {
-<span class="nc" id="L810">            store.deletePid(files.pidFile());</span>
+<span class="nc" id="L866">            store.deletePid(files.pidFile());</span>
         }
-<span class="nc" id="L812">    }</span>
+<span class="nc" id="L868">    }</span>
 
     int stop(StopWorkerRequest request, PrintStream out) throws IOException {
-<span class="nc" id="L815">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
-<span class="nc" id="L816">                request.appHome(), request.configDir(), request.workspaceRoot(), request.stateHome(), environment);</span>
-<span class="nc" id="L817">        ConnectedBoardManifest manifest = loadLifecycleManifest(paths, request.workflow());</span>
-<span class="nc" id="L818">        List&lt;ConnectedBoard&gt; boards =</span>
-<span class="nc" id="L819">                selectForStop(manifest, request.board(), request.workflow(), paths.defaultEnvPath());</span>
-<span class="nc" id="L820">        boards = withDefaultEnvForExplicitWorkflow(paths, request.workflow(), boards);</span>
-<span class="nc" id="L821">        var store = new ManagedProcessStore(paths.stateHome());</span>
-<span class="nc bnc" id="L822" title="All 2 branches missed.">        if (boards.isEmpty()) {</span>
-<span class="nc" id="L823">            stopPidFiles(paths, store, out);</span>
-<span class="nc" id="L824">            return 0;</span>
+<span class="nc" id="L871">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
+<span class="nc" id="L872">                request.appHome(), request.configDir(), request.workspaceRoot(), request.stateHome(), environment);</span>
+<span class="nc" id="L873">        ConnectedBoardManifest manifest = loadLifecycleManifest(paths);</span>
+<span class="nc" id="L874">        List&lt;ConnectedBoard&gt; boards = selectForStop(manifest, request.board(), request.workflow());</span>
+<span class="nc" id="L875">        var store = new ManagedProcessStore(paths.stateHome());</span>
+<span class="nc bnc" id="L876" title="All 2 branches missed.">        if (boards.isEmpty()) {</span>
+<span class="nc" id="L877">            stopPidFiles(paths, store, out);</span>
+<span class="nc" id="L878">            return 0;</span>
         }
-<span class="nc bnc" id="L826" title="All 2 branches missed.">        for (ConnectedBoard board : boards) {</span>
-<span class="nc" id="L827">            stop(paths, store, board, out);</span>
-<span class="nc" id="L828">        }</span>
-<span class="nc" id="L829">        return 0;</span>
+<span class="nc bnc" id="L880" title="All 2 branches missed.">        for (ConnectedBoard board : boards) {</span>
+<span class="nc" id="L881">            stop(paths, store, board, out);</span>
+<span class="nc" id="L882">        }</span>
+<span class="nc" id="L883">        return 0;</span>
     }
 
     void stop(LocalWorkerPaths paths, ConnectedBoard board, PrintStream out) throws IOException {
-<span class="nc" id="L833">        stop(paths, new ManagedProcessStore(paths.stateHome()), board, out);</span>
-<span class="nc" id="L834">    }</span>
+<span class="nc" id="L887">        stop(paths, new ManagedProcessStore(paths.stateHome()), board, out);</span>
+<span class="nc" id="L888">    }</span>
+
+    int disconnect(StopWorkerRequest request, PrintStream out) throws IOException {
+<span class="nc" id="L891">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
+<span class="nc" id="L892">                request.appHome(), request.configDir(), request.workspaceRoot(), request.stateHome(), environment);</span>
+<span class="nc" id="L893">        return disconnect(request, paths.manifestPath(), out);</span>
+    }
+
+    int disconnect(StopWorkerRequest request, Path manifestPath, PrintStream out) throws IOException {
+<span class="nc" id="L897">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
+<span class="nc" id="L898">                request.appHome(), request.configDir(), request.workspaceRoot(), request.stateHome(), environment);</span>
+<span class="nc" id="L899">        var repository = new ConnectedBoardRepository(manifestPath);</span>
+<span class="nc" id="L900">        try (var ignored = repository.lock()) {</span>
+<span class="nc" id="L901">            ConnectedBoardManifest manifest = repository.loadForLifecycle();</span>
+<span class="nc" id="L902">            ConnectedBoard board =</span>
+<span class="nc" id="L903">                    ConnectedWorkflowResolver.select(manifest, request.board(), request.workflow(), &quot;disconnect&quot;);</span>
+<span class="nc" id="L904">            var store = new ManagedProcessStore(paths.stateHome());</span>
+<span class="nc" id="L905">            var files = store.files(board.workflowPath());</span>
+<span class="nc" id="L906">            Files.createDirectories(paths.stateHome());</span>
+<span class="nc" id="L907">            try (var _ = acquireProcessLock(files)) {</span>
+<span class="nc" id="L908">                stopLocked(paths, store, board, out, files);</span>
+<span class="nc" id="L909">                repository.save(manifest.withoutBoard(board.boardId()));</span>
+            }
+<span class="nc" id="L911">            forgetImportAttempt(paths, store, board);</span>
+<span class="nc" id="L912">            out.println(&quot;Disconnected &quot; + DisplayNames.quotedName(board.boardName()) + &quot;. Trello board unchanged.&quot;);</span>
+<span class="nc" id="L913">            return 0;</span>
+        }
+    }
 
     void rotateLogsForReplacedBoards(LocalWorkerPaths paths, ConnectedBoard board, List&lt;ConnectedBoard&gt; replacedBoards)
             throws IOException {
-<span class="nc" id="L838">        var store = new ManagedProcessStore(paths.stateHome());</span>
-<span class="nc bnc" id="L839" title="All 2 branches missed.">        for (ConnectedBoard replaced : replacedBoards) {</span>
-<span class="nc bnc" id="L840" title="All 2 branches missed.">            if (PathsEqual.samePath(replaced.workflowPath(), board.workflowPath())</span>
-<span class="nc bnc" id="L841" title="All 2 branches missed.">                    &amp;&amp; !replaced.boardId().equals(board.boardId())) {</span>
-<span class="nc" id="L842">                store.rotateLogsForNewBoardIdentity(replaced.workflowPath());</span>
-            }
-<span class="nc" id="L844">        }</span>
-<span class="nc" id="L845">    }</span>
+<span class="nc" id="L919">        new ManagedProcessStore(paths.stateHome()).rotateLogsForReplacedBoards(board, replacedBoards);</span>
+<span class="nc" id="L920">    }</span>
 
     boolean canStopManagedWorker(LocalWorkerPaths paths, ConnectedBoard board) throws IOException {
-<span class="nc" id="L848">        var store = new ManagedProcessStore(paths.stateHome());</span>
-<span class="nc" id="L849">        ManagedProcessStore.ManagedProcessFiles files = store.files(board.workflowPath());</span>
-<span class="nc" id="L850">        Long pid = store.readPid(files.pidFile());</span>
-<span class="nc bnc" id="L851" title="All 6 branches missed.">        return pid != null &amp;&amp; platform.isAlive(pid) &amp;&amp; platform.isManaged(pid, paths.appHome(), board.workflowPath());</span>
+<span class="nc" id="L923">        var store = new ManagedProcessStore(paths.stateHome());</span>
+<span class="nc" id="L924">        ManagedProcessStore.ManagedProcessFiles files = store.files(board.workflowPath());</span>
+<span class="nc" id="L925">        Long pid = store.readPid(files.pidFile());</span>
+<span class="nc bnc" id="L926" title="All 6 branches missed.">        return pid != null &amp;&amp; platform.isAlive(pid) &amp;&amp; platform.isManaged(pid, paths.appHome(), board.workflowPath());</span>
     }
 
     /// True when stop would actually stop a running worker for this board: either a managed pid
@@ -856,38 +931,36 @@ final class LocalWorkerManager {
     /// verifies as managed for this install. Setup flows use this to decide whether a replaced
     /// board needs a restart after its worker was stopped.
     boolean canStopRunningWorker(LocalWorkerPaths paths, ConnectedBoard board) throws IOException {
-<span class="nc bnc" id="L859" title="All 2 branches missed.">        if (canStopManagedWorker(paths, board)) {</span>
-<span class="nc" id="L860">            return true;</span>
+<span class="nc bnc" id="L934" title="All 2 branches missed.">        if (canStopManagedWorker(paths, board)) {</span>
+<span class="nc" id="L935">            return true;</span>
         }
-<span class="nc" id="L862">        BoardHealth health = healthChecker.boardHealth(board);</span>
-<span class="nc bnc" id="L863" title="All 2 branches missed.">        return health.kind() == BoardHealthKind.SAME_WORKFLOW</span>
-<span class="nc bnc" id="L864" title="All 2 branches missed.">                &amp;&amp; verifiedManagedWorkerPid(paths, board, health).isPresent();</span>
+<span class="nc" id="L937">        BoardHealth health = recoveryHealth(board);</span>
+<span class="nc bnc" id="L938" title="All 2 branches missed.">        return health.kind() == BoardHealthKind.SAME_WORKFLOW</span>
+<span class="nc bnc" id="L939" title="All 2 branches missed.">                &amp;&amp; verifiedManagedWorkerPid(paths, board, health).isPresent();</span>
     }
 
     int status(WorkerStatusRequest request, PrintStream out) throws IOException {
-<span class="nc" id="L868">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
-<span class="nc" id="L869">                request.appHome(), request.configDir(), request.workspaceRoot(), request.stateHome(), environment);</span>
-<span class="nc" id="L870">        ConnectedBoardManifest manifest = loadLifecycleManifest(paths, request.workflow());</span>
-<span class="nc" id="L871">        List&lt;ConnectedBoard&gt; boards =</span>
-<span class="nc" id="L872">                selectForStatus(manifest, request.board(), request.workflow(), paths.defaultEnvPath());</span>
-<span class="nc" id="L873">        boards = withDefaultEnvForExplicitWorkflow(paths, request.workflow(), boards);</span>
-<span class="nc bnc" id="L874" title="All 2 branches missed.">        if (boards.isEmpty()) {</span>
-<span class="nc" id="L875">            printPidFileStatus(paths, out);</span>
-<span class="nc" id="L876">            return 0;</span>
+<span class="nc" id="L943">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
+<span class="nc" id="L944">                request.appHome(), request.configDir(), request.workspaceRoot(), request.stateHome(), environment);</span>
+<span class="nc" id="L945">        ConnectedBoardManifest manifest = loadLifecycleManifest(paths);</span>
+<span class="nc" id="L946">        List&lt;ConnectedBoard&gt; boards = selectForStatus(manifest, request.board(), request.workflow());</span>
+<span class="nc bnc" id="L947" title="All 2 branches missed.">        if (boards.isEmpty()) {</span>
+<span class="nc" id="L948">            printPidFileStatus(paths, out);</span>
+<span class="nc" id="L949">            return 0;</span>
         }
-<span class="nc" id="L878">        var store = new ManagedProcessStore(paths.stateHome());</span>
-<span class="nc" id="L879">        Set&lt;String&gt; duplicateBoardNames = duplicateBoardNames(boards);</span>
-<span class="nc bnc" id="L880" title="All 2 branches missed.">        for (ConnectedBoard board : boards) {</span>
-<span class="nc" id="L881">            String boardLabel = statusBoardLabel(board, duplicateBoardNames);</span>
+<span class="nc" id="L951">        var store = new ManagedProcessStore(paths.stateHome());</span>
+<span class="nc" id="L952">        Set&lt;String&gt; duplicateBoardNames = duplicateBoardNames(boards);</span>
+<span class="nc bnc" id="L953" title="All 2 branches missed.">        for (ConnectedBoard board : boards) {</span>
+<span class="nc" id="L954">            String boardLabel = statusBoardLabel(board, duplicateBoardNames);</span>
             try {
-<span class="nc" id="L883">                printWorkflowStatus(paths, store, board, boardLabel, out);</span>
-<span class="nc" id="L884">            } catch (TrelloBoardSetupException failure) {</span>
-<span class="nc" id="L885">                out.println(&quot;invalid &quot; + boardLabel + &quot; local status configuration (&quot; + failure.code() + &quot;)&quot;);</span>
-<span class="nc" id="L886">            } catch (RuntimeException failure) {</span>
-<span class="nc" id="L887">                out.println(&quot;invalid &quot; + boardLabel + &quot; local status evidence (setup_status_evidence_unavailable)&quot;);</span>
-<span class="nc" id="L888">            }</span>
-<span class="nc" id="L889">        }</span>
-<span class="nc" id="L890">        return 0;</span>
+<span class="nc" id="L956">                printWorkflowStatus(paths, store, board, boardLabel, out);</span>
+<span class="nc" id="L957">            } catch (TrelloBoardSetupException failure) {</span>
+<span class="nc" id="L958">                out.println(&quot;invalid &quot; + boardLabel + &quot; local status configuration (&quot; + failure.code() + &quot;)&quot;);</span>
+<span class="nc" id="L959">            } catch (RuntimeException failure) {</span>
+<span class="nc" id="L960">                out.println(&quot;invalid &quot; + boardLabel + &quot; local status evidence (setup_status_evidence_unavailable)&quot;);</span>
+<span class="nc" id="L961">            }</span>
+<span class="nc" id="L962">        }</span>
+<span class="nc" id="L963">        return 0;</span>
     }
 
     private void printWorkflowStatus(
@@ -896,51 +969,51 @@ final class LocalWorkerManager {
             ConnectedBoard board,
             String boardLabel,
             PrintStream out) {
-<span class="nc" id="L899">        ManagedProcessStore.ManagedProcessFiles files = store.files(board.workflowPath());</span>
-<span class="nc" id="L900">        WorkflowValidation workflowDiagnostics = workflowConfig.diagnosticsValidation(</span>
-<span class="nc" id="L901">                board.workflowPath(), WorkflowEnvironmentResolver.resolver(environment, board.envPath()));</span>
-<span class="nc bnc" id="L902" title="All 2 branches missed.">        if (!workflowDiagnostics.ok()) {</span>
-<span class="nc" id="L903">            out.println(</span>
-<span class="nc" id="L904">                    &quot;invalid &quot; + boardLabel + &quot; &quot; + workflowDiagnostics.message() + &quot; in that board's workflow file&quot;);</span>
-<span class="nc" id="L905">            return;</span>
+<span class="nc" id="L972">        ManagedProcessStore.ManagedProcessFiles files = store.files(board.workflowPath());</span>
+<span class="nc" id="L973">        WorkflowValidation workflowDiagnostics = workflowConfig.diagnosticsValidation(</span>
+<span class="nc" id="L974">                board.workflowPath(), WorkflowEnvironmentResolver.resolver(environment, board.envPath()));</span>
+<span class="nc bnc" id="L975" title="All 2 branches missed.">        if (!workflowDiagnostics.ok()) {</span>
+<span class="nc" id="L976">            out.println(</span>
+<span class="nc" id="L977">                    &quot;invalid &quot; + boardLabel + &quot; &quot; + workflowDiagnostics.message() + &quot; in that board's workflow file&quot;);</span>
+<span class="nc" id="L978">            return;</span>
         }
-<span class="nc" id="L907">        Long pid = store.readPid(files.pidFile());</span>
-<span class="nc" id="L908">        BoardHealth health = healthChecker.boardHealth(board);</span>
-<span class="nc bnc" id="L909" title="All 4 branches missed.">        boolean livePid = pid != null &amp;&amp; platform.isAlive(pid);</span>
-<span class="nc bnc" id="L910" title="All 4 branches missed.">        boolean managedPid = livePid &amp;&amp; platform.isManaged(pid, paths.appHome(), board.workflowPath());</span>
-<span class="nc bnc" id="L911" title="All 2 branches missed.">        if (managedPid) {</span>
-<span class="nc" id="L912">            printManagedStatus(boardLabel, pid, health, out);</span>
-<span class="nc" id="L913">            return;</span>
+<span class="nc" id="L980">        Long pid = store.readPid(files.pidFile());</span>
+<span class="nc" id="L981">        BoardHealth health = healthChecker.boardHealth(board);</span>
+<span class="nc bnc" id="L982" title="All 4 branches missed.">        boolean livePid = pid != null &amp;&amp; platform.isAlive(pid);</span>
+<span class="nc bnc" id="L983" title="All 4 branches missed.">        boolean managedPid = livePid &amp;&amp; platform.isManaged(pid, paths.appHome(), board.workflowPath());</span>
+<span class="nc bnc" id="L984" title="All 2 branches missed.">        if (managedPid) {</span>
+<span class="nc" id="L985">            printManagedStatus(boardLabel, pid, health, out);</span>
+<span class="nc" id="L986">            return;</span>
         }
-<span class="nc" id="L915">        verifiedManagedWorkerPid(paths, board, health)</span>
-<span class="nc" id="L916">                .ifPresentOrElse(</span>
-<span class="nc" id="L917">                        verifiedPid -&gt; printVerifiedWorkerStatus(boardLabel, pid, health, verifiedPid, out),</span>
-<span class="nc" id="L918">                        () -&gt; printUnverifiedStatus(paths, files, boardLabel, pid, livePid, health, out));</span>
-<span class="nc" id="L919">    }</span>
+<span class="nc" id="L988">        verifiedManagedWorkerPid(paths, board, health)</span>
+<span class="nc" id="L989">                .ifPresentOrElse(</span>
+<span class="nc" id="L990">                        verifiedPid -&gt; printVerifiedWorkerStatus(boardLabel, pid, health, verifiedPid, out),</span>
+<span class="nc" id="L991">                        () -&gt; printUnverifiedStatus(paths, files, boardLabel, pid, livePid, health, out));</span>
+<span class="nc" id="L992">    }</span>
 
     private static void printManagedStatus(String boardLabel, long pid, BoardHealth health, PrintStream out) {
-<span class="nc bnc" id="L922" title="All 2 branches missed.">        boolean matchingEndpointPid = health.kind() == BoardHealthKind.SAME_WORKFLOW</span>
-<span class="nc" id="L923">                &amp;&amp; health.workerPid()</span>
-<span class="nc" id="L924">                        .filter(reportedPid -&gt; reportedPid.equals(pid))</span>
-<span class="nc bnc" id="L925" title="All 2 branches missed.">                        .isPresent();</span>
-<span class="nc bnc" id="L926" title="All 2 branches missed.">        if (matchingEndpointPid) {</span>
-<span class="nc" id="L927">            out.println(</span>
-<span class="nc" id="L928">                    &quot;running &quot; + boardLabel + &quot; pid=&quot; + pid + &quot; &quot; + LocalHealthChecker.localServerUrl(health.port()));</span>
-<span class="nc" id="L929">            return;</span>
+<span class="nc bnc" id="L995" title="All 2 branches missed.">        boolean matchingEndpointPid = health.kind() == BoardHealthKind.SAME_WORKFLOW</span>
+<span class="nc" id="L996">                &amp;&amp; health.workerPid()</span>
+<span class="nc" id="L997">                        .filter(reportedPid -&gt; reportedPid.equals(pid))</span>
+<span class="nc bnc" id="L998" title="All 2 branches missed.">                        .isPresent();</span>
+<span class="nc bnc" id="L999" title="All 2 branches missed.">        if (matchingEndpointPid) {</span>
+<span class="nc" id="L1000">            out.println(</span>
+<span class="nc" id="L1001">                    &quot;running &quot; + boardLabel + &quot; pid=&quot; + pid + &quot; &quot; + LocalHealthChecker.localServerUrl(health.port()));</span>
+<span class="nc" id="L1002">            return;</span>
         }
-<span class="nc bnc" id="L931" title="All 2 branches missed.">        String reason = health.kind() == BoardHealthKind.SAME_WORKFLOW</span>
-<span class="nc" id="L932">                ? &quot;WORKER_PID_MISMATCH&quot;</span>
-<span class="nc" id="L933">                : health.kind().toString();</span>
-<span class="nc" id="L934">        out.println(&quot;unhealthy &quot; + boardLabel + &quot; pid=&quot; + pid + &quot; &quot; + LocalHealthChecker.localServerUrl(health.port())</span>
+<span class="nc bnc" id="L1004" title="All 2 branches missed.">        String reason = health.kind() == BoardHealthKind.SAME_WORKFLOW</span>
+<span class="nc" id="L1005">                ? &quot;WORKER_PID_MISMATCH&quot;</span>
+<span class="nc" id="L1006">                : health.kind().toString();</span>
+<span class="nc" id="L1007">        out.println(&quot;unhealthy &quot; + boardLabel + &quot; pid=&quot; + pid + &quot; &quot; + LocalHealthChecker.localServerUrl(health.port())</span>
                 + &quot; (&quot; + reason + &quot;)&quot;);
-<span class="nc" id="L936">    }</span>
+<span class="nc" id="L1009">    }</span>
 
     private static void printVerifiedWorkerStatus(
             String boardLabel, Long recordedPid, BoardHealth health, long verifiedPid, PrintStream out) {
-<span class="nc bnc" id="L940" title="All 2 branches missed.">        String tracking = recordedPid == null ? &quot;untracked, no managed pid&quot; : &quot;stale managed pid=&quot; + recordedPid;</span>
-<span class="nc" id="L941">        out.println(&quot;running &quot; + boardLabel + &quot; pid=&quot; + verifiedPid + &quot; &quot;</span>
-<span class="nc" id="L942">                + LocalHealthChecker.localServerUrl(health.port()) + &quot; (&quot; + tracking + &quot;)&quot;);</span>
-<span class="nc" id="L943">    }</span>
+<span class="nc bnc" id="L1013" title="All 2 branches missed.">        String tracking = recordedPid == null ? &quot;untracked, no managed pid&quot; : &quot;stale managed pid=&quot; + recordedPid;</span>
+<span class="nc" id="L1014">        out.println(&quot;running &quot; + boardLabel + &quot; pid=&quot; + verifiedPid + &quot; &quot;</span>
+<span class="nc" id="L1015">                + LocalHealthChecker.localServerUrl(health.port()) + &quot; (&quot; + tracking + &quot;)&quot;);</span>
+<span class="nc" id="L1016">    }</span>
 
     private static void printUnverifiedStatus(
             LocalWorkerPaths paths,
@@ -950,67 +1023,95 @@ final class LocalWorkerManager {
             boolean livePid,
             BoardHealth health,
             PrintStream out) {
-<span class="nc bnc" id="L953" title="All 2 branches missed.">        if (livePid) {</span>
-<span class="nc" id="L954">            out.println(&quot;stale &quot; + boardLabel + &quot; pid=&quot; + pid + &quot; does not belong to this install pid_file_token=&quot;</span>
-<span class="nc" id="L955">                    + pathToken(paths, files.pidFile()));</span>
-<span class="nc bnc" id="L956" title="All 2 branches missed.">        } else if (health.kind() == BoardHealthKind.SAME_WORKFLOW) {</span>
-<span class="nc" id="L957">            out.println(&quot;unhealthy &quot; + boardLabel + &quot; &quot; + LocalHealthChecker.localServerUrl(health.port())</span>
+<span class="nc bnc" id="L1026" title="All 2 branches missed.">        if (livePid) {</span>
+<span class="nc" id="L1027">            out.println(&quot;stale &quot; + boardLabel + &quot; pid=&quot; + pid + &quot; does not belong to this install pid_file_token=&quot;</span>
+<span class="nc" id="L1028">                    + pathToken(paths, files.pidFile()));</span>
+<span class="nc bnc" id="L1029" title="All 2 branches missed.">        } else if (health.kind() == BoardHealthKind.SAME_WORKFLOW) {</span>
+<span class="nc" id="L1030">            out.println(&quot;unhealthy &quot; + boardLabel + &quot; &quot; + LocalHealthChecker.localServerUrl(health.port())</span>
                     + &quot; (UNVERIFIED_WORKER_PID)&quot;);
-<span class="nc bnc" id="L959" title="All 2 branches missed.">        } else if (health.kind() == BoardHealthKind.STOPPED) {</span>
-<span class="nc" id="L960">            out.println(&quot;stopped &quot; + boardLabel);</span>
+<span class="nc bnc" id="L1032" title="All 2 branches missed.">        } else if (health.kind() == BoardHealthKind.STOPPED) {</span>
+<span class="nc" id="L1033">            out.println(&quot;stopped &quot; + boardLabel);</span>
         } else {
-<span class="nc" id="L962">            out.println(&quot;unhealthy &quot; + boardLabel + &quot; &quot; + LocalHealthChecker.localServerUrl(health.port()) + &quot; (&quot;</span>
-<span class="nc" id="L963">                    + health.kind() + &quot;)&quot;);</span>
+<span class="nc" id="L1035">            out.println(&quot;unhealthy &quot; + boardLabel + &quot; &quot; + LocalHealthChecker.localServerUrl(health.port()) + &quot; (&quot;</span>
+<span class="nc" id="L1036">                    + health.kind() + &quot;)&quot;);</span>
         }
-<span class="nc" id="L965">    }</span>
+<span class="nc" id="L1038">    }</span>
 
     private static Set&lt;String&gt; duplicateBoardNames(List&lt;ConnectedBoard&gt; boards) {
-<span class="nc" id="L968">        Set&lt;String&gt; seen = new HashSet&lt;&gt;();</span>
-<span class="nc" id="L969">        Set&lt;String&gt; duplicates = new HashSet&lt;&gt;();</span>
-<span class="nc bnc" id="L970" title="All 2 branches missed.">        for (ConnectedBoard board : boards) {</span>
-<span class="nc bnc" id="L971" title="All 2 branches missed.">            if (!seen.add(board.boardName())) {</span>
-<span class="nc" id="L972">                duplicates.add(board.boardName());</span>
+<span class="nc" id="L1041">        Set&lt;String&gt; seen = new HashSet&lt;&gt;();</span>
+<span class="nc" id="L1042">        Set&lt;String&gt; duplicates = new HashSet&lt;&gt;();</span>
+<span class="nc bnc" id="L1043" title="All 2 branches missed.">        for (ConnectedBoard board : boards) {</span>
+<span class="nc bnc" id="L1044" title="All 2 branches missed.">            if (!seen.add(board.boardName())) {</span>
+<span class="nc" id="L1045">                duplicates.add(board.boardName());</span>
             }
-<span class="nc" id="L974">        }</span>
-<span class="nc" id="L975">        return duplicates;</span>
+<span class="nc" id="L1047">        }</span>
+<span class="nc" id="L1048">        return duplicates;</span>
     }
 
     private static String statusBoardLabel(ConnectedBoard board, Set&lt;String&gt; duplicateBoardNames) {
-<span class="nc" id="L979">        String label = DisplayNames.quotedName(board.boardName());</span>
-<span class="nc bnc" id="L980" title="All 2 branches missed.">        if (!duplicateBoardNames.contains(board.boardName())) {</span>
-<span class="nc" id="L981">            return label;</span>
+<span class="nc" id="L1052">        String label = DisplayNames.quotedName(board.boardName());</span>
+<span class="nc bnc" id="L1053" title="All 2 branches missed.">        if (!duplicateBoardNames.contains(board.boardName())) {</span>
+<span class="nc" id="L1054">            return label;</span>
         }
         // Duplicate connected board names need a safe disambiguator so the user can pick the right
         // --board or --workflow selector.
-<span class="nc" id="L985">        return label + &quot; [&quot; + board.boardKey() + &quot; &quot; + PathNames.fileName(board.workflowPath()) + &quot;]&quot;;</span>
+<span class="nc" id="L1058">        return label + &quot; [&quot; + DisplayNames.escapedText(board.boardKey()) + &quot; &quot;</span>
+<span class="nc" id="L1059">                + PathNames.fileName(board.workflowPath()) + &quot;]&quot;;</span>
     }
 
     int logs(WorkerLogsRequest request, PrintStream out) throws IOException {
-<span class="nc" id="L989">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
-<span class="nc" id="L990">                request.appHome(), request.configDir(), request.workspaceRoot(), request.stateHome(), environment);</span>
-<span class="nc" id="L991">        ConnectedBoardManifest manifest = loadLifecycleManifest(paths, request.workflow());</span>
-<span class="nc" id="L992">        ConnectedBoard board = selectOne(</span>
-<span class="nc" id="L993">                manifest, request.board(), request.workflow(), &quot;logs&quot;, Optional.empty(), paths.defaultEnvPath(), false);</span>
-<span class="nc" id="L994">        ManagedProcessStore.ManagedProcessFiles files =</span>
-<span class="nc" id="L995">                new ManagedProcessStore(paths.stateHome()).files(board.workflowPath());</span>
-<span class="nc" id="L996">        List&lt;Path&gt; logFiles = List.of(files.stdoutLog(), files.stderrLog());</span>
-<span class="nc bnc" id="L997" title="All 2 branches missed.">        if (request.follow()) {</span>
-<span class="nc" id="L998">            logTailer.follow(logFiles, out);</span>
-        } else {
-<span class="nc" id="L1000">            logTailer.printRecent(logFiles, 100, out);</span>
+<span class="nc" id="L1063">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
+<span class="nc" id="L1064">                request.appHome(), request.configDir(), request.workspaceRoot(), request.stateHome(), environment);</span>
+<span class="nc" id="L1065">        ConnectedBoardManifest manifest = loadLifecycleManifest(paths);</span>
+<span class="nc" id="L1066">        ConnectedBoard board = ConnectedWorkflowResolver.select(manifest, request.board(), request.workflow(), &quot;logs&quot;);</span>
+<span class="nc" id="L1067">        ManagedProcessStore.ManagedProcessFiles files =</span>
+<span class="nc" id="L1068">                new ManagedProcessStore(paths.stateHome()).files(board.workflowPath());</span>
+<span class="nc" id="L1069">        List&lt;Path&gt; logFiles = List.of(files.stdoutLog(), files.stderrLog());</span>
+<span class="nc bnc" id="L1070" title="All 2 branches missed.">        if (!logTailer.hasLogs(logFiles)) {</span>
+<span class="nc" id="L1071">            throw missingLogs(paths, board);</span>
         }
-<span class="nc" id="L1002">        return 0;</span>
+<span class="nc bnc" id="L1073" title="All 2 branches missed.">        if (request.follow()) {</span>
+<span class="nc" id="L1074">            logTailer.follow(logFiles, out);</span>
+        } else {
+<span class="nc" id="L1076">            logTailer.printRecent(logFiles, 100, out);</span>
+        }
+<span class="nc" id="L1078">        return 0;</span>
+    }
+
+    /// Setup and `logs` can use different state homes, so the message names the searched one, and the
+    /// start command passes it on so the worker writes its logs where the next `logs` call looks.
+    private static TrelloBoardSetupException missingLogs(LocalWorkerPaths paths, ConnectedBoard board) {
+<span class="nc" id="L1084">        String shell = SetupSystemProperties.get(ShellCommandRenderer.SHELL_PROPERTY);</span>
+<span class="nc bnc" id="L1085" title="All 2 branches missed.">        Path envPath = board.envPath() == null ? paths.defaultEnvPath() : board.envPath();</span>
+<span class="nc" id="L1086">        return new TrelloBoardSetupException(</span>
+                &quot;setup_logs_missing&quot;,
+<span class="nc" id="L1088">                &quot;No managed log files found in state home &quot; + paths.stateHome() + &quot;.\nStart the worker with:\n  &quot;</span>
+<span class="nc" id="L1089">                        + ShellCommandRenderer.startCommand(</span>
+<span class="nc" id="L1090">                                ShellCommandRenderer.installedCliCommand(), envPath, board.workflowPath(), shell)</span>
+<span class="nc" id="L1091">                        + ShellCommandRenderer.configAndStateArguments(</span>
+<span class="nc" id="L1092">                                paths.configDir(), Optional.of(paths.stateHome()), shell));</span>
     }
 
     private void stop(LocalWorkerPaths paths, ManagedProcessStore store, ConnectedBoard board, PrintStream out)
             throws IOException {
-<span class="nc" id="L1007">        ManagedProcessStore.ManagedProcessFiles files = store.files(board.workflowPath());</span>
-<span class="nc bnc" id="L1008" title="All 2 branches missed.">        if (!Files.isDirectory(paths.stateHome())) {</span>
-<span class="nc" id="L1009">            stopLocked(paths, store, board, out, files);</span>
-<span class="nc" id="L1010">            return;</span>
+<span class="nc" id="L1097">        stopWorker(paths, store, board, out);</span>
+<span class="nc bnc" id="L1098" title="All 2 branches missed.">        if (!UpdateRestartRecord.STOP_FOR_UPDATE.equals(environment.get(UpdateRestartRecord.INSTALLER_UPDATE_ENV))) {</span>
+<span class="nc" id="L1099">            settleUpdateRestart(paths, board, out);</span>
         }
-<span class="nc" id="L1012">        stopWithProcessLock(paths, store, board, out, files);</span>
-<span class="nc" id="L1013">    }</span>
+<span class="nc" id="L1101">    }</span>
+
+    /// Stops without settling whether an update still has to start the board, for a caller that starts
+    /// it again.
+    private void stopWorker(LocalWorkerPaths paths, ManagedProcessStore store, ConnectedBoard board, PrintStream out)
+            throws IOException {
+<span class="nc" id="L1107">        ManagedProcessStore.ManagedProcessFiles files = store.files(board.workflowPath());</span>
+<span class="nc bnc" id="L1108" title="All 2 branches missed.">        if (!Files.isDirectory(paths.stateHome())) {</span>
+<span class="nc" id="L1109">            stopLocked(paths, store, board, out, files);</span>
+        } else {
+<span class="nc" id="L1111">            stopWithProcessLock(paths, store, board, out, files);</span>
+        }
+<span class="nc" id="L1113">        forgetImportAttempt(paths, store, board);</span>
+<span class="nc" id="L1114">    }</span>
 
     private void stopLocked(
             LocalWorkerPaths paths,
@@ -1019,57 +1120,106 @@ final class LocalWorkerManager {
             PrintStream out,
             ManagedProcessStore.ManagedProcessFiles files)
             throws IOException {
-<span class="nc" id="L1022">        Long pid = store.readPid(files.pidFile());</span>
-<span class="nc bnc" id="L1023" title="All 4 branches missed.">        if (pid == null || !platform.isAlive(pid)) {</span>
-<span class="nc" id="L1024">            store.deletePid(files.pidFile());</span>
-<span class="nc" id="L1025">            BoardHealth health = healthChecker.boardHealth(board);</span>
-<span class="nc bnc" id="L1026" title="All 2 branches missed.">            if (health.kind() == BoardHealthKind.SAME_WORKFLOW) {</span>
-<span class="nc" id="L1027">                Optional&lt;Long&gt; verifiedPid = verifiedManagedWorkerPid(paths, board, health);</span>
-                // Plain branching because the present branch stops the worker with checked IO.
-<span class="nc bnc" id="L1029" title="All 2 branches missed.">                if (verifiedPid.isPresent()) {</span>
-<span class="nc" id="L1030">                    stopAndForget(store, files, verifiedPid.get());</span>
-<span class="nc" id="L1031">                    out.println(&quot;Stopped untracked managed worker for &quot; + DisplayNames.quotedName(board.boardName())</span>
-<span class="nc" id="L1032">                            + &quot; pid=&quot; + verifiedPid.get());</span>
-<span class="nc" id="L1033">                    return;</span>
-                }
-<span class="nc" id="L1035">                throw new TrelloBoardSetupException(</span>
-                        &quot;setup_worker_untracked&quot;,
-                        &quot;Cannot stop the worker for &quot;
-<span class="nc" id="L1038">                                + DisplayNames.quotedName(board.boardName())</span>
-                                + &quot; because the worker is healthy but has no managed pid. Stop the process manually, then start it again with symphony-trello start.&quot;
-<span class="nc" id="L1040">                                + health.workerPid()</span>
-<span class="nc" id="L1041">                                        .map(reportedPid -&gt; &quot; Reported worker pid=&quot; + reportedPid)</span>
-<span class="nc" id="L1042">                                        .orElse(&quot;&quot;));</span>
+<span class="nc" id="L1123">        Long pid = store.readPid(files.pidFile());</span>
+<span class="nc bnc" id="L1124" title="All 4 branches missed.">        if (pid == null || !platform.isAlive(pid)) {</span>
+<span class="nc" id="L1125">            store.deletePid(files.pidFile());</span>
+<span class="nc bnc" id="L1126" title="All 2 branches missed.">            if (stopHealthyUntrackedWorker(paths, store, board, out, files)) {</span>
+<span class="nc" id="L1127">                return;</span>
             }
-<span class="nc" id="L1044">            store.deleteWorkflowPathRecord(files);</span>
-<span class="nc" id="L1045">            out.println(&quot;Symphony for Trello is already stopped for &quot; + DisplayNames.quotedName(board.boardName()));</span>
-<span class="nc" id="L1046">            return;</span>
+<span class="nc" id="L1129">            store.deleteWorkflowPathRecord(files);</span>
+<span class="nc" id="L1130">            out.println(&quot;Symphony for Trello is already stopped for &quot; + DisplayNames.quotedName(board.boardName()));</span>
+<span class="nc" id="L1131">            return;</span>
         }
-<span class="nc bnc" id="L1048" title="All 2 branches missed.">        if (!platform.isManaged(pid, paths.appHome(), board.workflowPath())) {</span>
+<span class="nc bnc" id="L1133" title="All 2 branches missed.">        if (!platform.isManaged(pid, paths.appHome(), board.workflowPath())) {</span>
             // The process is not ours, but the pid file is managed state pointing at a foreign
             // process; remove it so repeated stops do not keep reporting the same stale pid.
-<span class="nc" id="L1051">            out.println(&quot;Skipped unmanaged stale pid for &quot; + DisplayNames.quotedName(board.boardName()) + &quot; pid=&quot; + pid</span>
-<span class="nc" id="L1052">                    + &quot; pid_file_token=&quot; + pathToken(paths, files.pidFile()));</span>
-<span class="nc" id="L1053">            removeStaleProcessState(paths, store, files.pidFile(), out);</span>
-<span class="nc" id="L1054">            return;</span>
+<span class="nc" id="L1136">            out.println(&quot;Skipped unmanaged stale pid for &quot; + DisplayNames.quotedName(board.boardName()) + &quot; pid=&quot; + pid</span>
+<span class="nc" id="L1137">                    + &quot; pid_file_token=&quot; + pathToken(paths, files.pidFile()));</span>
+<span class="nc bnc" id="L1138" title="All 2 branches missed.">            if (stopHealthyUntrackedWorker(paths, store, board, out, files)) {</span>
+<span class="nc" id="L1139">                return;</span>
+            }
+<span class="nc" id="L1141">            removeStaleProcessState(paths, store, files.pidFile(), out);</span>
+<span class="nc" id="L1142">            return;</span>
         }
-<span class="nc" id="L1056">        stopAndForget(store, files, pid);</span>
-<span class="nc" id="L1057">        out.println(&quot;Stopped Symphony for Trello for &quot; + DisplayNames.quotedName(board.boardName()));</span>
-<span class="nc" id="L1058">    }</span>
+<span class="nc" id="L1144">        stopAndForget(store, files, pid);</span>
+<span class="nc" id="L1145">        out.println(&quot;Stopped Symphony for Trello for &quot; + DisplayNames.quotedName(board.boardName()));</span>
+<span class="nc" id="L1146">    }</span>
+
+    private boolean stopHealthyUntrackedWorker(
+            LocalWorkerPaths paths,
+            ManagedProcessStore store,
+            ConnectedBoard board,
+            PrintStream out,
+            ManagedProcessStore.ManagedProcessFiles files)
+            throws IOException {
+<span class="nc" id="L1155">        BoardHealth health = recoveryHealth(board);</span>
+<span class="nc bnc" id="L1156" title="All 2 branches missed.">        if (health.kind() == BoardHealthKind.PORT_USED) {</span>
+<span class="nc" id="L1157">            throw new TrelloBoardSetupException(</span>
+                    &quot;setup_worker_identity_unavailable&quot;,
+                    &quot;cannot verify worker shutdown: restore the local status endpoint or stop the process from a trusted terminal before retrying&quot;);
+        }
+<span class="nc bnc" id="L1161" title="All 2 branches missed.">        if (health.kind() != BoardHealthKind.SAME_WORKFLOW) {</span>
+<span class="nc" id="L1162">            return false;</span>
+        }
+<span class="nc" id="L1164">        Optional&lt;Long&gt; verifiedPid = verifiedManagedWorkerPid(paths, board, health);</span>
+        // Plain branching because the present branch stops the worker with checked IO.
+<span class="nc bnc" id="L1166" title="All 2 branches missed.">        if (verifiedPid.isPresent()) {</span>
+<span class="nc" id="L1167">            stopAndForget(store, files, verifiedPid.get());</span>
+<span class="nc" id="L1168">            out.println(&quot;Stopped untracked managed worker for &quot; + DisplayNames.quotedName(board.boardName()) + &quot; pid=&quot;</span>
+<span class="nc" id="L1169">                    + verifiedPid.get());</span>
+<span class="nc" id="L1170">            return true;</span>
+        }
+<span class="nc" id="L1172">        throw new TrelloBoardSetupException(</span>
+                &quot;setup_worker_untracked&quot;,
+                &quot;Cannot stop the worker for &quot;
+<span class="nc" id="L1175">                        + DisplayNames.quotedName(board.boardName())</span>
+                        + &quot; because the worker is healthy but has no managed pid. Stop the process manually, then start it again with symphony-trello start.&quot;
+<span class="nc" id="L1177">                        + health.workerPid()</span>
+<span class="nc" id="L1178">                                .map(reportedPid -&gt; &quot; Reported worker pid=&quot; + reportedPid)</span>
+<span class="nc" id="L1179">                                .orElse(&quot;&quot;));</span>
+    }
+
+    /// A worker keeps the port it started on, so a port changed afterwards must not make it look
+    /// stopped. A listener there that identifies itself as another workflow does not count; one that
+    /// cannot be identified does, because it may be this worker.
+    private BoardHealth recoveryHealth(ConnectedBoard board) {
+        try {
+<span class="nc" id="L1187">            BoardHealth configured = healthChecker.boardHealth(board);</span>
+<span class="nc bnc" id="L1188" title="All 2 branches missed.">            if (configured.kind() == BoardHealthKind.SAME_WORKFLOW</span>
+<span class="nc bnc" id="L1189" title="All 2 branches missed.">                    || configured.port() == board.serverPort()</span>
+<span class="nc bnc" id="L1190" title="All 2 branches missed.">                    || !LocalPort.isValid(board.serverPort())) {</span>
+<span class="nc" id="L1191">                return configured;</span>
+            }
+<span class="nc" id="L1193">            BoardHealth registered = registeredPortHealth(board);</span>
+<span class="nc bnc" id="L1194" title="All 2 branches missed.">            return REGISTERED_PORT_EVIDENCE.contains(registered.kind()) ? registered : configured;</span>
+<span class="nc" id="L1195">        } catch (TrelloBoardSetupException failure) {</span>
+<span class="nc" id="L1196">            if (!Set.of(&quot;setup_managed_port_required&quot;, &quot;setup_invalid_http_port_override&quot;)</span>
+<span class="nc bnc" id="L1197" title="All 2 branches missed.">                            .contains(failure.code())</span>
+<span class="nc bnc" id="L1198" title="All 2 branches missed.">                    || !LocalPort.isValid(board.serverPort())) {</span>
+<span class="nc" id="L1199">                throw failure;</span>
+            }
+<span class="nc" id="L1201">            return registeredPortHealth(board);</span>
+        }
+    }
+
+    private BoardHealth registeredPortHealth(ConnectedBoard board) {
+<span class="nc" id="L1206">        return healthChecker.workflowHealth(</span>
+<span class="nc" id="L1207">                board.workflowPath(), board.boardId(), board.boardKey(), board.serverPort());</span>
+    }
 
     private void stopAndForget(ManagedProcessStore store, ManagedProcessStore.ManagedProcessFiles files, long pid)
             throws IOException {
-<span class="nc" id="L1062">        stopPid(store, files, pid);</span>
-<span class="nc" id="L1063">        store.deleteWorkflowPathRecord(files);</span>
-<span class="nc" id="L1064">    }</span>
+<span class="nc" id="L1212">        stopPid(store, files, pid);</span>
+<span class="nc" id="L1213">        store.deleteWorkflowPathRecord(files);</span>
+<span class="nc" id="L1214">    }</span>
 
     private void stopPid(ManagedProcessStore store, ManagedProcessStore.ManagedProcessFiles files, long pid)
             throws IOException {
-<span class="nc bnc" id="L1068" title="All 2 branches missed.">        if (!platform.stop(pid, WORKER_STOP_GRACE, WORKER_KILL_WAIT)) {</span>
-<span class="nc" id="L1069">            throw new TrelloBoardSetupException(&quot;setup_stop_failed&quot;, &quot;Managed process did not stop: pid=&quot; + pid);</span>
+<span class="nc bnc" id="L1218" title="All 2 branches missed.">        if (!platform.stop(pid, WORKER_STOP_GRACE, WORKER_KILL_WAIT)) {</span>
+<span class="nc" id="L1219">            throw new TrelloBoardSetupException(&quot;setup_stop_failed&quot;, &quot;Managed process did not stop: pid=&quot; + pid);</span>
         }
-<span class="nc" id="L1071">        store.deletePid(files.pidFile());</span>
-<span class="nc" id="L1072">    }</span>
+<span class="nc" id="L1221">        store.deletePid(files.pidFile());</span>
+<span class="nc" id="L1222">    }</span>
 
     private void stopWithProcessLock(
             LocalWorkerPaths paths,
@@ -1078,70 +1228,28 @@ final class LocalWorkerManager {
             PrintStream out,
             ManagedProcessStore.ManagedProcessFiles files)
             throws IOException {
-<span class="nc" id="L1081">        try (var ignored = acquireProcessLock(files)) {</span>
-<span class="nc" id="L1082">            stopLocked(paths, store, board, out, files);</span>
+<span class="nc" id="L1231">        try (var ignored = acquireProcessLock(files)) {</span>
+<span class="nc" id="L1232">            stopLocked(paths, store, board, out, files);</span>
         }
-<span class="nc" id="L1084">    }</span>
+<span class="nc" id="L1234">    }</span>
 
-    private static AcquiredProcessLock acquireProcessLock(ManagedProcessStore.ManagedProcessFiles files)
+    private static ManagedFileLock acquireProcessLock(ManagedProcessStore.ManagedProcessFiles files)
             throws IOException {
-<span class="nc" id="L1088">        Lock processLock =</span>
-<span class="nc" id="L1089">                PROCESS_LOCKS.get(files.processLockFile().toAbsolutePath().normalize());</span>
-<span class="nc" id="L1090">        processLock.lock();</span>
-<span class="nc" id="L1091">        FileChannel channel = null;</span>
-<span class="nc" id="L1092">        FileLock fileLock = null;</span>
-        try {
-<span class="nc" id="L1094">            channel = FileChannel.open(files.processLockFile(), StandardOpenOption.CREATE, StandardOpenOption.WRITE);</span>
-<span class="nc" id="L1095">            fileLock = channel.lock();</span>
-<span class="nc bnc" id="L1096" title="All 2 branches missed.">            if (!fileLock.isValid()) {</span>
-<span class="nc" id="L1097">                throw new TrelloBoardSetupException(</span>
-                        &quot;setup_process_lock_failed&quot;, &quot;Could not acquire the managed worker process lock.&quot;);
-            }
-<span class="nc" id="L1100">            return new AcquiredProcessLock(processLock, channel, fileLock);</span>
-<span class="nc" id="L1101">        } catch (IOException | RuntimeException e) {</span>
-<span class="nc" id="L1102">            closeQuietly(fileLock, e);</span>
-<span class="nc" id="L1103">            closeQuietly(channel, e);</span>
-<span class="nc" id="L1104">            processLock.unlock();</span>
-<span class="nc" id="L1105">            throw e;</span>
-        }
-    }
-
-    private static void closeQuietly(AutoCloseable closeable, Throwable originalFailure) {
-<span class="nc bnc" id="L1110" title="All 2 branches missed.">        if (closeable == null) {</span>
-<span class="nc" id="L1111">            return;</span>
-        }
-        try {
-<span class="nc" id="L1114">            closeable.close();</span>
-<span class="nc" id="L1115">        } catch (Exception closeFailure) {</span>
-<span class="nc" id="L1116">            originalFailure.addSuppressed(closeFailure);</span>
-<span class="nc" id="L1117">        }</span>
-<span class="nc" id="L1118">    }</span>
-
-<span class="nc" id="L1120">    private record AcquiredProcessLock(Lock processLock, FileChannel channel, FileLock fileLock)</span>
-            implements AutoCloseable {
-        @Override
-        public void close() throws IOException {
-<span class="nc" id="L1124">            try (channel;</span>
-                    fileLock) {
-                // try-with-resources closes the OS lock and channel before releasing the in-process lock.
-<span class="nc bnc" id="L1127" title="All 2 branches missed.">            } finally {</span>
-<span class="nc" id="L1128">                processLock.unlock();</span>
-            }
-<span class="nc" id="L1130">        }</span>
+<span class="nc" id="L1238">        return ManagedFileLock.acquire(files.processLockFile());</span>
     }
 
     private void stopPidFiles(LocalWorkerPaths paths, ManagedProcessStore store, PrintStream out) throws IOException {
-<span class="nc" id="L1134">        List&lt;ManagedProcessStore.ManagedProcessFiles&gt; candidates = store.stoppableFiles();</span>
-<span class="nc bnc" id="L1135" title="All 2 branches missed.">        if (candidates.isEmpty()) {</span>
-<span class="nc" id="L1136">            out.println(&quot;No managed Symphony process found&quot;);</span>
-<span class="nc" id="L1137">            return;</span>
+<span class="nc" id="L1242">        List&lt;ManagedProcessStore.ManagedProcessFiles&gt; candidates = store.stoppableFiles();</span>
+<span class="nc bnc" id="L1243" title="All 2 branches missed.">        if (candidates.isEmpty()) {</span>
+<span class="nc" id="L1244">            out.println(&quot;No managed Symphony process found&quot;);</span>
+<span class="nc" id="L1245">            return;</span>
         }
-<span class="nc bnc" id="L1139" title="All 2 branches missed.">        for (ManagedProcessStore.ManagedProcessFiles files : candidates) {</span>
-<span class="nc" id="L1140">            try (var ignored = acquireProcessLock(files)) {</span>
-<span class="nc" id="L1141">                stopStateFiles(paths, store, out, files);</span>
+<span class="nc bnc" id="L1247" title="All 2 branches missed.">        for (ManagedProcessStore.ManagedProcessFiles files : candidates) {</span>
+<span class="nc" id="L1248">            try (var ignored = acquireProcessLock(files)) {</span>
+<span class="nc" id="L1249">                stopStateFiles(paths, store, out, files);</span>
             }
-<span class="nc" id="L1143">        }</span>
-<span class="nc" id="L1144">    }</span>
+<span class="nc" id="L1251">        }</span>
+<span class="nc" id="L1252">    }</span>
 
     private void stopStateFiles(
             LocalWorkerPaths paths,
@@ -1149,26 +1257,26 @@ final class LocalWorkerManager {
             PrintStream out,
             ManagedProcessStore.ManagedProcessFiles files)
             throws IOException {
-<span class="nc" id="L1152">        Path pidFile = files.pidFile();</span>
-<span class="nc" id="L1153">        Long pid = store.readPid(pidFile);</span>
-<span class="nc" id="L1154">        String label = stateFileLabel(pidFile);</span>
-<span class="nc bnc" id="L1155" title="All 6 branches missed.">        if (pid != null &amp;&amp; platform.isAlive(pid) &amp;&amp; platform.isManaged(pid, paths.appHome())) {</span>
-<span class="nc" id="L1156">            stopAndForget(store, files, pid);</span>
-<span class="nc" id="L1157">            out.println(&quot;Stopped &quot; + label);</span>
-<span class="nc bnc" id="L1158" title="All 4 branches missed.">        } else if (pid != null &amp;&amp; platform.isAlive(pid)) {</span>
-<span class="nc" id="L1159">            out.println(&quot;Skipped unmanaged stale pid &quot; + label + &quot; pid=&quot; + pid + &quot; pid_file_token=&quot;</span>
-<span class="nc" id="L1160">                    + pathToken(paths, pidFile));</span>
-<span class="nc" id="L1161">            removeStaleProcessState(paths, store, pidFile, out);</span>
+<span class="nc" id="L1260">        Path pidFile = files.pidFile();</span>
+<span class="nc" id="L1261">        Long pid = store.readPid(pidFile);</span>
+<span class="nc" id="L1262">        String label = stateFileLabel(pidFile);</span>
+<span class="nc bnc" id="L1263" title="All 6 branches missed.">        if (pid != null &amp;&amp; platform.isAlive(pid) &amp;&amp; platform.isManaged(pid, paths.appHome())) {</span>
+<span class="nc" id="L1264">            stopAndForget(store, files, pid);</span>
+<span class="nc" id="L1265">            out.println(&quot;Stopped &quot; + label);</span>
+<span class="nc bnc" id="L1266" title="All 4 branches missed.">        } else if (pid != null &amp;&amp; platform.isAlive(pid)) {</span>
+<span class="nc" id="L1267">            out.println(&quot;Skipped unmanaged stale pid &quot; + label + &quot; pid=&quot; + pid + &quot; pid_file_token=&quot;</span>
+<span class="nc" id="L1268">                    + pathToken(paths, pidFile));</span>
+<span class="nc" id="L1269">            removeStaleProcessState(paths, store, pidFile, out);</span>
         } else {
-<span class="nc" id="L1163">            store.deleteStoppedProcessFiles(files);</span>
+<span class="nc" id="L1271">            store.deleteStoppedProcessFiles(files);</span>
         }
-<span class="nc" id="L1165">    }</span>
+<span class="nc" id="L1273">    }</span>
 
     /// Pid-file fallback output runs only when no boards are connected, so no board name exists;
     /// the label is the workflow file name without the internal state-file hash suffix.
     private static String stateFileLabel(Path pidFile) {
-<span class="nc" id="L1170">        String name = PathNames.fileName(pidFile).replaceFirst(&quot;\\.pid$&quot;, &quot;&quot;);</span>
-<span class="nc" id="L1171">        return name.replaceFirst(&quot;\\.[0-9a-f]{12}$&quot;, &quot;&quot;);</span>
+<span class="nc" id="L1278">        String name = PathNames.fileName(pidFile).replaceFirst(&quot;\\.pid$&quot;, &quot;&quot;);</span>
+<span class="nc" id="L1279">        return name.replaceFirst(&quot;\\.[0-9a-f]{12}$&quot;, &quot;&quot;);</span>
     }
 
     /// Refusing to kill the unrelated process is the safety contract; state cleanup is best effort.
@@ -1177,218 +1285,90 @@ final class LocalWorkerManager {
     private void removeStaleProcessState(
             LocalWorkerPaths paths, ManagedProcessStore store, Path pidFile, PrintStream out) {
         try {
-<span class="nc bnc" id="L1180" title="All 2 branches missed.">            if (store.deleteStoppedProcessFiles(store.filesFromPidFile(pidFile))) {</span>
-<span class="nc" id="L1181">                out.println(&quot;Removed the stale managed pid file. The unrelated process was not stopped.&quot;);</span>
+<span class="nc bnc" id="L1288" title="All 2 branches missed.">            if (store.deleteStoppedProcessFiles(store.filesFromPidFile(pidFile))) {</span>
+<span class="nc" id="L1289">                out.println(&quot;Removed the stale managed pid file. The unrelated process was not stopped.&quot;);</span>
             } else {
-<span class="nc" id="L1183">                out.println(&quot;The stale managed pid file was already removed. The unrelated process was not stopped.&quot;);</span>
+<span class="nc" id="L1291">                out.println(&quot;The stale managed pid file was already removed. The unrelated process was not stopped.&quot;);</span>
             }
-<span class="nc" id="L1185">        } catch (IOException e) {</span>
-<span class="nc" id="L1186">            out.println(SetupFailureCauses.withCause(</span>
+<span class="nc" id="L1293">        } catch (IOException e) {</span>
+<span class="nc" id="L1294">            out.println(SetupFailureCauses.withCause(</span>
                     &quot;cannot remove stale managed process state: cleanup failed; the unrelated process was not stopped&quot;,
                     e));
-<span class="nc" id="L1189">            String stateToken = pathToken(paths, paths.stateHome());</span>
-<span class="nc" id="L1190">            out.println(&quot;Check permissions in the state home, then rerun stop. state_home_token=&quot; + stateToken</span>
-<span class="nc" id="L1191">                    + lookupHint(stateToken));</span>
-<span class="nc" id="L1192">        }</span>
-<span class="nc" id="L1193">    }</span>
+<span class="nc" id="L1297">            String stateToken = pathToken(paths, paths.stateHome());</span>
+<span class="nc" id="L1298">            out.println(&quot;Check permissions in the state home, then rerun stop. state_home_token=&quot; + stateToken</span>
+<span class="nc" id="L1299">                    + lookupHint(stateToken));</span>
+<span class="nc" id="L1300">        }</span>
+<span class="nc" id="L1301">    }</span>
 
     private static String startupPrivateContextHint(
             LocalWorkerPaths paths, ConnectedBoard board, ManagedProcessStore.ManagedProcessFiles files) {
-<span class="nc" id="L1197">        String workflowToken = pathToken(paths, board.workflowPath());</span>
-<span class="nc" id="L1198">        return &quot; Private context tokens: workflow=&quot; + workflowToken + &quot;, stdout_log=&quot;</span>
-<span class="nc" id="L1199">                + pathToken(paths, files.stdoutLog()) + &quot;, stderr_log=&quot; + pathToken(paths, files.stderrLog()) + &quot;.&quot;</span>
-<span class="nc" id="L1200">                + lookupHint(workflowToken);</span>
+<span class="nc" id="L1305">        String workflowToken = pathToken(paths, board.workflowPath());</span>
+<span class="nc" id="L1306">        return &quot; Private context tokens: workflow=&quot; + workflowToken + &quot;, stdout_log=&quot;</span>
+<span class="nc" id="L1307">                + pathToken(paths, files.stdoutLog()) + &quot;, stderr_log=&quot; + pathToken(paths, files.stderrLog()) + &quot;.&quot;</span>
+<span class="nc" id="L1308">                + lookupHint(workflowToken);</span>
     }
 
     private static String lookupHint(String token) {
-<span class="nc" id="L1204">        return PrivateContextTokens.lookupHint(token);</span>
+<span class="nc" id="L1312">        return PrivateContextTokens.lookupHint(token);</span>
     }
 
     private static String pathToken(LocalWorkerPaths paths, Path path) {
-<span class="nc" id="L1208">        return PrivateContextTokens.pathToken(paths.configDir(), path);</span>
+<span class="nc" id="L1316">        return PrivateContextTokens.pathToken(paths.configDir(), path);</span>
     }
 
     private void printPidFileStatus(LocalWorkerPaths paths, PrintStream out) throws IOException {
-<span class="nc" id="L1212">        var store = new ManagedProcessStore(paths.stateHome());</span>
-<span class="nc" id="L1213">        List&lt;Path&gt; pidFiles = store.pidFiles();</span>
-<span class="nc bnc" id="L1214" title="All 2 branches missed.">        if (pidFiles.isEmpty()) {</span>
-<span class="nc" id="L1215">            out.println(&quot;No managed Symphony process found&quot;);</span>
-<span class="nc" id="L1216">            return;</span>
+<span class="nc" id="L1320">        var store = new ManagedProcessStore(paths.stateHome());</span>
+<span class="nc" id="L1321">        List&lt;Path&gt; pidFiles = store.pidFiles();</span>
+<span class="nc bnc" id="L1322" title="All 2 branches missed.">        if (pidFiles.isEmpty()) {</span>
+<span class="nc" id="L1323">            out.println(&quot;No managed Symphony process found&quot;);</span>
+<span class="nc" id="L1324">            return;</span>
         }
-<span class="nc bnc" id="L1218" title="All 2 branches missed.">        for (Path pidFile : pidFiles) {</span>
-<span class="nc" id="L1219">            Long pid = store.readPid(pidFile);</span>
-<span class="nc" id="L1220">            String label = stateFileLabel(pidFile);</span>
-<span class="nc bnc" id="L1221" title="All 6 branches missed.">            if (pid != null &amp;&amp; platform.isAlive(pid) &amp;&amp; platform.isManaged(pid, paths.appHome())) {</span>
-<span class="nc" id="L1222">                out.println(&quot;untracked &quot; + label + &quot; pid=&quot; + pid</span>
+<span class="nc bnc" id="L1326" title="All 2 branches missed.">        for (Path pidFile : pidFiles) {</span>
+<span class="nc" id="L1327">            Long pid = store.readPid(pidFile);</span>
+<span class="nc" id="L1328">            String label = stateFileLabel(pidFile);</span>
+<span class="nc bnc" id="L1329" title="All 6 branches missed.">            if (pid != null &amp;&amp; platform.isAlive(pid) &amp;&amp; platform.isManaged(pid, paths.appHome())) {</span>
+<span class="nc" id="L1330">                out.println(&quot;untracked &quot; + label + &quot; pid=&quot; + pid</span>
                         + &quot; (no connected workflow metadata; runtime identity not verified)&quot;);
-<span class="nc bnc" id="L1224" title="All 4 branches missed.">            } else if (pid != null &amp;&amp; platform.isAlive(pid)) {</span>
-<span class="nc" id="L1225">                out.println(&quot;stale &quot; + label + &quot; pid=&quot; + pid + &quot; does not belong to this install pid_file_token=&quot;</span>
-<span class="nc" id="L1226">                        + pathToken(paths, pidFile));</span>
+<span class="nc bnc" id="L1332" title="All 4 branches missed.">            } else if (pid != null &amp;&amp; platform.isAlive(pid)) {</span>
+<span class="nc" id="L1333">                out.println(&quot;stale &quot; + label + &quot; pid=&quot; + pid + &quot; does not belong to this install pid_file_token=&quot;</span>
+<span class="nc" id="L1334">                        + pathToken(paths, pidFile));</span>
             } else {
-<span class="nc" id="L1228">                out.println(&quot;stopped &quot; + label);</span>
+<span class="nc" id="L1336">                out.println(&quot;stopped &quot; + label);</span>
             }
-<span class="nc" id="L1230">        }</span>
-<span class="nc" id="L1231">    }</span>
+<span class="nc" id="L1338">        }</span>
+<span class="nc" id="L1339">    }</span>
 
-    private ConnectedBoard selectOne(
-            ConnectedBoardManifest manifest,
-            Optional&lt;String&gt; board,
-            Optional&lt;Path&gt; workflow,
-            String command,
-            Optional&lt;Path&gt; explicitWorkflowEnvPath,
-            Path fallbackWorkflowEnvPath,
-            boolean validateServerPort) {
-<span class="nc bnc" id="L1241" title="All 4 branches missed.">        if (board.isPresent() &amp;&amp; workflow.isPresent()) {</span>
-<span class="nc" id="L1242">            throw new TrelloBoardSetupException(</span>
-                    &quot;setup_worker_selection_conflict&quot;, &quot;--board and --workflow cannot be used together.&quot;);
-        }
-<span class="nc" id="L1245">        return board.map(selector -&gt; selectedBoard(manifest, selector))</span>
-<span class="nc" id="L1246">                .or(() -&gt; workflow.map(workflowSelector -&gt; selectedWorkflow(</span>
-                        manifest,
-                        workflowSelector,
-                        explicitWorkflowEnvPath,
-                        fallbackWorkflowEnvPath,
-                        validateServerPort)))
-<span class="nc" id="L1252">                .orElseGet(() -&gt; defaultSelectedBoard(manifest, command));</span>
-    }
-
-    private ConnectedBoard selectedBoard(ConnectedBoardManifest manifest, String selector) {
-<span class="nc" id="L1256">        return manifest.selectBoard(selector);</span>
-    }
-
-    private ConnectedBoard selectedWorkflow(
-            ConnectedBoardManifest manifest,
-            Path workflowSelector,
-            Optional&lt;Path&gt; explicitWorkflowEnvPath,
-            Path fallbackWorkflowEnvPath,
-            boolean validateServerPort) {
-<span class="nc" id="L1265">        Path workflowPath = workflowSelector.toAbsolutePath().normalize();</span>
-<span class="nc" id="L1266">        Path validationEnvPath = explicitWorkflowEnvPath.orElse(fallbackWorkflowEnvPath);</span>
-<span class="nc" id="L1267">        ConnectedBoard board =</span>
-<span class="nc" id="L1268">                manifest.selectWorkflow(workflowPath).orElseGet(() -&gt; workflowBoard(workflowPath, validationEnvPath));</span>
-<span class="nc" id="L1269">        validateExplicitWorkflowSelector(</span>
-                workflowPath,
-<span class="nc" id="L1271">                selectedWorkflowEnvPath(board, explicitWorkflowEnvPath, fallbackWorkflowEnvPath),</span>
-                validateServerPort);
-<span class="nc" id="L1273">        return board;</span>
-    }
-
-    private static Path selectedWorkflowEnvPath(
-            ConnectedBoard board, Optional&lt;Path&gt; explicitWorkflowEnvPath, Path fallbackWorkflowEnvPath) {
-<span class="nc" id="L1278">        return explicitWorkflowEnvPath.orElseGet(</span>
-<span class="nc bnc" id="L1279" title="All 2 branches missed.">                () -&gt; board.envPath() == null ? fallbackWorkflowEnvPath : board.envPath());</span>
-    }
-
-    private void validateExplicitWorkflowSelector(Path workflowPath, Path envPath, boolean validateForLaunch) {
-<span class="nc bnc" id="L1283" title="All 2 branches missed.">        if (validateForLaunch) {</span>
-            // start reports unusable explicit workflows through the launch validation path so the
-            // error carries the underlying loader or resolver cause; content problems are raised
-            // by resolveLaunchConfig before any worker is launched. stop, status, and logs keep
-            // the lenient recovery behavior for invalid explicit workflows.
-<span class="nc" id="L1288">            workflowConfig.requireLaunchableWorkflowFile(workflowPath);</span>
-        } else {
-<span class="nc" id="L1290">            validateWorkerWorkflowPath(workflowPath);</span>
-        }
-<span class="nc" id="L1292">        validateWorkerEnvPath(envPath);</span>
-<span class="nc" id="L1293">    }</span>
-
-    private static ConnectedBoardManifest loadLifecycleManifest(LocalWorkerPaths paths, Optional&lt;Path&gt; explicitWorkflow)
-            throws IOException {
-<span class="nc" id="L1297">        explicitWorkflow.ifPresent(LocalWorkerManager::requireExistingExplicitWorkflow);</span>
-<span class="nc" id="L1298">        return new ConnectedBoardRepository(paths.manifestPath()).loadForLifecycle();</span>
-    }
-
-    private static void requireExistingExplicitWorkflow(Path workflow) {
-<span class="nc" id="L1302">        Path workflowPath = workflow.toAbsolutePath().normalize();</span>
-<span class="nc bnc" id="L1303" title="All 2 branches missed.">        if (!Files.exists(workflowPath)) {</span>
-<span class="nc" id="L1304">            throw new TrelloBoardSetupException(</span>
-                    &quot;setup_invalid_arguments&quot;, &quot;--workflow must point to an existing workflow file.&quot;);
-        }
-<span class="nc" id="L1307">        validateWorkerWorkflowPath(workflowPath);</span>
-<span class="nc" id="L1308">    }</span>
-
-    private ConnectedBoard defaultSelectedBoard(ConnectedBoardManifest manifest, String command) {
-<span class="nc bnc" id="L1311" title="All 2 branches missed.">        if (manifest.boards().size() == 1) {</span>
-<span class="nc" id="L1312">            return manifest.boards().getFirst();</span>
-        }
-<span class="nc bnc" id="L1314" title="All 2 branches missed.">        if (manifest.boards().isEmpty()) {</span>
-<span class="nc" id="L1315">            throw new TrelloBoardSetupException(</span>
-                    &quot;setup_worker_board_not_found&quot;, &quot;No Trello boards are connected to Symphony.&quot;);
-        }
-<span class="nc" id="L1318">        throw new TrelloBoardSetupException(</span>
-                &quot;setup_worker_board_required&quot;,
-                &quot;Multiple Trello boards are connected. Re-run with --board NAME or --workflow PATH for &quot; + command
-                        + &quot;.&quot;);
+    private static ConnectedBoardManifest loadLifecycleManifest(LocalWorkerPaths paths) throws IOException {
+<span class="nc" id="L1342">        return new ConnectedBoardRepository(paths.manifestPath()).loadForLifecycle();</span>
     }
 
     private List&lt;ConnectedBoard&gt; selectForStop(
-            ConnectedBoardManifest manifest,
-            Optional&lt;String&gt; board,
-            Optional&lt;Path&gt; workflow,
-            Path explicitWorkflowEnvPath) {
-<span class="nc bnc" id="L1329" title="All 4 branches missed.">        if (board.isPresent() || workflow.isPresent()) {</span>
-<span class="nc" id="L1330">            return List.of(</span>
-<span class="nc" id="L1331">                    selectOne(manifest, board, workflow, &quot;stop&quot;, Optional.empty(), explicitWorkflowEnvPath, false));</span>
+            ConnectedBoardManifest manifest, Optional&lt;String&gt; board, Optional&lt;Path&gt; workflow) {
+<span class="nc bnc" id="L1347" title="All 4 branches missed.">        if (board.isPresent() || workflow.isPresent()) {</span>
+<span class="nc" id="L1348">            return List.of(ConnectedWorkflowResolver.select(manifest, board, workflow, &quot;stop&quot;));</span>
         }
-<span class="nc" id="L1333">        return manifest.boards();</span>
+<span class="nc" id="L1350">        return manifest.boards();</span>
     }
 
     private List&lt;ConnectedBoard&gt; selectForStatus(
-            ConnectedBoardManifest manifest,
-            Optional&lt;String&gt; board,
-            Optional&lt;Path&gt; workflow,
-            Path explicitWorkflowEnvPath) {
-<span class="nc bnc" id="L1341" title="All 4 branches missed.">        if (board.isPresent() || workflow.isPresent()) {</span>
-<span class="nc" id="L1342">            return List.of(</span>
-<span class="nc" id="L1343">                    selectOne(manifest, board, workflow, &quot;status&quot;, Optional.empty(), explicitWorkflowEnvPath, false));</span>
+            ConnectedBoardManifest manifest, Optional&lt;String&gt; board, Optional&lt;Path&gt; workflow) {
+<span class="nc bnc" id="L1355" title="All 4 branches missed.">        if (board.isPresent() || workflow.isPresent()) {</span>
+<span class="nc" id="L1356">            return List.of(ConnectedWorkflowResolver.select(manifest, board, workflow, &quot;status&quot;));</span>
         }
-<span class="nc" id="L1345">        return manifest.boards();</span>
-    }
-
-    private ConnectedBoard workflowBoard(Path workflowPath, Path envPath) {
-<span class="nc" id="L1349">        var environmentResolver = WorkflowEnvironmentResolver.resolver(environment, envPath);</span>
-<span class="nc" id="L1350">        String boardId = workflowConfig</span>
-<span class="nc" id="L1351">                .boardId(workflowPath, environmentResolver)</span>
-<span class="nc" id="L1352">                .orElseGet(() -&gt; PathNames.fileName(workflowPath));</span>
-<span class="nc" id="L1353">        int serverPort = workflowConfig</span>
-<span class="nc" id="L1354">                .serverPort(workflowPath, environmentResolver)</span>
-<span class="nc" id="L1355">                .orElse(TrelloBoardSetup.DEFAULT_SERVER_PORT);</span>
-<span class="nc" id="L1356">        return new ConnectedBoard(</span>
-                boardId,
-                boardId,
-<span class="nc" id="L1359">                PathNames.fileName(workflowPath),</span>
-                &quot;&quot;,
-                workflowPath,
-                envPath,
-                TrelloBoardSetup.DEFAULT_WORKSPACE_ROOT,
-                serverPort,
-                false,
-<span class="nc" id="L1366">                List.of(),</span>
-                false);
-    }
-
-    private List&lt;ConnectedBoard&gt; withDefaultEnvForExplicitWorkflow(
-            LocalWorkerPaths paths, Optional&lt;Path&gt; workflow, List&lt;ConnectedBoard&gt; boards) {
-<span class="nc bnc" id="L1372" title="All 2 branches missed.">        if (workflow.isEmpty()) {</span>
-<span class="nc" id="L1373">            return boards;</span>
-        }
-<span class="nc" id="L1375">        return boards.stream()</span>
-<span class="nc" id="L1376">                .map(board -&gt;</span>
-<span class="nc bnc" id="L1377" title="All 2 branches missed.">                        board.envPath() == null ? workflowBoard(board.workflowPath(), paths.defaultEnvPath()) : board)</span>
-<span class="nc" id="L1378">                .toList();</span>
+<span class="nc" id="L1358">        return manifest.boards();</span>
     }
 
     private static ManagedProcessPlatform platformForCurrentOs() {
-<span class="nc bnc" id="L1382" title="All 2 branches missed.">        return isWindows() ? new WindowsManagedProcessPlatform() : new PosixManagedProcessPlatform();</span>
+<span class="nc bnc" id="L1362" title="All 2 branches missed.">        return isWindows() ? new WindowsManagedProcessPlatform() : new PosixManagedProcessPlatform();</span>
     }
 
     private static String javaExecutable() {
-<span class="nc bnc" id="L1386" title="All 2 branches missed.">        return Path.of(System.getProperty(&quot;java.home&quot;), &quot;bin&quot;, isWindows() ? &quot;java.exe&quot; : &quot;java&quot;)</span>
-<span class="nc" id="L1387">                .toString();</span>
+<span class="nc bnc" id="L1366" title="All 2 branches missed.">        return Path.of(System.getProperty(&quot;java.home&quot;), &quot;bin&quot;, isWindows() ? &quot;java.exe&quot; : &quot;java&quot;)</span>
+<span class="nc" id="L1367">                .toString();</span>
     }
 
     private static boolean isWindows() {
-<span class="nc" id="L1391">        return PlatformEnvironment.isWindows(System.getProperty(&quot;os.name&quot;, &quot;&quot;));</span>
+<span class="nc" id="L1371">        return PlatformEnvironment.isWindows(System.getProperty(&quot;os.name&quot;, &quot;&quot;));</span>
     }
 }
 </pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

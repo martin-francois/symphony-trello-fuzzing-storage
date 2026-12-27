@@ -1,0 +1,649 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>CardHelperServerTest.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">CardHelperServerTest.java</span></div><h1>CardHelperServerTest.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import ch.fmartin.symphony.trello.testsupport.BoundedWait;
+import ch.fmartin.symphony.trello.testsupport.MutableClock;
+import com.google.common.util.concurrent.Uninterruptibles;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryNotEmptyException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.FileTime;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+<span class="nc" id="L47">final class CardHelperServerTest {</span>
+<span class="nc" id="L48">    private static final Duration TIMEOUT = Duration.ofSeconds(5);</span>
+
+    @TempDir
+    Path temporary;
+
+    @Test
+    void windowsResponsesInheritTransportReadAccess() throws Exception {
+        // given
+<span class="nc" id="L56">        assumeTrue(Files.getFileStore(temporary).supportsFileAttributeView(&quot;acl&quot;), &quot;Windows ACL support required&quot;);</span>
+<span class="nc" id="L57">        Fixture fixture = fixture();</span>
+<span class="nc" id="L58">        UUID id = UUID.randomUUID();</span>
+<span class="nc" id="L59">        try (var server = fixture.server()) {</span>
+<span class="nc" id="L60">            var reader = WindowsTransportAclFixture.otherPrincipal(temporary, Files.getOwner(fixture.config()));</span>
+<span class="nc" id="L61">            WindowsTransportAclFixture.addGrant(</span>
+<span class="nc" id="L62">                    fixture.files().responses(),</span>
+<span class="nc" id="L63">                    WindowsTransportAclFixture.transportGrant(reader, AclEntryPermission.READ_DATA));</span>
+<span class="nc" id="L64">            Files.write(fixture.files().request(id), fixture.submission());</span>
+
+            // when
+<span class="nc" id="L67">            server.processPending();</span>
+
+            // then
+<span class="nc" id="L70">            assertThat(Files.getFileAttributeView(fixture.files().response(id), AclFileAttributeView.class)</span>
+<span class="nc" id="L71">                            .getAcl())</span>
+<span class="nc" id="L72">                    .extracting(AclEntry::principal)</span>
+<span class="nc" id="L73">                    .contains(reader);</span>
+        }
+<span class="nc" id="L75">    }</span>
+
+    @Test
+    void existingClaimPreventsExecutionWithoutAReply() throws Exception {
+        // given
+<span class="nc" id="L80">        Fixture fixture = fixture();</span>
+<span class="nc" id="L81">        UUID id = UUID.randomUUID();</span>
+<span class="nc" id="L82">        try (var server = fixture.server()) {</span>
+<span class="nc" id="L83">            Files.createFile(fixture.files().claimed(id));</span>
+<span class="nc" id="L84">            Files.write(fixture.files().request(id), fixture.submission());</span>
+
+            // when
+<span class="nc" id="L87">            server.processPending();</span>
+
+            // then
+<span class="nc" id="L90">            verify(fixture.commands(), never()).run(any(), any());</span>
+<span class="nc" id="L91">            assertThat(fixture.reply(id).failureCode()).isEqualTo(&quot;setup_card_helper_outcome_unknown&quot;);</span>
+        }
+<span class="nc" id="L93">    }</span>
+
+    @Test
+    void failedReplyPublicationRetainsTheClaimUntilRecovery() throws Exception {
+        // given
+<span class="nc" id="L98">        Fixture fixture = fixture();</span>
+<span class="nc" id="L99">        UUID id = UUID.randomUUID();</span>
+<span class="nc" id="L100">        Path savedResponses = temporary.resolve(&quot;saved-responses&quot;);</span>
+<span class="nc" id="L101">        try (var server = fixture.server()) {</span>
+<span class="nc" id="L102">            Files.write(fixture.files().request(id), fixture.submission());</span>
+<span class="nc" id="L103">            when(fixture.commands().run(any(), any()))</span>
+<span class="nc" id="L104">                    .thenAnswer(ignored -&gt; interruptReplies(fixture.files(), id, savedResponses));</span>
+
+            // when
+<span class="nc" id="L107">            Throwable failure = catchThrowable(server::processPending);</span>
+
+            // then
+<span class="nc" id="L110">            assertThat(failure).isInstanceOf(IOException.class);</span>
+<span class="nc" id="L111">            assertThat(fixture.files().claimed(id)).isRegularFile();</span>
+<span class="nc" id="L112">            verify(fixture.commands()).run(any(), any());</span>
+<span class="nc" id="L113">            Files.delete(fixture.files().responses());</span>
+<span class="nc" id="L114">            Files.move(savedResponses, fixture.files().responses());</span>
+        }
+<span class="nc" id="L116">        try (var restarted = fixture.server()) {</span>
+<span class="nc" id="L117">            restarted.processPending();</span>
+<span class="nc" id="L118">            assertThat(fixture.reply(id).failureCode()).isEqualTo(&quot;setup_card_helper_outcome_unknown&quot;);</span>
+<span class="nc" id="L119">            assertThat(fixture.files().claimed(id)).doesNotExist();</span>
+<span class="nc" id="L120">            assertThat(fixture.files().submission(id)).doesNotExist();</span>
+<span class="nc" id="L121">            verify(fixture.commands()).run(any(), any());</span>
+        }
+<span class="nc" id="L123">    }</span>
+
+    private static int interruptReplies(CardHelperFiles files, UUID id, Path savedResponses) throws IOException {
+<span class="nc" id="L126">        assertThat(files.request(id)).doesNotExist();</span>
+<span class="nc" id="L127">        assertThat(files.submission(id)).isRegularFile();</span>
+<span class="nc" id="L128">        Files.move(files.responses(), savedResponses);</span>
+<span class="nc" id="L129">        Files.writeString(files.responses(), &quot;publication is unavailable&quot;);</span>
+<span class="nc" id="L130">        return 0;</span>
+    }
+
+    @Test
+    void windowsClaimsDoNotInheritCallerAccess() throws Exception {
+        // given
+<span class="nc" id="L136">        assumeTrue(Files.getFileStore(temporary).supportsFileAttributeView(&quot;acl&quot;), &quot;Windows ACL support required&quot;);</span>
+<span class="nc" id="L137">        Fixture fixture = fixture();</span>
+<span class="nc" id="L138">        UUID id = UUID.randomUUID();</span>
+<span class="nc" id="L139">        Path savedResponses = temporary.resolve(&quot;saved-responses&quot;);</span>
+<span class="nc" id="L140">        try (var server = fixture.server()) {</span>
+<span class="nc" id="L141">            var owner = Files.getOwner(fixture.config());</span>
+<span class="nc" id="L142">            var reader = WindowsTransportAclFixture.otherPrincipal(temporary, owner);</span>
+<span class="nc" id="L143">            Files.write(fixture.files().request(id), fixture.submission());</span>
+<span class="nc" id="L144">            WindowsTransportAclFixture.addGrant(</span>
+<span class="nc" id="L145">                    fixture.files().request(id),</span>
+<span class="nc" id="L146">                    WindowsTransportAclFixture.transportGrant(reader, AclEntryPermission.READ_DATA));</span>
+<span class="nc" id="L147">            when(fixture.commands().run(any(), any()))</span>
+<span class="nc" id="L148">                    .thenAnswer(ignored -&gt; interruptReplies(fixture.files(), id, savedResponses));</span>
+
+            // when
+<span class="nc" id="L151">            Throwable failure = catchThrowable(server::processPending);</span>
+
+            // then
+<span class="nc" id="L154">            assertThat(failure).isInstanceOf(IOException.class);</span>
+<span class="nc" id="L155">            assertThat(Files.getOwner(fixture.files().claimed(id))).isEqualTo(owner);</span>
+<span class="nc" id="L156">            assertThat(Files.getFileAttributeView(fixture.files().claimed(id), AclFileAttributeView.class)</span>
+<span class="nc" id="L157">                            .getAcl())</span>
+<span class="nc bnc" id="L158" title="All 2 branches missed.">                    .filteredOn(entry -&gt; entry.type() == AclEntryType.ALLOW)</span>
+<span class="nc" id="L159">                    .extracting(AclEntry::principal)</span>
+<span class="nc" id="L160">                    .containsOnly(owner);</span>
+<span class="nc" id="L161">            Files.delete(fixture.files().responses());</span>
+<span class="nc" id="L162">            Files.move(savedResponses, fixture.files().responses());</span>
+        }
+<span class="nc" id="L164">    }</span>
+
+    @Test
+    void boundedScansAdvancePastIgnoredDirectories() throws Exception {
+        // given
+<span class="nc" id="L169">        Fixture fixture = fixture();</span>
+<span class="nc" id="L170">        List&lt;Path&gt; responses = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L171">        try (var server = fixture.server()) {</span>
+<span class="nc" id="L172">            byte[] submission = fixture.submission();</span>
+<span class="nc bnc" id="L173" title="All 2 branches missed.">            for (int index = 0; index &lt; 1088; index++) {</span>
+<span class="nc" id="L174">                Files.write(fixture.files().request(new UUID(0, index)), submission);</span>
+            }
+<span class="nc" id="L176">            List&lt;Path&gt; requests = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L177">            try (var entries = Files.newDirectoryStream(fixture.files().requests(), &quot;*.request&quot;)) {</span>
+<span class="nc bnc" id="L178" title="All 2 branches missed.">                for (Path entry : entries) {</span>
+<span class="nc" id="L179">                    requests.add(entry);</span>
+<span class="nc" id="L180">                }</span>
+            }
+<span class="nc bnc" id="L182" title="All 2 branches missed.">            for (Path request : requests.subList(0, 1024)) {</span>
+<span class="nc" id="L183">                Files.delete(request);</span>
+<span class="nc" id="L184">                Files.createDirectory(request);</span>
+<span class="nc" id="L185">            }</span>
+<span class="nc bnc" id="L186" title="All 2 branches missed.">            for (Path request : requests.subList(1024, requests.size())) {</span>
+<span class="nc" id="L187">                responses.add(fixture.files().response(CardHelperFiles.requestId(request)));</span>
+<span class="nc" id="L188">            }</span>
+
+            // when
+<span class="nc bnc" id="L191" title="All 2 branches missed.">            for (int pass = 0; pass &lt; 10; pass++) {</span>
+<span class="nc" id="L192">                server.processPending();</span>
+            }
+
+            // then
+<span class="nc" id="L196">            verify(fixture.commands(), times(64)).run(any(), any());</span>
+<span class="nc" id="L197">            assertThat(responses).allSatisfy(response -&gt; assertThat(response).isRegularFile());</span>
+        }
+<span class="nc" id="L199">    }</span>
+
+    @Test
+    void duplicateRequestsExecuteOneWrite() throws Exception {
+        // given
+<span class="nc" id="L204">        Fixture fixture = fixture();</span>
+<span class="nc" id="L205">        when(fixture.commands().run(any(), any())).thenReturn(0);</span>
+<span class="nc" id="L206">        UUID id = UUID.randomUUID();</span>
+<span class="nc" id="L207">        try (var server = fixture.server()) {</span>
+<span class="nc" id="L208">            byte[] request = fixture.submission();</span>
+<span class="nc" id="L209">            Files.write(fixture.files().request(id), request);</span>
+
+            // when
+<span class="nc" id="L212">            server.processPending();</span>
+<span class="nc" id="L213">            Files.write(fixture.files().request(id), request);</span>
+<span class="nc" id="L214">            server.processPending();</span>
+
+            // then
+<span class="nc" id="L217">            verify(fixture.commands()).run(any(), any());</span>
+<span class="nc" id="L218">            assertThat(fixture.reply(id).exitCode()).isZero();</span>
+<span class="nc" id="L219">            assertThat(fixture.files().request(id)).doesNotExist();</span>
+        }
+<span class="nc" id="L221">    }</span>
+
+    @Test
+    void restartNeverReplaysAnAlreadyClaimedWrite() throws Exception {
+        // given
+<span class="nc" id="L226">        Fixture fixture = fixture();</span>
+<span class="nc" id="L227">        UUID claimed = UUID.randomUUID();</span>
+<span class="nc" id="L228">        UUID queued = UUID.randomUUID();</span>
+<span class="nc" id="L229">        try (var ignored = fixture.server()) {</span>
+<span class="nc" id="L230">            byte[] request = fixture.submission();</span>
+<span class="nc" id="L231">            Files.write(fixture.files().request(claimed), request);</span>
+<span class="nc" id="L232">            Files.move(</span>
+<span class="nc" id="L233">                    fixture.files().request(claimed), fixture.files().claimed(claimed), StandardCopyOption.ATOMIC_MOVE);</span>
+<span class="nc" id="L234">            Files.write(fixture.files().request(queued), request);</span>
+        }
+
+        // when
+<span class="nc" id="L238">        try (var restarted = fixture.server()) {</span>
+<span class="nc" id="L239">            restarted.processPending();</span>
+
+            // then
+<span class="nc" id="L242">            verify(fixture.commands(), never()).run(any(), any());</span>
+<span class="nc" id="L243">            assertThat(fixture.reply(claimed).failureCode()).isEqualTo(&quot;setup_card_helper_outcome_unknown&quot;);</span>
+<span class="nc" id="L244">            assertThat(fixture.reply(queued).failureCode()).isEqualTo(&quot;setup_card_helper_outcome_unknown&quot;);</span>
+        }
+<span class="nc" id="L246">    }</span>
+
+    @Test
+    void rejectsMalformedInputWithoutLeakingItsContents() throws Exception {
+        // given
+<span class="nc" id="L251">        Fixture fixture = fixture();</span>
+<span class="nc" id="L252">        UUID id = UUID.randomUUID();</span>
+<span class="nc" id="L253">        try (var server = fixture.server()) {</span>
+<span class="nc" id="L254">            Files.writeString(fixture.files().request(id), &quot;sensitive malformed input&quot;);</span>
+
+            // when
+<span class="nc" id="L257">            server.processPending();</span>
+
+            // then
+<span class="nc" id="L260">            verify(fixture.commands(), never()).run(any(), any());</span>
+<span class="nc" id="L261">            assertThat(fixture.reply(id))</span>
+<span class="nc" id="L262">                    .isEqualTo(CardHelperProtocol.Reply.failed(&quot;setup_card_helper_invalid_request&quot;));</span>
+<span class="nc" id="L263">            assertThat(fixture.files().response(id))</span>
+<span class="nc" id="L264">                    .content(StandardCharsets.UTF_8)</span>
+<span class="nc" id="L265">                    .doesNotContain(&quot;sensitive&quot;);</span>
+        }
+<span class="nc" id="L267">    }</span>
+
+    @Test
+    void refusesOversizedRequestsBeforeExecutingThem() throws Exception {
+        // given
+<span class="nc" id="L272">        Fixture fixture = fixture();</span>
+<span class="nc" id="L273">        UUID id = UUID.randomUUID();</span>
+<span class="nc" id="L274">        try (var server = fixture.server()) {</span>
+<span class="nc" id="L275">            Files.write(fixture.files().request(id), new byte[CardHelperProtocol.MAX_REQUEST_BYTES + 1]);</span>
+
+            // when
+<span class="nc" id="L278">            server.processPending();</span>
+
+            // then
+<span class="nc" id="L281">            verify(fixture.commands(), never()).run(any(), any());</span>
+<span class="nc" id="L282">            assertThat(fixture.reply(id).failureCode()).isEqualTo(&quot;setup_card_helper_invalid_request&quot;);</span>
+        }
+<span class="nc" id="L284">    }</span>
+
+    @Test
+    void expiredResponseCleanupDoesNotPermitAnOldRequestToExecuteAgain() throws Exception {
+        // given
+<span class="nc" id="L289">        Fixture fixture = fixture();</span>
+<span class="nc" id="L290">        var clock = new MutableClock(Instant.parse(&quot;2026-10-31T12:00:00Z&quot;));</span>
+<span class="nc" id="L291">        long now = clock.millis();</span>
+<span class="nc" id="L292">        UUID id = UUID.randomUUID();</span>
+<span class="nc" id="L293">        try (var server = fixture.server(clock, CardHelperProtocol.HEARTBEAT_INTERVAL)) {</span>
+<span class="nc" id="L294">            byte[] bytes = fixture.submission(now + CardHelperProtocol.REQUEST_LIFETIME.toMillis());</span>
+<span class="nc" id="L295">            Files.write(fixture.files().request(id), bytes);</span>
+<span class="nc" id="L296">            server.processPending();</span>
+<span class="nc" id="L297">            Files.setLastModifiedTime(fixture.files().response(id), FileTime.fromMillis(now));</span>
+<span class="nc" id="L298">            clock.advance(CardHelperProtocol.REQUEST_LIFETIME.plusMillis(1));</span>
+<span class="nc" id="L299">            Files.write(fixture.files().request(id), bytes);</span>
+
+            // when
+<span class="nc" id="L302">            server.processPending();</span>
+
+            // then
+<span class="nc" id="L305">            verify(fixture.commands()).run(any(), any());</span>
+<span class="nc" id="L306">            assertThat(fixture.reply(id).failureCode()).isEqualTo(&quot;setup_card_helper_outcome_unknown&quot;);</span>
+        }
+<span class="nc" id="L308">    }</span>
+
+    @Test
+    void heartbeatKeepsRefreshingWhileACardOperationBlocks() throws Exception {
+        // given
+<span class="nc" id="L313">        Fixture fixture = fixture();</span>
+<span class="nc" id="L314">        var clock = new MutableClock(Instant.parse(&quot;2026-10-31T12:00:00Z&quot;));</span>
+<span class="nc" id="L315">        BlockedOperation operation = blockCommands(fixture);</span>
+<span class="nc" id="L316">        try (var server = fixture.server(clock, Duration.ofMillis(10));</span>
+<span class="nc" id="L317">                var executor = Executors.newSingleThreadExecutor()) {</span>
+<span class="nc" id="L318">            Files.write(</span>
+<span class="nc" id="L319">                    fixture.files().request(UUID.randomUUID()),</span>
+<span class="nc" id="L320">                    fixture.submission(clock.millis() + CardHelperProtocol.REQUEST_LIFETIME.toMillis()));</span>
+<span class="nc" id="L321">            var processing = executor.submit(() -&gt; {</span>
+<span class="nc" id="L322">                server.processPending();</span>
+<span class="nc" id="L323">                return null;</span>
+            });
+<span class="nc" id="L325">            operation.awaitStarted(&quot;the helper enters the card operation before the clock moves&quot;);</span>
+
+            // when
+<span class="nc" id="L328">            clock.advance(CardHelperProtocol.HEARTBEAT_STALE_AFTER.multipliedBy(2));</span>
+
+            // then
+            try {
+<span class="nc" id="L332">                BoundedWait.until(</span>
+                        TIMEOUT,
+<span class="nc bnc" id="L334" title="All 2 branches missed.">                        () -&gt; !heartbeatStale(fixture.files(), clock),</span>
+                        &quot;a heartbeat recorded while the card operation blocks&quot;);
+            } finally {
+<span class="nc" id="L337">                operation.finish().countDown();</span>
+            }
+<span class="nc" id="L339">            processing.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);</span>
+        }
+<span class="nc" id="L341">    }</span>
+
+    @Test
+    void unwritableReadinessRecordEndsTheHelperInsteadOfLeavingItSilentlyUnavailable() throws Exception {
+        // given
+<span class="nc" id="L346">        Fixture fixture = fixture();</span>
+<span class="nc" id="L347">        var clock = new MutableClock(Instant.parse(&quot;2026-10-31T12:00:00Z&quot;));</span>
+        // The server closes first, so a serve() that ignores the failure ends instead of blocking executor close.
+<span class="nc" id="L349">        try (var executor = Executors.newSingleThreadExecutor();</span>
+<span class="nc" id="L350">                var server = fixture.server(clock, Duration.ofMillis(10))) {</span>
+<span class="nc" id="L351">            Files.delete(fixture.files().ready());</span>
+<span class="nc" id="L352">            var serving = executor.submit(() -&gt; {</span>
+<span class="nc" id="L353">                server.serve();</span>
+<span class="nc" id="L354">                return null;</span>
+            });
+
+            // when
+<span class="nc" id="L358">            Throwable thrown = catchThrowable(() -&gt; serving.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));</span>
+
+            // then
+<span class="nc" id="L361">            assertThat(thrown)</span>
+<span class="nc" id="L362">                    .isInstanceOf(ExecutionException.class)</span>
+<span class="nc" id="L363">                    .cause()</span>
+<span class="nc" id="L364">                    .isInstanceOf(IOException.class)</span>
+<span class="nc" id="L365">                    .hasMessageContaining(&quot;cannot keep card helper ready&quot;);</span>
+        }
+<span class="nc" id="L367">    }</span>
+
+    /// Stubs the card command to block inside the helper until the test releases it.
+    private static BlockedOperation blockCommands(Fixture fixture) throws IOException {
+<span class="nc" id="L371">        var started = new CountDownLatch(1);</span>
+<span class="nc" id="L372">        var finish = new CountDownLatch(1);</span>
+<span class="nc" id="L373">        when(fixture.commands().run(any(), any())).thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L374">            started.countDown();</span>
+<span class="nc" id="L375">            assertThat(finish.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))</span>
+<span class="nc" id="L376">                    .as(&quot;the test releases the active card operation before its deadline&quot;)</span>
+<span class="nc" id="L377">                    .isTrue();</span>
+<span class="nc" id="L378">            return 0;</span>
+        });
+<span class="nc" id="L380">        return new BlockedOperation(started, finish);</span>
+    }
+
+<span class="nc" id="L383">    private record BlockedOperation(CountDownLatch started, CountDownLatch finish) {</span>
+        void awaitStarted(String expectation) throws InterruptedException {
+<span class="nc" id="L385">            assertThat(started.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))</span>
+<span class="nc" id="L386">                    .as(expectation)</span>
+<span class="nc" id="L387">                    .isTrue();</span>
+<span class="nc" id="L388">        }</span>
+    }
+
+    private static boolean heartbeatStale(CardHelperFiles files, Clock clock) {
+        try {
+<span class="nc" id="L393">            return files.heartbeatStale(clock.millis());</span>
+<span class="nc" id="L394">        } catch (IOException failure) {</span>
+<span class="nc" id="L395">            throw new UncheckedIOException(failure);</span>
+        }
+    }
+
+    @Test
+    void boundsOutputEvenWhenTheCommandContinuesWriting() throws Exception {
+        // given
+<span class="nc" id="L402">        Fixture fixture = fixture();</span>
+<span class="nc" id="L403">        UUID id = UUID.randomUUID();</span>
+<span class="nc" id="L404">        when(fixture.commands().run(any(), any())).thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L405">            invocation.getArgument(1, PrintStream.class).print(&quot;x&quot;.repeat(CardHelperProtocol.MAX_RESPONSE_BYTES + 1));</span>
+<span class="nc" id="L406">            return 0;</span>
+        });
+<span class="nc" id="L408">        try (var server = fixture.server()) {</span>
+<span class="nc" id="L409">            Files.write(fixture.files().request(id), fixture.submission());</span>
+
+            // when
+<span class="nc" id="L412">            server.processPending();</span>
+
+            // then
+<span class="nc" id="L415">            assertThat(fixture.reply(id))</span>
+<span class="nc" id="L416">                    .isEqualTo(CardHelperProtocol.Reply.failed(&quot;setup_card_helper_response_too_large&quot;));</span>
+        }
+<span class="nc" id="L418">    }</span>
+
+    @Test
+    void ignoresRequestDirectoriesWithoutTraversingThem() throws Exception {
+        // given
+<span class="nc" id="L423">        Fixture fixture = fixture();</span>
+<span class="nc" id="L424">        UUID id = UUID.randomUUID();</span>
+<span class="nc" id="L425">        try (var server = fixture.server()) {</span>
+<span class="nc" id="L426">            Path nested = Files.createDirectories(fixture.files().request(id)).resolve(&quot;keep&quot;);</span>
+<span class="nc" id="L427">            Files.writeString(nested, &quot;preserved&quot;);</span>
+<span class="nc" id="L428">            UUID valid = UUID.randomUUID();</span>
+<span class="nc" id="L429">            Files.write(fixture.files().request(valid), fixture.submission());</span>
+
+            // when
+<span class="nc" id="L432">            server.processPending();</span>
+
+            // then
+<span class="nc" id="L435">            assertThat(nested).hasContent(&quot;preserved&quot;);</span>
+<span class="nc" id="L436">            verify(fixture.commands()).run(any(), any());</span>
+<span class="nc" id="L437">            assertThat(fixture.files().response(valid)).isRegularFile();</span>
+        }
+<span class="nc" id="L439">    }</span>
+
+    @ParameterizedTest
+    @ValueSource(strings = {&quot;symlink&quot;, &quot;fifo&quot;})
+    void refusesLinkedAndSpecialRequestsWithoutReadingTheirContents(String type) throws Exception {
+        // given
+<span class="nc" id="L445">        assumeTrue(Files.getFileStore(temporary).supportsFileAttributeView(&quot;posix&quot;), &quot;POSIX filesystem required&quot;);</span>
+<span class="nc" id="L446">        Fixture fixture = fixture();</span>
+<span class="nc" id="L447">        UUID id = UUID.randomUUID();</span>
+<span class="nc" id="L448">        Path secret = Files.writeString(temporary.resolve(&quot;synthetic-secret&quot;), &quot;synthetic-secret-value&quot;);</span>
+<span class="nc" id="L449">        try (var server = fixture.server()) {</span>
+<span class="nc" id="L450">            Path request = fixture.files().request(id);</span>
+<span class="nc bnc" id="L451" title="All 2 branches missed.">            if (type.equals(&quot;symlink&quot;)) {</span>
+<span class="nc" id="L452">                Files.createSymbolicLink(request, secret);</span>
+            } else {
+<span class="nc" id="L454">                Process mkfifo = new ProcessBuilder(&quot;mkfifo&quot;, request.toString()).start();</span>
+<span class="nc" id="L455">                assertThat(mkfifo.waitFor(Duration.ofSeconds(5)))</span>
+<span class="nc" id="L456">                        .as(&quot;mkfifo finishes before the request runs&quot;)</span>
+<span class="nc" id="L457">                        .isTrue();</span>
+<span class="nc" id="L458">                assertThat(mkfifo.exitValue()).isZero();</span>
+            }
+
+            // when
+<span class="nc" id="L462">            server.processPending();</span>
+
+            // then
+<span class="nc" id="L465">            verify(fixture.commands(), never()).run(any(), any());</span>
+<span class="nc" id="L466">            assertThat(fixture.reply(id))</span>
+<span class="nc" id="L467">                    .isEqualTo(CardHelperProtocol.Reply.failed(&quot;setup_card_helper_invalid_request&quot;));</span>
+<span class="nc" id="L468">            assertThat(secret).hasContent(&quot;synthetic-secret-value&quot;);</span>
+<span class="nc" id="L469">            assertThat(fixture.files().response(id))</span>
+<span class="nc" id="L470">                    .content(StandardCharsets.UTF_8)</span>
+<span class="nc" id="L471">                    .doesNotContain(&quot;synthetic-secret-value&quot;);</span>
+        }
+<span class="nc" id="L473">    }</span>
+
+    @Test
+    void gracefulShutdownWithdrawsReadyBeforeAClientCanSubmitAnotherRequest() throws Exception {
+        // given
+<span class="nc" id="L478">        Fixture fixture = fixture();</span>
+<span class="nc" id="L479">        CardHelperServer server = fixture.server();</span>
+
+        // when
+<span class="nc" id="L482">        try (server) {</span>
+<span class="nc" id="L483">            assertThat(fixture.files().ready()).isRegularFile();</span>
+        }
+
+        // then
+<span class="nc" id="L487">        assertThat(fixture.files().ready()).doesNotExist();</span>
+<span class="nc" id="L488">    }</span>
+
+    @Test
+    void closingAnOldServerAgainKeepsItsReplacementsReadyRecord() throws Exception {
+        // given
+<span class="nc" id="L493">        Fixture fixture = fixture();</span>
+<span class="nc" id="L494">        CardHelperServer previous = fixture.server();</span>
+<span class="nc" id="L495">        try (previous) {</span>
+            // Complete the first helper lifetime before its replacement starts.
+<span class="nc bnc" id="L497" title="All 2 branches missed.">        }</span>
+<span class="nc" id="L498">        try (var ignored = fixture.server()) {</span>
+<span class="nc" id="L499">            byte[] replacement = Files.readAllBytes(fixture.files().ready());</span>
+
+            // when
+<span class="nc" id="L502">            try (previous) {</span>
+                // Repeated cleanup must not withdraw the new helper's identity.
+<span class="nc bnc" id="L504" title="All 2 branches missed.">            }</span>
+
+            // then
+<span class="nc" id="L507">            assertThat(fixture.files().ready()).hasBinaryContent(replacement);</span>
+        }
+<span class="nc" id="L509">    }</span>
+
+    @Test
+    void closeKeepsTheHeartbeatStopFailureWhenRemovingReadinessAlsoFails() throws Exception {
+        // given
+<span class="nc" id="L514">        Fixture fixture = fixture();</span>
+<span class="nc" id="L515">        var beating = new CountDownLatch(1);</span>
+<span class="nc" id="L516">        var release = new CountDownLatch(1);</span>
+<span class="nc" id="L517">        Clock clock = mock();</span>
+<span class="nc" id="L518">        when(clock.millis()).thenAnswer(invocation -&gt; {</span>
+<span class="nc bnc" id="L519" title="All 2 branches missed.">            if (&quot;card-helper-heartbeat&quot;.equals(Thread.currentThread().getName())) {</span>
+<span class="nc" id="L520">                beating.countDown();</span>
+                // The beat outlives its interrupt, so shutdown has to wait for it.
+<span class="nc" id="L522">                var _ = Uninterruptibles.awaitUninterruptibly(release, TIMEOUT);</span>
+            }
+<span class="nc" id="L524">            return System.currentTimeMillis();</span>
+        });
+<span class="nc" id="L526">        CardHelperServer server = fixture.server(clock, Duration.ofMillis(1)); // NOPMD - the test closes it below.</span>
+<span class="nc" id="L527">        assertThat(beating.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))</span>
+<span class="nc" id="L528">                .as(&quot;the heartbeat runs before shutdown&quot;)</span>
+<span class="nc" id="L529">                .isTrue();</span>
+<span class="nc" id="L530">        Path ready = fixture.files().ready();</span>
+<span class="nc" id="L531">        Files.delete(ready);</span>
+        // A non-empty directory under the record's name makes its removal fail.
+<span class="nc" id="L533">        Path occupied = Files.createFile(Files.createDirectory(ready).resolve(&quot;occupied&quot;));</span>
+
+        // when
+<span class="nc" id="L536">        Thread.currentThread().interrupt();</span>
+<span class="nc" id="L537">        Throwable thrown = catchThrowable(server::close);</span>
+<span class="nc" id="L538">        boolean interruptRestored = Thread.interrupted();</span>
+<span class="nc" id="L539">        release.countDown();</span>
+
+        // then
+<span class="nc" id="L542">        assertThat(thrown)</span>
+<span class="nc" id="L543">                .isInstanceOf(IOException.class)</span>
+<span class="nc" id="L544">                .hasMessageContaining(&quot;cannot stop card helper heartbeat&quot;)</span>
+<span class="nc" id="L545">                .hasSuppressedException(new DirectoryNotEmptyException(ready.toString()));</span>
+<span class="nc" id="L546">        assertThat(interruptRestored).as(&quot;shutdown keeps the interrupt visible&quot;).isTrue();</span>
+<span class="nc" id="L547">        Files.delete(occupied);</span>
+<span class="nc" id="L548">        Files.delete(ready);</span>
+<span class="nc" id="L549">        try (var restarted = fixture.server()) {</span>
+<span class="nc" id="L550">            assertThat(restarted)</span>
+<span class="nc" id="L551">                    .as(&quot;a failed shutdown still releases the installation&quot;)</span>
+<span class="nc" id="L552">                    .isNotNull();</span>
+        }
+<span class="nc" id="L554">    }</span>
+
+    @Test
+    void onlyOneHelperOwnsAnInstallation() throws Exception {
+        // given
+<span class="nc" id="L559">        Fixture fixture = fixture();</span>
+<span class="nc" id="L560">        try (var ignored = fixture.server()) {</span>
+
+            // when
+<span class="nc" id="L563">            Throwable thrown = catchThrowable(fixture::server);</span>
+
+            // then
+<span class="nc" id="L566">            assertThat(thrown).isInstanceOf(IOException.class).hasMessageContaining(&quot;already owns&quot;);</span>
+        }
+<span class="nc" id="L568">    }</span>
+
+    @Test
+    void shutdownKeepsOwnershipUntilTheActiveCardWriteFinishes() throws Exception {
+        // given
+<span class="nc" id="L573">        Fixture fixture = fixture();</span>
+<span class="nc" id="L574">        BlockedOperation operation = blockCommands(fixture);</span>
+<span class="nc" id="L575">        try (var server = fixture.server();</span>
+<span class="nc" id="L576">                var executor = Executors.newFixedThreadPool(2)) {</span>
+<span class="nc" id="L577">            Files.write(fixture.files().request(UUID.randomUUID()), fixture.submission());</span>
+<span class="nc" id="L578">            var writing = executor.submit(() -&gt; {</span>
+<span class="nc" id="L579">                server.processPending();</span>
+<span class="nc" id="L580">                return null;</span>
+            });
+<span class="nc" id="L582">            operation.awaitStarted(&quot;the helper enters the card operation before shutdown&quot;);</span>
+<span class="nc" id="L583">            var closingThread = new AtomicReference&lt;Thread&gt;();</span>
+<span class="nc" id="L584">            var closing = executor.submit(() -&gt; {</span>
+<span class="nc" id="L585">                closingThread.set(Thread.currentThread());</span>
+<span class="nc" id="L586">                server.close();</span>
+<span class="nc" id="L587">                return null;</span>
+            });
+
+            // when
+            try {
+<span class="nc" id="L592">                BoundedWait.until(</span>
+                        TIMEOUT,
+<span class="nc bnc" id="L594" title="All 2 branches missed.">                        () -&gt; closing.isDone()</span>
+<span class="nc bnc" id="L595" title="All 2 branches missed.">                                || (closingThread.get() != null</span>
+<span class="nc bnc" id="L596" title="All 2 branches missed.">                                        &amp;&amp; closingThread.get().getState() == Thread.State.BLOCKED),</span>
+                        &quot;shutdown reaching the active operation&quot;);
+
+                // then
+<span class="nc" id="L600">                assertThatThrownBy(fixture::server)</span>
+<span class="nc" id="L601">                        .isInstanceOf(IOException.class)</span>
+<span class="nc" id="L602">                        .hasMessageContaining(&quot;already owns&quot;);</span>
+            } finally {
+<span class="nc" id="L604">                operation.finish().countDown();</span>
+            }
+<span class="nc" id="L606">            writing.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);</span>
+<span class="nc" id="L607">            closing.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);</span>
+        }
+<span class="nc" id="L609">        try (var restarted = fixture.server()) {</span>
+<span class="nc" id="L610">            assertThat(restarted).isNotNull();</span>
+        }
+<span class="nc" id="L612">    }</span>
+
+    private Fixture fixture() throws IOException {
+<span class="nc" id="L615">        return new Fixture(</span>
+<span class="nc" id="L616">                Files.createDirectory(temporary.resolve(&quot;config&quot;)),</span>
+<span class="nc" id="L617">                new CardHelperFiles(temporary.resolve(&quot;state/card-helper/installation&quot;)),</span>
+<span class="nc" id="L618">                mock(CardCommandRunner.class));</span>
+    }
+
+<span class="nc" id="L621">    private record Fixture(Path config, CardHelperFiles files, CardCommandRunner commands) {</span>
+        CardHelperServer server() throws IOException {
+<span class="nc" id="L623">            return new CardHelperServer(config, files, commands);</span>
+        }
+
+        CardHelperServer server(Clock clock, Duration heartbeatInterval) throws IOException {
+<span class="nc" id="L627">            return new CardHelperServer(config, files, commands, clock, heartbeatInterval);</span>
+        }
+
+        byte[] submission() throws IOException {
+<span class="nc" id="L631">            return submission(System.currentTimeMillis() + CardHelperProtocol.REQUEST_LIFETIME.toMillis());</span>
+        }
+
+        byte[] submission(long expiresAtEpochMillis) throws IOException {
+<span class="nc" id="L635">            var json = CardHelperProtocol.json();</span>
+<span class="nc" id="L636">            var ready = json.readValue(Files.readAllBytes(files.ready()), CardHelperProtocol.Ready.class);</span>
+<span class="nc" id="L637">            return json.writeValueAsBytes(new CardHelperProtocol.Submission(</span>
+<span class="nc" id="L638">                    ready.generation(),</span>
+                    expiresAtEpochMillis,
+<span class="nc" id="L640">                    new CardHelperProtocol.Request(1, &quot;board-1&quot;, null, true, &quot;list&quot;, Map.of())));</span>
+        }
+
+        CardHelperProtocol.Reply reply(UUID id) throws IOException {
+<span class="nc" id="L644">            return CardHelperProtocol.json()</span>
+<span class="nc" id="L645">                    .readValue(Files.readAllBytes(files.response(id)), CardHelperProtocol.Reply.class);</span>
+        }
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

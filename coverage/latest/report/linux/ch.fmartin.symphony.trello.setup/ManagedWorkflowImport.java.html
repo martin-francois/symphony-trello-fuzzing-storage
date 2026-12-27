@@ -1,0 +1,322 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>ManagedWorkflowImport.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">ManagedWorkflowImport.java</span></div><h1>ManagedWorkflowImport.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import ch.fmartin.symphony.trello.config.EffectiveConfig;
+import ch.fmartin.symphony.trello.telemetry.BoardOperation;
+import ch.fmartin.symphony.trello.time.ApplicationClock;
+import ch.fmartin.symphony.trello.workflow.WorkflowLoader;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.stream.Stream;
+
+/// Publishes a validated snapshot and its connection while card operations hold the same lock.
+/// Startup happens after publication; a failed launch leaves a registered board that can be repaired.
+final class ManagedWorkflowImport {
+    private final WorkflowConfigEditor workflowConfig;
+    private final Map&lt;String, String&gt; environment;
+    private final Function&lt;EffectiveConfig, TrelloBoardSetup.BoardInfo&gt; boardLookup;
+
+    ManagedWorkflowImport(WorkflowConfigEditor workflowConfig, Map&lt;String, String&gt; environment) {
+<span class="nc" id="L30">        this(workflowConfig, environment, ManagedWorkflowImport::lookupBoard);</span>
+<span class="nc" id="L31">    }</span>
+
+    ManagedWorkflowImport(
+            WorkflowConfigEditor workflowConfig,
+            Map&lt;String, String&gt; environment,
+<span class="nc" id="L36">            Function&lt;EffectiveConfig, TrelloBoardSetup.BoardInfo&gt; boardLookup) {</span>
+<span class="nc" id="L37">        this.workflowConfig = workflowConfig;</span>
+<span class="nc" id="L38">        this.environment = Map.copyOf(environment);</span>
+<span class="nc" id="L39">        this.boardLookup = boardLookup;</span>
+<span class="nc" id="L40">    }</span>
+
+    ConnectedBoard connect(
+            LocalWorkerPaths paths, Path source, Optional&lt;Path&gt; explicitEnv, StopReplaced stop, PrintStream out)
+            throws IOException {
+<span class="nc" id="L45">        var repository = new ConnectedBoardRepository(paths.manifestPath());</span>
+<span class="nc" id="L46">        try (var ignored = repository.lock()) {</span>
+<span class="nc" id="L47">            ConnectedBoardManifest manifest = repository.loadForLifecycle();</span>
+<span class="nc" id="L48">            Path original = source.toAbsolutePath().normalize();</span>
+<span class="nc" id="L49">            Optional&lt;ConnectedBoard&gt; selected = manifest.selectWorkflow(original);</span>
+<span class="nc" id="L50">            Optional&lt;ConnectedBoard&gt; alreadyManaged =</span>
+<span class="nc bnc" id="L51" title="All 2 branches missed.">                    selected.filter(board -&gt; managed(board.workflowPath(), paths.configDir())</span>
+<span class="nc bnc" id="L52" title="All 2 branches missed.">                            &amp;&amp; PathsEqual.samePath(board.workflowPath(), original));</span>
+            // Plain branching because the absent branch imports the snapshot with checked IO.
+<span class="nc bnc" id="L54" title="All 2 branches missed.">            if (alreadyManaged.isPresent()) {</span>
+<span class="nc" id="L55">                return alreadyManaged.orElseThrow();</span>
+            }
+<span class="nc" id="L57">            Path env = explicitEnv</span>
+<span class="nc" id="L58">                    .or(() -&gt; selected.map(ConnectedBoard::envPath))</span>
+<span class="nc" id="L59">                    .orElseGet(paths::defaultEnvPath)</span>
+<span class="nc" id="L60">                    .toAbsolutePath()</span>
+<span class="nc" id="L61">                    .normalize();</span>
+<span class="nc" id="L62">            Files.createDirectories(paths.configDir());</span>
+<span class="nc" id="L63">            Path snapshot = Files.createTempFile(paths.configDir(), &quot;.connect-&quot;, &quot;.md&quot;);</span>
+            try {
+<span class="nc" id="L65">                workflowConfig.requireLaunchableWorkflowFile(original);</span>
+<span class="nc" id="L66">                Files.copy(original, snapshot, StandardCopyOption.REPLACE_EXISTING);</span>
+<span class="nc" id="L67">                EffectiveConfig config = workflowConfig.prepareWorkflowSnapshot(</span>
+                        snapshot,
+                        original,
+<span class="nc" id="L70">                        WorkflowEnvironmentResolver.resolver(environment, env),</span>
+<span class="nc" id="L71">                        WorkflowEnvironmentResolver.externalHttpPortOverrideSource(environment, env)</span>
+<span class="nc" id="L72">                                .isEmpty(),</span>
+<span class="nc" id="L73">                        paths.configDir());</span>
+<span class="nc" id="L74">                workflowConfig.validateLaunchDispatch(config);</span>
+<span class="nc" id="L75">                int port = LocalHealthChecker.resolveManagedPort(</span>
+                        workflowConfig, environment, snapshot, TrelloBoardSetup.DEFAULT_SERVER_PORT, env);
+<span class="nc" id="L77">                TrelloBoardSetup.BoardInfo info = boardLookup.apply(config);</span>
+<span class="nc" id="L78">                Optional&lt;ConnectedBoard&gt; target = manifest.selectBoardIdIfPresent(info.boardId());</span>
+<span class="nc bnc" id="L79" title="All 6 branches missed.">                if (selected.isPresent() &amp;&amp; target.isPresent() &amp;&amp; !selected.equals(target)) {</span>
+<span class="nc" id="L80">                    throw new TrelloBoardSetupException(</span>
+                            &quot;setup_connection_conflict&quot;,
+                            &quot;cannot import workflow: disconnect its previous board before retargeting another connected board&quot;);
+                }
+<span class="nc" id="L84">                Optional&lt;ConnectedBoard&gt; previous = target.or(() -&gt; selected);</span>
+<span class="nc" id="L85">                Path destination = previous.map(ConnectedBoard::workflowPath)</span>
+<span class="nc" id="L86">                        .filter(path -&gt; managed(path, paths.configDir()))</span>
+<span class="nc" id="L87">                        .orElseGet(() -&gt; newDestination(original, paths.configDir(), info.boardName(), manifest));</span>
+<span class="nc" id="L88">                var connected = new ConnectedBoard(</span>
+<span class="nc" id="L89">                        info.boardId(),</span>
+<span class="nc" id="L90">                        info.boardKey(),</span>
+<span class="nc" id="L91">                        info.boardName(),</span>
+<span class="nc" id="L92">                        info.boardUrl(),</span>
+                        destination,
+                        env,
+<span class="nc" id="L95">                        config.workspace().root(),</span>
+                        port,
+<span class="nc" id="L97">                        GeneratedWorkflowBodyInputs.fromMetadata(</span>
+<span class="nc" id="L98">                                        new WorkflowLoader().load(snapshot).config(), Optional.empty())</span>
+<span class="nc" id="L99">                                .map(GeneratedWorkflowBodyInputs::githubEnabled)</span>
+<span class="nc" id="L100">                                .orElse(false),</span>
+<span class="nc" id="L101">                        config.codex().additionalWritableRoots(),</span>
+<span class="nc" id="L102">                        config.codex().bypassesSandbox(),</span>
+<span class="nc bnc" id="L103" title="All 2 branches missed.">                        PathsEqual.samePath(destination, original) ? null : original);</span>
+<span class="nc" id="L104">                List&lt;ConnectedBoard&gt; replacedBoards = new ArrayList&lt;&gt;(manifest.boardsReplacedBy(connected));</span>
+<span class="nc" id="L105">                selected.filter(Predicate.not(replacedBoards::contains)).ifPresent(replacedBoards::add);</span>
+<span class="nc bnc" id="L106" title="All 2 branches missed.">                if (replacedBoards.stream().noneMatch(board -&gt; PathsEqual.samePath(board.workflowPath(), original))</span>
+<span class="nc bnc" id="L107" title="All 2 branches missed.">                        &amp;&amp; Files.exists(new ManagedProcessStore(paths.stateHome())</span>
+<span class="nc" id="L108">                                .files(original)</span>
+<span class="nc" id="L109">                                .pidFile())) {</span>
+<span class="nc" id="L110">                    stop.run(connected.withWorkflowPath(original));</span>
+                }
+<span class="nc bnc" id="L112" title="All 2 branches missed.">                for (ConnectedBoard replaced : replacedBoards) {</span>
+<span class="nc" id="L113">                    stop.run(replaced);</span>
+<span class="nc" id="L114">                }</span>
+<span class="nc" id="L115">                new ManagedProcessStore(paths.stateHome()).rotateLogsForReplacedBoards(connected, replacedBoards);</span>
+<span class="nc" id="L116">                carryOverUpdateRestart(paths, replacedBoards, original, destination, out);</span>
+<span class="nc" id="L117">                ConnectedBoardManifest remaining = selected.map(board -&gt; manifest.withoutBoard(board.boardId()))</span>
+<span class="nc" id="L118">                        .orElse(manifest);</span>
+                Optional&lt;Path&gt; replacedWorkflow =
+<span class="nc bnc" id="L120" title="All 2 branches missed.">                        selected.isPresent() ? Optional.empty() : keepReplacedWorkflow(original, snapshot, destination);</span>
+                try {
+<span class="nc" id="L122">                    publish(</span>
+                            repository,
+<span class="nc" id="L124">                            remaining.withBoard(connected),</span>
+                            snapshot,
+                            destination,
+                            original,
+<span class="nc" id="L128">                            paths.manifestPath());</span>
+<span class="nc" id="L129">                } catch (IOException | RuntimeException failure) {</span>
+<span class="nc" id="L130">                    replacedWorkflow.ifPresent(kept -&gt; deleteCopyOfRestoredWorkflow(kept, destination, out));</span>
+<span class="nc" id="L131">                    throw failure;</span>
+<span class="nc" id="L132">                }</span>
+<span class="nc" id="L133">                replacedWorkflow.ifPresent(</span>
+<span class="nc" id="L134">                        kept -&gt; out.println(&quot;Replaced the workflow of &quot; + DisplayNames.quotedName(info.boardName())</span>
+                                + &quot; with &quot; + original + &quot;. The previous workflow is kept in &quot; + kept));
+<span class="nc bnc" id="L136" title="All 2 branches missed.">                if (connected.sourceWorkflowPath() != null</span>
+<span class="nc" id="L137">                        &amp;&amp; manifest.selectWorkflow(original)</span>
+<span class="nc" id="L138">                                .map(ConnectedBoard::sourceWorkflowPath)</span>
+<span class="nc bnc" id="L139" title="All 2 branches missed.">                                .isEmpty()) {</span>
+<span class="nc" id="L140">                    out.println(&quot;Copied the workflow for &quot; + DisplayNames.quotedName(info.boardName()) + &quot; to &quot;</span>
+                            + destination + &quot;. Symphony runs this copy.&quot;);
+<span class="nc" id="L142">                    out.println(&quot;After you edit &quot; + original + &quot;, apply the change with:&quot;);</span>
+<span class="nc" id="L143">                    out.println(&quot;  &quot; + startCommand(paths, original));</span>
+                }
+<span class="nc" id="L145">                manifest.register(connected)</span>
+<span class="nc" id="L146">                        .count(</span>
+<span class="nc" id="L147">                                TelemetryInstallations.service(paths, paths.manifestPath(), env, environment),</span>
+                                BoardOperation.IMPORT);
+<span class="nc" id="L149">                return connected;</span>
+            } finally {
+<span class="nc" id="L151">                AtomicFiles.deleteQuietly(snapshot);</span>
+            }
+<span class="nc bnc" id="L153" title="All 2 branches missed.">        }</span>
+    }
+
+    private static String startCommand(LocalWorkerPaths paths, Path workflow) {
+<span class="nc" id="L157">        String shell = SetupSystemProperties.get(ShellCommandRenderer.SHELL_PROPERTY);</span>
+<span class="nc" id="L158">        return ShellCommandRenderer.executable(ShellCommandRenderer.installedCliCommand(), shell) + &quot; start&quot;</span>
+<span class="nc" id="L159">                + ShellCommandRenderer.configAndStateArguments(paths.configDir(), Optional.of(paths.stateHome()), shell)</span>
+<span class="nc" id="L160">                + &quot; --workflow &quot; + ShellCommandRenderer.argument(workflow.toString(), shell);</span>
+    }
+
+    /// An update that stopped this board still owes it a restart, and after the publication the
+    /// installers know the board only by its managed copy. The start continues when the record cannot be
+    /// updated, but says so at once, because a launch that then fails reports only its own error.
+    private static void carryOverUpdateRestart(
+            LocalWorkerPaths paths,
+            List&lt;ConnectedBoard&gt; replacedBoards,
+            Path source,
+            Path destination,
+            PrintStream out) {
+<span class="nc" id="L172">        List&lt;Path&gt; replaced = Stream.concat(</span>
+<span class="nc" id="L173">                        replacedBoards.stream().map(ConnectedBoard::workflowPath), Stream.of(source))</span>
+<span class="nc" id="L174">                .toList();</span>
+        try {
+<span class="nc" id="L176">            new UpdateRestartRecord(paths.configDir()).carryOver(replaced, destination);</span>
+<span class="nc" id="L177">        } catch (IOException e) {</span>
+<span class="nc" id="L178">            out.println(SetupFailureCauses.withCause(</span>
+                    &quot;cannot update &quot; + UpdateRestartRecord.FILE_NAME
+                            + &quot;: if this start fails, start the worker again yourself, because the next installer update may leave it stopped&quot;,
+                    e));
+<span class="nc" id="L182">        }</span>
+<span class="nc" id="L183">    }</span>
+
+    /// The workflow of a board can hold edits that exist nowhere else, so another file never replaces it
+    /// without a copy. A new import of the same source needs none, because the source is the original.
+    private static Optional&lt;Path&gt; keepReplacedWorkflow(Path source, Path snapshot, Path destination)
+            throws IOException {
+<span class="nc bnc" id="L189" title="All 2 branches missed.">        if (PathsEqual.samePath(source, destination)</span>
+<span class="nc bnc" id="L190" title="All 2 branches missed.">                || !Files.isRegularFile(destination)</span>
+<span class="nc bnc" id="L191" title="All 2 branches missed.">                || Files.mismatch(snapshot, destination) &lt; 0) {</span>
+<span class="nc" id="L192">            return Optional.empty();</span>
+        }
+<span class="nc" id="L194">        return Optional.of(new WorkflowBodyWriter(ApplicationClock.systemUtc()).createBackup(destination));</span>
+    }
+
+    private static void deleteCopyOfRestoredWorkflow(Path kept, Path destination, PrintStream out) {
+        boolean restored;
+        try {
+<span class="nc bnc" id="L200" title="All 2 branches missed.">            restored = Files.mismatch(kept, destination) &lt; 0;</span>
+<span class="nc" id="L201">        } catch (IOException ignored) {</span>
+<span class="nc" id="L202">            restored = false;</span>
+<span class="nc" id="L203">        }</span>
+<span class="nc bnc" id="L204" title="All 2 branches missed.">        if (restored) {</span>
+<span class="nc" id="L205">            AtomicFiles.deleteQuietly(kept);</span>
+        } else {
+<span class="nc" id="L207">            out.println(&quot;The previous workflow could not be restored. It is kept in &quot; + kept);</span>
+        }
+<span class="nc" id="L209">    }</span>
+
+    private static void publish(
+            ConnectedBoardRepository repository,
+            ConnectedBoardManifest manifest,
+            Path snapshot,
+            Path destination,
+            Path source,
+            Path manifestPath)
+            throws IOException {
+<span class="nc" id="L219">        var provenance = GeneratedWorkflowStore.besideManifest(manifestPath);</span>
+<span class="nc" id="L220">        Optional&lt;byte[]&gt; copiedRecord = provenance.copyRecord(source, destination);</span>
+<span class="nc" id="L221">        List&lt;Publication&gt; publications = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L222">        int published = 0;</span>
+<span class="nc" id="L223">        boolean retainBackups = false;</span>
+        try {
+<span class="nc" id="L225">            publications.add(new Publication(destination, snapshot, backup(destination)));</span>
+            // Plain branching because the present branch writes the record snapshot with checked IO.
+<span class="nc bnc" id="L227" title="All 2 branches missed.">            if (copiedRecord.isPresent()) {</span>
+<span class="nc" id="L228">                Path recordSnapshot = AtomicFiles.siblingTemporaryFile(provenance.storePath());</span>
+                try {
+<span class="nc" id="L230">                    Files.write(recordSnapshot, copiedRecord.orElseThrow());</span>
+<span class="nc" id="L231">                    publications.add(</span>
+<span class="nc" id="L232">                            new Publication(provenance.storePath(), recordSnapshot, backup(provenance.storePath())));</span>
+<span class="nc" id="L233">                } catch (IOException | RuntimeException failure) {</span>
+<span class="nc" id="L234">                    AtomicFiles.deleteQuietly(recordSnapshot);</span>
+<span class="nc" id="L235">                    throw failure;</span>
+<span class="nc" id="L236">                }</span>
+            }
+<span class="nc bnc" id="L238" title="All 2 branches missed.">            for (Publication publication : publications) {</span>
+<span class="nc" id="L239">                AtomicFiles.replace(publication.snapshot(), publication.destination());</span>
+<span class="nc" id="L240">                published++;</span>
+<span class="nc" id="L241">            }</span>
+<span class="nc" id="L242">            repository.save(manifest);</span>
+<span class="nc" id="L243">        } catch (IOException | RuntimeException failure) {</span>
+<span class="nc bnc" id="L244" title="All 2 branches missed.">            for (int index = published - 1; index &gt;= 0; index--) {</span>
+<span class="nc" id="L245">                Publication publication = publications.get(index);</span>
+                try {
+<span class="nc" id="L247">                    restore(publication.destination(), publication.backup());</span>
+<span class="nc" id="L248">                } catch (IOException restoration) {</span>
+<span class="nc" id="L249">                    retainBackups = true;</span>
+<span class="nc" id="L250">                    failure.addSuppressed(restoration);</span>
+<span class="nc" id="L251">                }</span>
+            }
+<span class="nc" id="L253">            throw failure;</span>
+        } finally {
+<span class="nc bnc" id="L255" title="All 2 branches missed.">            for (Publication publication : publications) {</span>
+<span class="nc" id="L256">                AtomicFiles.deleteQuietly(publication.snapshot());</span>
+<span class="nc bnc" id="L257" title="All 2 branches missed.">                if (!retainBackups) {</span>
+<span class="nc" id="L258">                    publication.backup().ifPresent(AtomicFiles::deleteQuietly);</span>
+                }
+<span class="nc" id="L260">            }</span>
+        }
+<span class="nc" id="L262">    }</span>
+
+<span class="nc" id="L264">    private record Publication(Path destination, Path snapshot, Optional&lt;Path&gt; backup) {}</span>
+
+    private static Optional&lt;Path&gt; backup(Path destination) throws IOException {
+<span class="nc bnc" id="L267" title="All 2 branches missed.">        if (!Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) {</span>
+<span class="nc" id="L268">            return Optional.empty();</span>
+        }
+<span class="nc" id="L270">        Path backup = AtomicFiles.siblingTemporaryFile(destination);</span>
+        try {
+<span class="nc" id="L272">            Files.copy(destination, backup, LinkOption.NOFOLLOW_LINKS, StandardCopyOption.REPLACE_EXISTING);</span>
+<span class="nc" id="L273">            return Optional.of(backup);</span>
+<span class="nc" id="L274">        } catch (IOException | RuntimeException failure) {</span>
+<span class="nc" id="L275">            AtomicFiles.deleteQuietly(backup);</span>
+<span class="nc" id="L276">            throw failure;</span>
+        }
+    }
+
+    private static void restore(Path destination, Optional&lt;Path&gt; backup) throws IOException {
+        // Plain branching because both branches replace or delete the destination with checked IO.
+<span class="nc bnc" id="L282" title="All 2 branches missed.">        if (backup.isPresent()) {</span>
+<span class="nc" id="L283">            AtomicFiles.replace(backup.orElseThrow(), destination);</span>
+        } else {
+<span class="nc" id="L285">            Files.deleteIfExists(destination);</span>
+        }
+<span class="nc" id="L287">    }</span>
+
+    /// Compares directories and not the workflow file, because a link in the config directory is
+    /// managed there while the file it leads to is not.
+    static boolean managed(Path workflow, Path configDir) {
+<span class="nc" id="L292">        Path directory = workflow.toAbsolutePath().normalize().getParent();</span>
+<span class="nc bnc" id="L293" title="All 4 branches missed.">        return directory != null &amp;&amp; PathsEqual.samePath(configDir, directory);</span>
+    }
+
+    /// A file already in the config directory, such as a disconnected snapshot, registers in place
+    /// instead of gaining a numbered copy.
+    private static Path newDestination(
+            Path original, Path configDir, String boardName, ConnectedBoardManifest manifest) {
+<span class="nc bnc" id="L300" title="All 2 branches missed.">        return managed(original, configDir)</span>
+<span class="nc" id="L301">                ? original</span>
+<span class="nc" id="L302">                : manifest.freeWorkflowPath(configDir, boardName, &quot;board&quot;)</span>
+<span class="nc" id="L303">                        .toAbsolutePath()</span>
+<span class="nc" id="L304">                        .normalize();</span>
+    }
+
+    private static TrelloBoardSetup.BoardInfo lookupBoard(EffectiveConfig config) {
+<span class="nc" id="L308">        var credentials = new TrelloBoardSetup.TrelloCredentials(</span>
+<span class="nc" id="L309">                config.tracker().apiKey(), config.tracker().apiToken());</span>
+<span class="nc" id="L310">        return new TrelloBoardSetup(ConnectedBoardRepository.jsonMapper())</span>
+<span class="nc" id="L311">                .getBoardInfo(new TrelloBoardSetup.BoardInfoRequest(</span>
+<span class="nc" id="L312">                        URI.create(config.tracker().endpoint()),</span>
+                        credentials,
+<span class="nc" id="L314">                        config.tracker().boardId()));</span>
+    }
+
+    @FunctionalInterface
+    interface StopReplaced {
+        void run(ConnectedBoard board) throws IOException;
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

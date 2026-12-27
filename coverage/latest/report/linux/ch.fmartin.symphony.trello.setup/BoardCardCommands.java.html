@@ -28,14 +28,12 @@ import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.PropertyNamingStrategies;
 import tools.jackson.databind.json.JsonMapper;
 
-/// Runs the `symphony-trello card` commands against one connected board. The commands resolve the
-/// board and its Trello credentials like `start` does, so an agent that runs them never handles
-/// the key or token, and they write through [TrelloCardWrites], so the workflow's `trello_tools`
-/// policy refuses the same writes it refuses for the worker.
+/// Trusted execution behind the card helper. It resolves a connected board and applies the
+/// workflow's write policy through [TrelloCardWrites]. Restricted clients use [CardHelperClient].
 @NullMarked
-final class BoardCardCommands {
-<span class="nc" id="L37">    private static final Set&lt;String&gt; CREDENTIAL_FAILURE_CODES =</span>
-<span class="nc" id="L38">            Set.of(&quot;trello_auth_failed&quot;, &quot;trello_permission_denied&quot;);</span>
+final class BoardCardCommands implements CardCommandRunner {
+<span class="nc" id="L35">    private static final Set&lt;String&gt; CREDENTIAL_FAILURE_CODES =</span>
+<span class="nc" id="L36">            Set.of(&quot;trello_auth_failed&quot;, &quot;trello_permission_denied&quot;);</span>
 
     private final LocalWorkerManager workerManager;
     private final Map&lt;String, String&gt; environment;
@@ -43,283 +41,290 @@ final class BoardCardCommands {
     private final TrelloCardWrites writes;
     private final ObjectMapper json;
 
-<span class="nc" id="L46">    BoardCardCommands(LocalWorkerManager workerManager, Map&lt;String, String&gt; environment) {</span>
-<span class="nc" id="L47">        this.workerManager = workerManager;</span>
-<span class="nc" id="L48">        this.environment = Map.copyOf(environment);</span>
-<span class="nc" id="L49">        this.trello = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L50">        this.writes = new TrelloCardWrites(trello);</span>
-<span class="nc" id="L51">        this.json = JsonMapper.builder()</span>
-<span class="nc" id="L52">                .propertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE)</span>
-<span class="nc" id="L53">                .build();</span>
-<span class="nc" id="L54">    }</span>
+<span class="nc" id="L44">    BoardCardCommands(LocalWorkerManager workerManager, Map&lt;String, String&gt; environment) {</span>
+<span class="nc" id="L45">        this.workerManager = workerManager;</span>
+<span class="nc" id="L46">        this.environment = Map.copyOf(environment);</span>
+<span class="nc" id="L47">        this.trello = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L48">        this.writes = new TrelloCardWrites(trello);</span>
+<span class="nc" id="L49">        this.json = JsonMapper.builder()</span>
+<span class="nc" id="L50">                .propertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE)</span>
+<span class="nc" id="L51">                .build();</span>
+<span class="nc" id="L52">    }</span>
 
-    int run(CardCommandRequest request, PrintStream out) throws IOException {
-<span class="nc" id="L57">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
-<span class="nc" id="L58">                Optional.empty(), request.configDir(), Optional.empty(), Optional.empty(), environment);</span>
-<span class="nc" id="L59">        CardCommandTarget target = workerManager.cardCommandTarget(</span>
-<span class="nc" id="L60">                paths, request.board(), request.workflow(), request.operation().commandName());</span>
+    @Override
+    public int run(CardCommandRequest request, PrintStream out) throws IOException {
+<span class="nc" id="L56">        LocalWorkerPaths paths = LocalWorkerPaths.from(</span>
+<span class="nc" id="L57">                Optional.empty(), request.configDir(), Optional.empty(), Optional.empty(), environment);</span>
+<span class="nc" id="L58">        try (var ignored = new ConnectedBoardRepository(paths.manifestPath()).lock()) {</span>
+<span class="nc" id="L59">            return runConnected(request, paths, out);</span>
+        }
+    }
+
+    private int runConnected(CardCommandRequest request, LocalWorkerPaths paths, PrintStream out) throws IOException {
+<span class="nc" id="L64">        CardCommandTarget target = workerManager.cardCommandTarget(</span>
+<span class="nc" id="L65">                paths, request.board(), request.workflow(), request.operation().commandName());</span>
         Result result;
         try {
-<span class="nc" id="L63">            result = execute(request.operation(), session(paths, target));</span>
-<span class="nc" id="L64">        } catch (TrelloException e) {</span>
-<span class="nc" id="L65">            throw failure(target, e);</span>
-<span class="nc" id="L66">        }</span>
-<span class="nc bnc" id="L67" title="All 2 branches missed.">        out.println(request.json() ? json.writeValueAsString(result) : CardCommandText.render(result));</span>
-<span class="nc" id="L68">        return 0;</span>
+<span class="nc" id="L68">            result = execute(request.operation(), session(paths, target));</span>
+<span class="nc" id="L69">        } catch (TrelloException e) {</span>
+<span class="nc" id="L70">            throw failure(target, e);</span>
+<span class="nc" id="L71">        }</span>
+<span class="nc bnc" id="L72" title="All 2 branches missed.">        out.println(request.json() ? json.writeValueAsString(result) : CardCommandText.render(result));</span>
+<span class="nc" id="L73">        return 0;</span>
     }
 
     private Session session(LocalWorkerPaths paths, CardCommandTarget target) {
-<span class="nc" id="L72">        EffectiveConfig config = target.config().withResolvedBoardId(trello.resolveBoardId(target.config()));</span>
-<span class="nc" id="L73">        ConnectedBoard board = target.board();</span>
-<span class="nc" id="L74">        return new Session(</span>
+<span class="nc" id="L77">        EffectiveConfig config = target.config().withResolvedBoardId(trello.resolveBoardId(target.config()));</span>
+<span class="nc" id="L78">        ConnectedBoard board = target.board();</span>
+<span class="nc" id="L79">        return new Session(</span>
                 config,
                 new BoardView(
-<span class="nc" id="L77">                        board.boardName(),</span>
-<span class="nc" id="L78">                        config.tracker().resolvedBoardId(),</span>
-<span class="nc" id="L79">                        board.boardUrl(),</span>
-<span class="nc" id="L80">                        board.workflowPath().toString()),</span>
-<span class="nc" id="L81">                trello.fetchBoardLists(config),</span>
-<span class="nc" id="L82">                listRoles(paths, board, config));</span>
+<span class="nc" id="L82">                        board.boardName(),</span>
+<span class="nc" id="L83">                        config.tracker().resolvedBoardId(),</span>
+<span class="nc" id="L84">                        board.boardUrl(),</span>
+<span class="nc" id="L85">                        board.workflowPath().toString()),</span>
+<span class="nc" id="L86">                trello.fetchBoardLists(config),</span>
+<span class="nc" id="L87">                listRoles(paths, board, config));</span>
     }
 
     private Result execute(CardCommandRequest.Operation operation, Session session) {
-<span class="nc bnc" id="L86" title="All 6 branches missed.">        return switch (operation) {</span>
-<span class="nc" id="L87">            case CardCommandRequest.ListCards list -&gt; listCards(session, list.listOrRole());</span>
-<span class="nc" id="L88">            case CardCommandRequest.ShowCard show -&gt; showCard(session, show.card());</span>
-<span class="nc" id="L89">            case CardCommandRequest.CreateCard create -&gt; createCard(session, create);</span>
-<span class="nc" id="L90">            case CardCommandRequest.MoveCard move -&gt; moveCard(session, move);</span>
-<span class="nc" id="L91">            case CardCommandRequest.CommentOnCard comment -&gt; commentOnCard(session, comment);</span>
-<span class="nc" id="L92">            case CardCommandRequest.ArchiveCard archive -&gt; archiveCard(session, archive);</span>
+<span class="nc bnc" id="L91" title="All 6 branches missed.">        return switch (operation) {</span>
+<span class="nc" id="L92">            case CardCommandRequest.ListCards list -&gt; listCards(session, list.listOrRole());</span>
+<span class="nc" id="L93">            case CardCommandRequest.ShowCard show -&gt; showCard(session, show.card());</span>
+<span class="nc" id="L94">            case CardCommandRequest.CreateCard create -&gt; createCard(session, create);</span>
+<span class="nc" id="L95">            case CardCommandRequest.MoveCard move -&gt; moveCard(session, move);</span>
+<span class="nc" id="L96">            case CardCommandRequest.CommentOnCard comment -&gt; commentOnCard(session, comment);</span>
+<span class="nc" id="L97">            case CardCommandRequest.ArchiveCard archive -&gt; archiveCard(session, archive);</span>
         };
     }
 
     private Result listCards(Session session, Optional&lt;String&gt; listOrRole) {
-<span class="nc" id="L97">        List&lt;TrelloClient.BoardList&gt; lists =</span>
-<span class="nc" id="L98">                listOrRole.map(selector -&gt; listsMatching(session, selector)).orElseGet(session::openLists);</span>
-<span class="nc" id="L99">        List&lt;TrelloClient.BoardCard&gt; cards = trello.fetchOpenBoardCards(session.config());</span>
-<span class="nc" id="L100">        List&lt;ListWithCards&gt; listed = new ArrayList&lt;&gt;();</span>
-<span class="nc bnc" id="L101" title="All 2 branches missed.">        for (TrelloClient.BoardList list : lists) {</span>
-<span class="nc" id="L102">            List&lt;CardSummary&gt; inList = new ArrayList&lt;&gt;();</span>
-<span class="nc bnc" id="L103" title="All 2 branches missed.">            for (TrelloClient.BoardCard card : cards) {</span>
-<span class="nc bnc" id="L104" title="All 2 branches missed.">                if (list.id().equals(card.listId())) {</span>
-<span class="nc" id="L105">                    inList.add(summary(card.id(), card.shortLink(), card.name()));</span>
+<span class="nc" id="L102">        List&lt;TrelloClient.BoardList&gt; lists =</span>
+<span class="nc" id="L103">                listOrRole.map(selector -&gt; listsMatching(session, selector)).orElseGet(session::openLists);</span>
+<span class="nc" id="L104">        List&lt;TrelloClient.BoardCard&gt; cards = trello.fetchOpenBoardCards(session.config());</span>
+<span class="nc" id="L105">        List&lt;ListWithCards&gt; listed = new ArrayList&lt;&gt;();</span>
+<span class="nc bnc" id="L106" title="All 2 branches missed.">        for (TrelloClient.BoardList list : lists) {</span>
+<span class="nc" id="L107">            List&lt;CardSummary&gt; inList = new ArrayList&lt;&gt;();</span>
+<span class="nc bnc" id="L108" title="All 2 branches missed.">            for (TrelloClient.BoardCard card : cards) {</span>
+<span class="nc bnc" id="L109" title="All 2 branches missed.">                if (list.id().equals(card.listId())) {</span>
+<span class="nc" id="L110">                    inList.add(summary(card.id(), card.shortLink(), card.name()));</span>
                 }
-<span class="nc" id="L107">            }</span>
-<span class="nc" id="L108">            listed.add(new ListWithCards(listView(session, list), inList));</span>
-<span class="nc" id="L109">        }</span>
-<span class="nc" id="L110">        return new Listed(ReadStatus.OK, session.board(), listed);</span>
+<span class="nc" id="L112">            }</span>
+<span class="nc" id="L113">            listed.add(new ListWithCards(listView(session, list), inList));</span>
+<span class="nc" id="L114">        }</span>
+<span class="nc" id="L115">        return new Listed(ReadStatus.OK, session.board(), listed);</span>
     }
 
     private Result showCard(Session session, String selector) {
-<span class="nc" id="L114">        Card card = card(session, selector);</span>
-<span class="nc" id="L115">        return new Shown(ReadStatus.OK, session.board(), CardDetails.of(card, cardList(session, card)));</span>
+<span class="nc" id="L119">        Card card = card(session, selector);</span>
+<span class="nc" id="L120">        return new Shown(ReadStatus.OK, session.board(), CardDetails.of(card, cardList(session, card)));</span>
     }
 
     private Result createCard(Session session, CardCommandRequest.CreateCard create) {
-<span class="nc" id="L119">        TrelloClient.BoardList list = destination(session, create.listOrRole());</span>
-<span class="nc" id="L120">        TrelloClient.CreatedCard created =</span>
-<span class="nc" id="L121">                writes.createCard(session.config(), list, create.title(), create.description());</span>
-<span class="nc" id="L122">        return new Changed(</span>
+<span class="nc" id="L124">        TrelloClient.BoardList list = destination(session, create.listOrRole());</span>
+<span class="nc" id="L125">        TrelloClient.CreatedCard created =</span>
+<span class="nc" id="L126">                writes.createCard(session.config(), list, create.title(), create.description());</span>
+<span class="nc" id="L127">        return new Changed(</span>
                 Change.CARD_CREATED,
-<span class="nc" id="L124">                session.board(),</span>
-<span class="nc" id="L125">                summary(created.id(), created.shortLink(), create.title().strip()),</span>
-<span class="nc" id="L126">                listView(session, list));</span>
+<span class="nc" id="L129">                session.board(),</span>
+<span class="nc" id="L130">                summary(created.id(), created.shortLink(), create.title().strip()),</span>
+<span class="nc" id="L131">                listView(session, list));</span>
     }
 
     private Result moveCard(Session session, CardCommandRequest.MoveCard move) {
-<span class="nc" id="L130">        Card card = changeableCard(session, move.card());</span>
-<span class="nc" id="L131">        TrelloClient.BoardList list = destination(session, move.listOrRole());</span>
-<span class="nc" id="L132">        writes.moveCard(session.config(), card.id(), list);</span>
-<span class="nc" id="L133">        return new Changed(Change.CARD_MOVED, session.board(), summary(card), listView(session, list));</span>
+<span class="nc" id="L135">        Card card = changeableCard(session, move.card());</span>
+<span class="nc" id="L136">        TrelloClient.BoardList list = destination(session, move.listOrRole());</span>
+<span class="nc" id="L137">        writes.moveCard(session.config(), card.id(), list);</span>
+<span class="nc" id="L138">        return new Changed(Change.CARD_MOVED, session.board(), summary(card), listView(session, list));</span>
     }
 
     private Result commentOnCard(Session session, CardCommandRequest.CommentOnCard comment) {
-<span class="nc" id="L137">        Card card = changeableCard(session, comment.card());</span>
-<span class="nc" id="L138">        writes.addComment(session.config(), card.id(), comment.text());</span>
-<span class="nc" id="L139">        return new Changed(Change.COMMENT_ADDED, session.board(), summary(card), null);</span>
+<span class="nc" id="L142">        Card card = changeableCard(session, comment.card());</span>
+<span class="nc" id="L143">        writes.addComment(session.config(), card.id(), comment.text());</span>
+<span class="nc" id="L144">        return new Changed(Change.COMMENT_ADDED, session.board(), summary(card), null);</span>
     }
 
     private Result archiveCard(Session session, CardCommandRequest.ArchiveCard archive) {
-<span class="nc" id="L143">        Card card = changeableCard(session, archive.card());</span>
-<span class="nc bnc" id="L144" title="All 2 branches missed.">        if (!card.title().equals(archive.confirmTitle())) {</span>
-<span class="nc" id="L145">            throw new TrelloBoardSetupException(</span>
+<span class="nc" id="L148">        Card card = changeableCard(session, archive.card());</span>
+<span class="nc bnc" id="L149" title="All 2 branches missed.">        if (!card.title().equals(archive.confirmTitle())) {</span>
+<span class="nc" id="L150">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_card_archive_title_mismatch&quot;,
-<span class="nc" id="L147">                    &quot;--confirm-title does not match the card title &quot; + DisplayNames.quotedName(card.title())</span>
+<span class="nc" id="L152">                    &quot;--confirm-title does not match the card title &quot; + DisplayNames.quotedName(card.title())</span>
                             + &quot;. Show the person you work for this title and ask again before archiving.&quot;);
         }
-<span class="nc" id="L150">        writes.archiveCard(session.config(), card.id());</span>
-<span class="nc" id="L151">        return new Changed(Change.CARD_ARCHIVED, session.board(), summary(card), null);</span>
+<span class="nc" id="L155">        writes.archiveCard(session.config(), card.id());</span>
+<span class="nc" id="L156">        return new Changed(Change.CARD_ARCHIVED, session.board(), summary(card), null);</span>
     }
 
     private Card changeableCard(Session session, String selector) {
-<span class="nc" id="L155">        Card card = card(session, selector);</span>
-<span class="nc bnc" id="L156" title="All 2 branches missed.">        if (card.closed()) {</span>
-<span class="nc" id="L157">            throw new TrelloBoardSetupException(</span>
+<span class="nc" id="L160">        Card card = card(session, selector);</span>
+<span class="nc bnc" id="L161" title="All 2 branches missed.">        if (card.closed()) {</span>
+<span class="nc" id="L162">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_card_archived&quot;, &quot;The card is archived. Restore it in Trello before changing it.&quot;);
         }
-<span class="nc" id="L160">        return card;</span>
+<span class="nc" id="L165">        return card;</span>
     }
 
     private Card card(Session session, String selector) {
-<span class="nc" id="L164">        String lookupId = TrelloCardSelectors.lookupId(selector)</span>
-<span class="nc" id="L165">                .orElseThrow(() -&gt; new TrelloBoardSetupException(</span>
+<span class="nc" id="L169">        String lookupId = TrelloCardSelectors.lookupId(selector)</span>
+<span class="nc" id="L170">                .orElseThrow(() -&gt; new TrelloBoardSetupException(</span>
                         &quot;setup_card_invalid_reference&quot;,
                         &quot;CARD must be a Trello card id, a short link, or a https://trello.com/c/ URL.&quot;));
-<span class="nc bnc" id="L168" title="All 3 branches missed.">        return switch (trello.fetchCardDetails(session.config(), lookupId)) {</span>
-<span class="nc" id="L169">            case CardLookupResult.Found found -&gt; onSelectedBoard(session, found.card());</span>
+<span class="nc bnc" id="L173" title="All 3 branches missed.">        return switch (trello.fetchCardDetails(session.config(), lookupId)) {</span>
+<span class="nc" id="L174">            case CardLookupResult.Found found -&gt; onSelectedBoard(session, found.card());</span>
             case CardLookupResult.Missing _ -&gt;
-<span class="nc" id="L171">                throw new TrelloBoardSetupException(</span>
-<span class="nc" id="L172">                        &quot;setup_card_not_found&quot;, &quot;No Trello card matches &quot; + DisplayNames.quotedName(selector) + &quot;.&quot;);</span>
-<span class="nc" id="L173">            case CardLookupResult.Failed failed -&gt; throw new TrelloException(failed.code(), failed.message());</span>
+<span class="nc" id="L176">                throw new TrelloBoardSetupException(</span>
+<span class="nc" id="L177">                        &quot;setup_card_not_found&quot;, &quot;No Trello card matches &quot; + DisplayNames.quotedName(selector) + &quot;.&quot;);</span>
+<span class="nc" id="L178">            case CardLookupResult.Failed failed -&gt; throw new TrelloException(failed.code(), failed.message());</span>
         };
     }
 
     private static Card onSelectedBoard(Session session, Card card) {
-<span class="nc bnc" id="L178" title="All 2 branches missed.">        if (!session.board().id().equals(card.boardId())) {</span>
-<span class="nc" id="L179">            throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L183" title="All 2 branches missed.">        if (!session.board().id().equals(card.boardId())) {</span>
+<span class="nc" id="L184">            throw new TrelloBoardSetupException(</span>
                     &quot;setup_card_not_on_board&quot;,
                     &quot;The card belongs to another Trello board. Card commands only work on cards of the selected board &quot;
-<span class="nc" id="L182">                            + DisplayNames.quotedName(session.board().name()) + &quot;.&quot;);</span>
+<span class="nc" id="L187">                            + DisplayNames.quotedName(session.board().name()) + &quot;.&quot;);</span>
         }
-<span class="nc" id="L184">        return card;</span>
+<span class="nc" id="L189">        return card;</span>
     }
 
     private static TrelloClient.BoardList destination(Session session, String listOrRole) {
-<span class="nc bnc" id="L188" title="All 3 branches missed.">        return switch (session.roles().resolve(session.openLists(), listOrRole)) {</span>
-<span class="nc" id="L189">            case TrelloListRoles.Destination.Found found -&gt; found.list();</span>
-<span class="nc" id="L190">            case TrelloListRoles.Destination.RoleWithSeveralLists several -&gt;</span>
-<span class="nc" id="L191">                throw new TrelloBoardSetupException(</span>
+<span class="nc bnc" id="L193" title="All 3 branches missed.">        return switch (session.roles().resolve(session.openLists(), listOrRole)) {</span>
+<span class="nc" id="L194">            case TrelloListRoles.Destination.Found found -&gt; found.list();</span>
+<span class="nc" id="L195">            case TrelloListRoles.Destination.RoleWithSeveralLists several -&gt;</span>
+<span class="nc" id="L196">                throw new TrelloBoardSetupException(</span>
                         &quot;setup_card_list_role_ambiguous&quot;,
-<span class="nc" id="L193">                        &quot;The &quot; + several.role().key() + &quot; role covers several open lists: &quot;</span>
-<span class="nc" id="L194">                                + quotedListNames(several.lists()) + &quot;. Name one of these lists instead.&quot;);</span>
-<span class="nc" id="L195">            case TrelloListRoles.Destination other -&gt; throw unresolvedList(session, listOrRole, other);</span>
+<span class="nc" id="L198">                        &quot;The &quot; + several.role().key() + &quot; role covers several open lists: &quot;</span>
+<span class="nc" id="L199">                                + quotedListNames(several.lists()) + &quot;. Name one of these lists instead.&quot;);</span>
+<span class="nc" id="L200">            case TrelloListRoles.Destination other -&gt; throw unresolvedList(session, listOrRole, other);</span>
         };
     }
 
     /// The lists that `card list --list` shows: one list by name, or every open list with a role.
     private static List&lt;TrelloClient.BoardList&gt; listsMatching(Session session, String listOrRole) {
-<span class="nc bnc" id="L201" title="All 3 branches missed.">        return switch (session.roles().resolve(session.openLists(), listOrRole)) {</span>
-<span class="nc" id="L202">            case TrelloListRoles.Destination.Found found -&gt; List.of(found.list());</span>
-<span class="nc" id="L203">            case TrelloListRoles.Destination.RoleWithSeveralLists several -&gt; several.lists();</span>
-<span class="nc" id="L204">            case TrelloListRoles.Destination other -&gt; throw unresolvedList(session, listOrRole, other);</span>
+<span class="nc bnc" id="L206" title="All 3 branches missed.">        return switch (session.roles().resolve(session.openLists(), listOrRole)) {</span>
+<span class="nc" id="L207">            case TrelloListRoles.Destination.Found found -&gt; List.of(found.list());</span>
+<span class="nc" id="L208">            case TrelloListRoles.Destination.RoleWithSeveralLists several -&gt; several.lists();</span>
+<span class="nc" id="L209">            case TrelloListRoles.Destination other -&gt; throw unresolvedList(session, listOrRole, other);</span>
         };
     }
 
     private static TrelloBoardSetupException unresolvedList(
             Session session, String listOrRole, TrelloListRoles.Destination destination) {
-<span class="nc" id="L210">        String requested = DisplayNames.quotedName(listOrRole);</span>
-<span class="nc bnc" id="L211" title="All 3 branches missed.">        return switch (destination) {</span>
+<span class="nc" id="L215">        String requested = DisplayNames.quotedName(listOrRole);</span>
+<span class="nc bnc" id="L216" title="All 3 branches missed.">        return switch (destination) {</span>
             case TrelloListRoles.Destination.AmbiguousListName _ -&gt;
-<span class="nc" id="L213">                new TrelloBoardSetupException(</span>
+<span class="nc" id="L218">                new TrelloBoardSetupException(</span>
                         &quot;setup_card_list_ambiguous&quot;,
                         &quot;Several open lists are named &quot; + requested + &quot;. Rename the duplicates in Trello.&quot;);
-<span class="nc" id="L216">            case TrelloListRoles.Destination.RoleWithoutList withoutList -&gt;</span>
-<span class="nc" id="L217">                new TrelloBoardSetupException(</span>
+<span class="nc" id="L221">            case TrelloListRoles.Destination.RoleWithoutList withoutList -&gt;</span>
+<span class="nc" id="L222">                new TrelloBoardSetupException(</span>
                         &quot;setup_card_list_role_unset&quot;,
                         &quot;The workflow gives no open list the &quot;
-<span class="nc" id="L220">                                + withoutList.role().key() + &quot; role. Name a list instead: &quot;</span>
-<span class="nc" id="L221">                                + quotedListNames(session.openLists()) + &quot;.&quot;);</span>
+<span class="nc" id="L225">                                + withoutList.role().key() + &quot; role. Name a list instead: &quot;</span>
+<span class="nc" id="L226">                                + quotedListNames(session.openLists()) + &quot;.&quot;);</span>
             default -&gt;
-<span class="nc" id="L223">                new TrelloBoardSetupException(</span>
+<span class="nc" id="L228">                new TrelloBoardSetupException(</span>
                         &quot;setup_card_list_not_found&quot;,
                         &quot;No open list or list role matches &quot; + requested + &quot;. Open lists: &quot;
-<span class="nc" id="L226">                                + quotedListNames(session.openLists()) + &quot;. Roles: &quot; + TrelloListRoles.ROLE_NAMES</span>
+<span class="nc" id="L231">                                + quotedListNames(session.openLists()) + &quot;. Roles: &quot; + TrelloListRoles.ROLE_NAMES</span>
                                 + &quot;.&quot;);
         };
     }
 
     private static String quotedListNames(List&lt;TrelloClient.BoardList&gt; lists) {
-<span class="nc" id="L232">        return DisplayNames.quotedList(</span>
-<span class="nc" id="L233">                lists.stream().map(TrelloClient.BoardList::name).toList());</span>
+<span class="nc" id="L237">        return DisplayNames.quotedList(</span>
+<span class="nc" id="L238">                lists.stream().map(TrelloClient.BoardList::name).toList());</span>
     }
 
     private static @Nullable ListView cardList(Session session, Card card) {
-<span class="nc" id="L237">        return session.lists().stream()</span>
-<span class="nc" id="L238">                .filter(list -&gt; list.id().equals(card.listId()))</span>
-<span class="nc" id="L239">                .findAny()</span>
-<span class="nc" id="L240">                .map(list -&gt; listView(session, list))</span>
-<span class="nc" id="L241">                .orElse(null);</span>
+<span class="nc" id="L242">        return session.lists().stream()</span>
+<span class="nc" id="L243">                .filter(list -&gt; list.id().equals(card.listId()))</span>
+<span class="nc" id="L244">                .findAny()</span>
+<span class="nc" id="L245">                .map(list -&gt; listView(session, list))</span>
+<span class="nc" id="L246">                .orElse(null);</span>
     }
 
     private static ListView listView(Session session, TrelloClient.BoardList list) {
-<span class="nc" id="L245">        List&lt;String&gt; roles = session.roles().rolesOf(list).stream()</span>
-<span class="nc" id="L246">                .map(TrelloListRoles.Role::key)</span>
-<span class="nc" id="L247">                .toList();</span>
-<span class="nc bnc" id="L248" title="All 2 branches missed.">        boolean open = !list.closed();</span>
-<span class="nc" id="L249">        return new ListView(</span>
-<span class="nc" id="L250">                list.id(),</span>
-<span class="nc bnc" id="L251" title="All 2 branches missed.">                list.name(),</span>
+<span class="nc" id="L250">        List&lt;String&gt; roles = session.roles().rolesOf(list).stream()</span>
+<span class="nc" id="L251">                .map(TrelloListRoles.Role::key)</span>
+<span class="nc" id="L252">                .toList();</span>
+<span class="nc bnc" id="L253" title="All 2 branches missed.">        boolean open = !list.closed();</span>
+<span class="nc" id="L254">        return new ListView(</span>
+<span class="nc" id="L255">                list.id(),</span>
+<span class="nc bnc" id="L256" title="All 2 branches missed.">                list.name(),</span>
                 roles,
-<span class="nc bnc" id="L253" title="All 4 branches missed.">                open &amp;&amp; TrelloCardWrites.movableTo(session.config(), session.openLists(), list),</span>
-<span class="nc bnc" id="L254" title="All 2 branches missed.">                open &amp;&amp; TrelloCardWrites.creatableIn(session.config(), list));</span>
+<span class="nc bnc" id="L258" title="All 4 branches missed.">                open &amp;&amp; TrelloCardWrites.movableTo(session.config(), session.openLists(), list),</span>
+<span class="nc bnc" id="L259" title="All 2 branches missed.">                open &amp;&amp; TrelloCardWrites.creatableIn(session.config(), list));</span>
     }
 
     private static CardSummary summary(Card card) {
-<span class="nc" id="L258">        return summary(card.id(), card.shortLink(), card.title());</span>
+<span class="nc" id="L263">        return summary(card.id(), card.shortLink(), card.title());</span>
     }
 
     private static CardSummary summary(String id, @Nullable String shortLink, String title) {
-<span class="nc" id="L262">        return new CardSummary(id, reference(id, shortLink), cardUrl(id, shortLink), title);</span>
+<span class="nc" id="L267">        return new CardSummary(id, reference(id, shortLink), cardUrl(id, shortLink), title);</span>
     }
 
     /// The card's short link, or its id when Trello sent no short link. `card show` and the other
     /// commands accept both, and Trello resolves a card URL with either.
     private static String reference(String id, @Nullable String shortLink) {
-<span class="nc bnc" id="L268" title="All 2 branches missed.">        return Strings.isNullOrEmpty(shortLink) ? id : shortLink;</span>
+<span class="nc bnc" id="L273" title="All 2 branches missed.">        return Strings.isNullOrEmpty(shortLink) ? id : shortLink;</span>
     }
 
     private static String cardUrl(String id, @Nullable String shortLink) {
-<span class="nc" id="L272">        return TrelloCardSelectors.cardUrl(reference(id, shortLink));</span>
+<span class="nc" id="L277">        return TrelloCardSelectors.cardUrl(reference(id, shortLink));</span>
     }
 
     /// The list roles of the selected workflow. Active, in-progress, blocked, and terminal lists are
     /// workflow settings; the human-review and merging lists come from what setup recorded when it
     /// generated the workflow, or from the shape setup writes when no record exists.
     private static TrelloListRoles listRoles(LocalWorkerPaths paths, ConnectedBoard board, EffectiveConfig config) {
-<span class="nc" id="L279">        Optional&lt;GeneratedWorkflowBodyInputs&gt; inputs =</span>
-<span class="nc" id="L280">                recordedInputs(paths, board).or(() -&gt; metadataInputs(board));</span>
-<span class="nc" id="L281">        return TrelloListRoles.of(</span>
+<span class="nc" id="L284">        Optional&lt;GeneratedWorkflowBodyInputs&gt; inputs =</span>
+<span class="nc" id="L285">                recordedInputs(paths, board).or(() -&gt; metadataInputs(board));</span>
+<span class="nc" id="L286">        return TrelloListRoles.of(</span>
                 config,
-<span class="nc" id="L283">                inputs.map(GeneratedWorkflowBodyInputs::reviewState).orElse(null),</span>
-<span class="nc" id="L284">                inputs.map(GeneratedWorkflowBodyInputs::mergingState).orElse(null));</span>
+<span class="nc" id="L288">                inputs.map(GeneratedWorkflowBodyInputs::reviewState).orElse(null),</span>
+<span class="nc" id="L289">                inputs.map(GeneratedWorkflowBodyInputs::mergingState).orElse(null));</span>
     }
 
     private static Optional&lt;GeneratedWorkflowBodyInputs&gt; recordedInputs(LocalWorkerPaths paths, ConnectedBoard board) {
         try {
-<span class="nc" id="L289">            return GeneratedWorkflowStore.find(</span>
-<span class="nc" id="L290">                            GeneratedWorkflowStore.besideManifest(paths.manifestPath())</span>
-<span class="nc" id="L291">                                    .records(),</span>
-<span class="nc" id="L292">                            board.workflowPath())</span>
-<span class="nc" id="L293">                    .map(GeneratedWorkflowRecord::inputs);</span>
-<span class="nc" id="L294">        } catch (IOException | TrelloBoardSetupException e) {</span>
+<span class="nc" id="L294">            return GeneratedWorkflowStore.find(</span>
+<span class="nc" id="L295">                            GeneratedWorkflowStore.besideManifest(paths.manifestPath())</span>
+<span class="nc" id="L296">                                    .records(),</span>
+<span class="nc" id="L297">                            board.workflowPath())</span>
+<span class="nc" id="L298">                    .map(GeneratedWorkflowRecord::inputs);</span>
+<span class="nc" id="L299">        } catch (IOException | TrelloBoardSetupException e) {</span>
             // Without a readable record the roles fall back to the workflow's own settings. A store
             // that holds connected-board data from an older setup is unreadable too; migration reports it.
-<span class="nc" id="L297">            return Optional.empty();</span>
+<span class="nc" id="L302">            return Optional.empty();</span>
         }
     }
 
     private static Optional&lt;GeneratedWorkflowBodyInputs&gt; metadataInputs(ConnectedBoard board) {
         try {
-<span class="nc" id="L303">            return GeneratedWorkflowBodyInputs.fromMetadata(</span>
-<span class="nc" id="L304">                    new WorkflowLoader().load(board.workflowPath()).config(), Optional.of(board.githubEnabled()));</span>
-<span class="nc" id="L305">        } catch (WorkflowException e) {</span>
+<span class="nc" id="L308">            return GeneratedWorkflowBodyInputs.fromMetadata(</span>
+<span class="nc" id="L309">                    new WorkflowLoader().load(board.workflowPath()).config(), Optional.of(board.githubEnabled()));</span>
+<span class="nc" id="L310">        } catch (WorkflowException e) {</span>
             // cardCommandTarget already loaded and checked this workflow and reports its errors; here
             // unusable metadata only leaves the review and merging roles unset.
-<span class="nc" id="L308">            return Optional.empty();</span>
+<span class="nc" id="L313">            return Optional.empty();</span>
         }
     }
 
     private static TrelloBoardSetupException failure(CardCommandTarget target, TrelloException e) {
-<span class="nc" id="L313">        var failure = new TrelloBoardSetupException(e.code(), e.getMessage(), e);</span>
-<span class="nc bnc" id="L314" title="All 2 branches missed.">        return CREDENTIAL_FAILURE_CODES.contains(e.code())</span>
-<span class="nc" id="L315">                ? target.credentialContext().apply(failure)</span>
-<span class="nc" id="L316">                : failure;</span>
+<span class="nc" id="L318">        var failure = new TrelloBoardSetupException(e.code(), e.getMessage(), e);</span>
+<span class="nc bnc" id="L319" title="All 2 branches missed.">        return CREDENTIAL_FAILURE_CODES.contains(e.code())</span>
+<span class="nc" id="L320">                ? target.credentialContext().apply(failure)</span>
+<span class="nc" id="L321">                : failure;</span>
     }
 
-<span class="nc" id="L319">    private record Session(</span>
+<span class="nc" id="L324">    private record Session(</span>
             EffectiveConfig config, BoardView board, List&lt;TrelloClient.BoardList&gt; lists, TrelloListRoles roles) {
         List&lt;TrelloClient.BoardList&gt; openLists() {
-<span class="nc" id="L322">            return TrelloCardWrites.openLists(lists);</span>
+<span class="nc" id="L327">            return TrelloCardWrites.openLists(lists);</span>
         }
     }
 
@@ -329,21 +334,21 @@ final class BoardCardCommands {
         BoardView board();
     }
 
-<span class="nc" id="L332">    record Listed(ReadStatus status, BoardView board, List&lt;ListWithCards&gt; lists) implements Result {}</span>
+<span class="nc" id="L337">    record Listed(ReadStatus status, BoardView board, List&lt;ListWithCards&gt; lists) implements Result {}</span>
 
-<span class="nc" id="L334">    record Shown(ReadStatus status, BoardView board, CardDetails card) implements Result {}</span>
+<span class="nc" id="L339">    record Shown(ReadStatus status, BoardView board, CardDetails card) implements Result {}</span>
 
     /// The status of a read. Its JSON form is `ok`.
-<span class="nc" id="L337">    enum ReadStatus {</span>
-<span class="nc" id="L338">        OK;</span>
+<span class="nc" id="L342">    enum ReadStatus {</span>
+<span class="nc" id="L343">        OK;</span>
 
         @JsonValue
         String status() {
-<span class="nc" id="L342">            return Ascii.toLowerCase(name());</span>
+<span class="nc" id="L347">            return Ascii.toLowerCase(name());</span>
         }
     }
 
-<span class="nc" id="L346">    record Changed(</span>
+<span class="nc" id="L351">    record Changed(</span>
             Change status,
             BoardView board,
             CardSummary card,
@@ -351,27 +356,27 @@ final class BoardCardCommands {
 
     /// The write a [Changed] result reports. Its JSON form is the lower-case name, such as
     /// `card_moved`.
-<span class="nc" id="L354">    enum Change {</span>
-<span class="nc" id="L355">        CARD_CREATED,</span>
-<span class="nc" id="L356">        CARD_MOVED,</span>
-<span class="nc" id="L357">        COMMENT_ADDED,</span>
-<span class="nc" id="L358">        CARD_ARCHIVED;</span>
+<span class="nc" id="L359">    enum Change {</span>
+<span class="nc" id="L360">        CARD_CREATED,</span>
+<span class="nc" id="L361">        CARD_MOVED,</span>
+<span class="nc" id="L362">        COMMENT_ADDED,</span>
+<span class="nc" id="L363">        CARD_ARCHIVED;</span>
 
         @JsonValue
         String status() {
-<span class="nc" id="L362">            return Ascii.toLowerCase(name());</span>
+<span class="nc" id="L367">            return Ascii.toLowerCase(name());</span>
         }
     }
 
-<span class="nc" id="L366">    record BoardView(String name, String id, String url, String workflow) {}</span>
+<span class="nc" id="L371">    record BoardView(String name, String id, String url, String workflow) {}</span>
 
-<span class="nc" id="L368">    record ListView(String id, String name, List&lt;String&gt; roles, boolean moveAllowed, boolean createAllowed) {}</span>
+<span class="nc" id="L373">    record ListView(String id, String name, List&lt;String&gt; roles, boolean moveAllowed, boolean createAllowed) {}</span>
 
-<span class="nc" id="L370">    record ListWithCards(ListView list, List&lt;CardSummary&gt; cards) {}</span>
+<span class="nc" id="L375">    record ListWithCards(ListView list, List&lt;CardSummary&gt; cards) {}</span>
 
-<span class="nc" id="L372">    record CardSummary(String id, String shortLink, String url, String title) {}</span>
+<span class="nc" id="L377">    record CardSummary(String id, String shortLink, String url, String title) {}</span>
 
-<span class="nc" id="L374">    record CardDetails(</span>
+<span class="nc" id="L379">    record CardDetails(</span>
             String id,
             @Nullable String shortLink,
             String url,
@@ -384,45 +389,45 @@ final class BoardCardCommands {
             List&lt;AttachmentView&gt; attachments,
             List&lt;CommentView&gt; comments) {
         static CardDetails of(Card card, @Nullable ListView list) {
-<span class="nc" id="L387">            return new CardDetails(</span>
-<span class="nc" id="L388">                    card.id(),</span>
-<span class="nc" id="L389">                    card.shortLink(),</span>
-<span class="nc" id="L390">                    cardUrl(card.id(), card.shortLink()),</span>
-<span class="nc" id="L391">                    card.title(),</span>
-<span class="nc" id="L392">                    Objects.requireNonNullElse(card.description(), &quot;&quot;),</span>
+<span class="nc" id="L392">            return new CardDetails(</span>
+<span class="nc" id="L393">                    card.id(),</span>
+<span class="nc" id="L394">                    card.shortLink(),</span>
+<span class="nc" id="L395">                    cardUrl(card.id(), card.shortLink()),</span>
+<span class="nc" id="L396">                    card.title(),</span>
+<span class="nc" id="L397">                    Objects.requireNonNullElse(card.description(), &quot;&quot;),</span>
                     list,
-<span class="nc" id="L394">                    card.closed(),</span>
-<span class="nc" id="L395">                    card.labels(),</span>
-<span class="nc" id="L396">                    card.checklists().stream().map(ChecklistView::of).toList(),</span>
-<span class="nc" id="L397">                    card.attachments().stream().map(AttachmentView::of).toList(),</span>
-<span class="nc" id="L398">                    card.comments().stream().map(CommentView::of).toList());</span>
+<span class="nc" id="L399">                    card.closed(),</span>
+<span class="nc" id="L400">                    card.labels(),</span>
+<span class="nc" id="L401">                    card.checklists().stream().map(ChecklistView::of).toList(),</span>
+<span class="nc" id="L402">                    card.attachments().stream().map(AttachmentView::of).toList(),</span>
+<span class="nc" id="L403">                    card.comments().stream().map(CommentView::of).toList());</span>
         }
     }
 
-<span class="nc" id="L402">    record ChecklistView(@Nullable String name, List&lt;ChecklistItemView&gt; items) {</span>
+<span class="nc" id="L407">    record ChecklistView(@Nullable String name, List&lt;ChecklistItemView&gt; items) {</span>
         static ChecklistView of(Card.Checklist checklist) {
-<span class="nc" id="L404">            return new ChecklistView(</span>
-<span class="nc" id="L405">                    checklist.name(),</span>
-<span class="nc" id="L406">                    checklist.items().stream().map(ChecklistItemView::of).toList());</span>
+<span class="nc" id="L409">            return new ChecklistView(</span>
+<span class="nc" id="L410">                    checklist.name(),</span>
+<span class="nc" id="L411">                    checklist.items().stream().map(ChecklistItemView::of).toList());</span>
         }
     }
 
-<span class="nc" id="L410">    record ChecklistItemView(@Nullable String text, boolean complete) {</span>
+<span class="nc" id="L415">    record ChecklistItemView(@Nullable String text, boolean complete) {</span>
         static ChecklistItemView of(Card.ChecklistItem item) {
-<span class="nc" id="L412">            return new ChecklistItemView(item.text(), item.complete());</span>
+<span class="nc" id="L417">            return new ChecklistItemView(item.text(), item.complete());</span>
         }
     }
 
-<span class="nc" id="L416">    record AttachmentView(@Nullable String name, @Nullable String url) {</span>
+<span class="nc" id="L421">    record AttachmentView(@Nullable String name, @Nullable String url) {</span>
         static AttachmentView of(Card.Attachment attachment) {
-<span class="nc" id="L418">            return new AttachmentView(attachment.name(), attachment.url());</span>
+<span class="nc" id="L423">            return new AttachmentView(attachment.name(), attachment.url());</span>
         }
     }
 
-<span class="nc" id="L422">    record CommentView(@Nullable String author, @Nullable String createdAt, String text) {</span>
+<span class="nc" id="L427">    record CommentView(@Nullable String author, @Nullable String createdAt, String text) {</span>
         static CommentView of(Card.Comment comment) {
-<span class="nc" id="L424">            Instant createdAt = comment.createdAt();</span>
-<span class="nc bnc" id="L425" title="All 2 branches missed.">            return new CommentView(comment.author(), createdAt == null ? null : createdAt.toString(), comment.text());</span>
+<span class="nc" id="L429">            Instant createdAt = comment.createdAt();</span>
+<span class="nc bnc" id="L430" title="All 2 branches missed.">            return new CommentView(comment.author(), createdAt == null ? null : createdAt.toString(), comment.text());</span>
         }
     }
 }

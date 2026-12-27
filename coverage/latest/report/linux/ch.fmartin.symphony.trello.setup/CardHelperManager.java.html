@@ -1,0 +1,283 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>CardHelperManager.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">CardHelperManager.java</span></div><h1>CardHelperManager.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
+
+import static ch.fmartin.symphony.trello.setup.SetupEnvironmentVariables.CONFIG_DIR_ENV;
+import static ch.fmartin.symphony.trello.setup.SetupEnvironmentVariables.MANIFEST_ENV;
+import static ch.fmartin.symphony.trello.setup.SetupEnvironmentVariables.STATE_HOME_ENV;
+
+import ch.fmartin.symphony.trello.process.PlatformEnvironment;
+import com.google.common.base.Splitter;
+import java.io.File;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.net.URISyntaxException;
+import java.net.URLClassLoader;
+import java.nio.file.Path;
+import java.nio.file.StandardWatchEventKinds;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
+
+/// Trusted lifecycle operations. Card requests have no route to these methods.
+final class CardHelperManager {
+<span class="nc" id="L27">    private static final Duration START_TIMEOUT = Duration.ofSeconds(15);</span>
+<span class="nc" id="L28">    private static final Duration STOP_TIMEOUT = Duration.ofSeconds(15);</span>
+<span class="nc" id="L29">    private static final Duration KILL_TIMEOUT = Duration.ofSeconds(5);</span>
+    private static final String HELPER_MARKER = &quot;-Dsymphony.trello.card_helper_root=&quot;;
+
+    private final ManagedProcessPlatform platform;
+    private final Duration startTimeout;
+
+    CardHelperManager() {
+<span class="nc" id="L36">        this(</span>
+<span class="nc bnc" id="L37" title="All 2 branches missed.">                PlatformEnvironment.current().windows()</span>
+<span class="nc" id="L38">                        ? new WindowsManagedProcessPlatform()</span>
+<span class="nc" id="L39">                        : new PosixManagedProcessPlatform());</span>
+<span class="nc" id="L40">    }</span>
+
+    CardHelperManager(ManagedProcessPlatform platform) {
+<span class="nc" id="L43">        this(platform, START_TIMEOUT);</span>
+<span class="nc" id="L44">    }</span>
+
+<span class="nc" id="L46">    CardHelperManager(ManagedProcessPlatform platform, Duration startTimeout) {</span>
+<span class="nc" id="L47">        this.platform = platform;</span>
+<span class="nc" id="L48">        this.startTimeout = startTimeout;</span>
+<span class="nc" id="L49">    }</span>
+
+    void startAll(LocalWorkerPaths paths, PrintStream out) throws IOException {
+<span class="nc bnc" id="L52" title="All 2 branches missed.">        for (LocalWorkerPaths installation : CardHelperInstallations.find(paths)) {</span>
+<span class="nc" id="L53">            start(installation, out);</span>
+<span class="nc" id="L54">        }</span>
+<span class="nc" id="L55">    }</span>
+
+    void stopAll(LocalWorkerPaths paths, PrintStream out) throws IOException {
+<span class="nc bnc" id="L58" title="All 2 branches missed.">        for (LocalWorkerPaths installation : CardHelperInstallations.find(paths)) {</span>
+<span class="nc" id="L59">            stop(CardHelperFiles.identifiedBy(installation), out);</span>
+<span class="nc" id="L60">        }</span>
+<span class="nc" id="L61">    }</span>
+
+    void start(LocalWorkerPaths selected, PrintStream out) throws IOException {
+        // The helper keeps serving this configuration when a link on the selected path changes later.
+<span class="nc" id="L65">        LocalWorkerPaths paths = CardHelperFiles.resolve(selected);</span>
+<span class="nc" id="L66">        CardHelperFiles files = CardHelperFiles.identifiedBy(paths);</span>
+<span class="nc" id="L67">        files.initialize(paths.configDir());</span>
+<span class="nc" id="L68">        CardHelperInstallations.save(paths, files);</span>
+<span class="nc" id="L69">        requireNoPreviousHelper(paths, files);</span>
+<span class="nc bnc" id="L70" title="All 2 branches missed.">        if (running(files).isPresent()) {</span>
+<span class="nc" id="L71">            out.println(&quot;Card helper is already running.&quot;);</span>
+<span class="nc" id="L72">            return;</span>
+        }
+        // A stale record must not pass for the readiness of the helper started below.
+<span class="nc" id="L75">        discardStaleReadiness(files);</span>
+<span class="nc" id="L76">        try (var watcher = files.replies().getFileSystem().newWatchService()) {</span>
+<span class="nc" id="L77">            files.replies()</span>
+<span class="nc" id="L78">                    .register(watcher, StandardWatchEventKinds.ENTRY_CREATE, StandardWatchEventKinds.ENTRY_MODIFY);</span>
+<span class="nc" id="L79">            ManagedProcessHandle started = platform.start(</span>
+<span class="nc" id="L80">                    command(paths, files),</span>
+<span class="nc" id="L81">                    paths.appHome(),</span>
+<span class="nc" id="L82">                    Map.of(</span>
+                            CONFIG_DIR_ENV,
+<span class="nc" id="L84">                            paths.configDir().toString(),</span>
+                            MANIFEST_ENV,
+<span class="nc" id="L86">                            paths.manifestPath().toString(),</span>
+                            STATE_HOME_ENV,
+<span class="nc" id="L88">                            paths.stateHome().toString(),</span>
+                            &quot;CLASSPATH&quot;,
+<span class="nc" id="L90">                            applicationClasspath()),</span>
+<span class="nc" id="L91">                    files.privateState().resolve(&quot;stdout.log&quot;),</span>
+<span class="nc" id="L92">                    files.privateState().resolve(&quot;stderr.log&quot;));</span>
+            try {
+<span class="nc" id="L94">                long deadline = System.nanoTime() + startTimeout.toNanos();</span>
+<span class="nc bnc" id="L95" title="All 2 branches missed.">                while (running(files).isEmpty()) {</span>
+<span class="nc" id="L96">                    long remaining = deadline - System.nanoTime();</span>
+<span class="nc bnc" id="L97" title="All 2 branches missed.">                    if (remaining &lt;= 0) {</span>
+<span class="nc" id="L98">                        throw new IOException(</span>
+                                &quot;cannot start card helper: inspect the helper logs from a trusted terminal&quot;);
+                    }
+<span class="nc" id="L101">                    var key = watcher.poll(remaining, TimeUnit.NANOSECONDS);</span>
+<span class="nc bnc" id="L102" title="All 2 branches missed.">                    if (key != null) {</span>
+<span class="nc" id="L103">                        key.pollEvents();</span>
+<span class="nc bnc" id="L104" title="All 2 branches missed.">                        if (!key.reset()) {</span>
+<span class="nc" id="L105">                            throw new IOException(&quot;cannot start card helper: restore the helper directory and retry&quot;);</span>
+                        }
+                    }
+<span class="nc" id="L108">                }</span>
+<span class="nc" id="L109">                stopWhenAnotherHelperServes(files, started);</span>
+<span class="nc" id="L110">                out.println(&quot;Started card helper.&quot;);</span>
+<span class="nc" id="L111">            } catch (IOException | RuntimeException | InterruptedException failure) {</span>
+                try {
+<span class="nc bnc" id="L113" title="All 2 branches missed.">                    if (!platform.stop(started.pid(), STOP_TIMEOUT, KILL_TIMEOUT)) {</span>
+<span class="nc" id="L114">                        failure.addSuppressed(new IOException(</span>
+                                &quot;cannot stop unready card helper: inspect the helper process from a trusted terminal&quot;));
+                    }
+<span class="nc" id="L117">                } catch (RuntimeException cleanup) {</span>
+<span class="nc" id="L118">                    failure.addSuppressed(cleanup);</span>
+<span class="nc" id="L119">                }</span>
+<span class="nc" id="L120">                throw failure;</span>
+<span class="nc" id="L121">            }</span>
+<span class="nc" id="L122">        } catch (InterruptedException interrupted) {</span>
+<span class="nc" id="L123">            Thread.currentThread().interrupt();</span>
+<span class="nc" id="L124">            throw new IOException(&quot;cannot wait for card helper: check its status from a trusted terminal&quot;, interrupted);</span>
+<span class="nc" id="L125">        }</span>
+<span class="nc" id="L126">    }</span>
+
+    /// Of two overlapping starts only one helper gets the process lock. The other one exits by itself,
+    /// but when it is still starting while the first one is stopped, it would get the free lock and run on.
+    private void stopWhenAnotherHelperServes(CardHelperFiles files, ManagedProcessHandle started) throws IOException {
+<span class="nc" id="L131">        boolean anotherServes = readinessRecord(files)</span>
+<span class="nc bnc" id="L132" title="All 2 branches missed.">                .filter(ready -&gt; ready.pid() != started.pid())</span>
+<span class="nc" id="L133">                .isPresent();</span>
+<span class="nc bnc" id="L134" title="All 4 branches missed.">        if (anotherServes &amp;&amp; !platform.stop(started.pid(), STOP_TIMEOUT, KILL_TIMEOUT)) {</span>
+<span class="nc" id="L135">            throw new IOException(</span>
+                    &quot;cannot stop the surplus card helper of an overlapping start: inspect the helper process from a trusted terminal&quot;);
+        }
+<span class="nc" id="L138">    }</span>
+
+    /// A helper started before its config directory was moved and replaced by a link has the identity
+    /// of the previous real path. It serves the same configuration, but clients no longer reach it.
+    private void requireNoPreviousHelper(LocalWorkerPaths paths, CardHelperFiles files) throws IOException {
+<span class="nc bnc" id="L143" title="All 2 branches missed.">        for (LocalWorkerPaths installation : CardHelperInstallations.find(paths)) {</span>
+<span class="nc" id="L144">            CardHelperFiles recorded = CardHelperFiles.identifiedBy(installation);</span>
+<span class="nc bnc" id="L145" title="All 2 branches missed.">            if (!recorded.equals(files)</span>
+<span class="nc bnc" id="L146" title="All 2 branches missed.">                    &amp;&amp; CardHelperFiles.from(installation).equals(files)</span>
+<span class="nc bnc" id="L147" title="All 2 branches missed.">                    &amp;&amp; running(recorded).isPresent()) {</span>
+<span class="nc" id="L148">                throw new IOException(</span>
+                        &quot;cannot start card helper: one that was started before the config directory moved still serves this configuration; run symphony-trello card-helper stop --all with the same config and state directories, then start the helper again&quot;);
+            }
+<span class="nc" id="L151">        }</span>
+<span class="nc" id="L152">    }</span>
+
+    void stop(LocalWorkerPaths paths, PrintStream out) throws IOException {
+<span class="nc" id="L155">        stop(CardHelperFiles.from(paths), out);</span>
+<span class="nc" id="L156">    }</span>
+
+    private void stop(CardHelperFiles files, PrintStream out) throws IOException {
+        // Plain branching because the present branch stops the helper with checked IO.
+<span class="nc" id="L160">        Optional&lt;RunningHelper&gt; running = running(files);</span>
+<span class="nc bnc" id="L161" title="All 2 branches missed.">        if (running.isEmpty()) {</span>
+<span class="nc" id="L162">            discardStaleReadiness(files);</span>
+<span class="nc" id="L163">            out.println(&quot;Card helper is stopped.&quot;);</span>
+<span class="nc" id="L164">            return;</span>
+        }
+<span class="nc" id="L166">        RunningHelper helper = running.orElseThrow();</span>
+<span class="nc bnc" id="L167" title="All 2 branches missed.">        if (!helper.verified()) {</span>
+<span class="nc" id="L168">            throw new IOException(</span>
+                    &quot;cannot verify card helper: inspect the recorded process from a trusted terminal before retrying&quot;);
+        }
+<span class="nc" id="L171">        CardHelperProtocol.Ready ready = helper.ready();</span>
+<span class="nc bnc" id="L172" title="All 2 branches missed.">        if (!platform.stop(ready.pid(), STOP_TIMEOUT, KILL_TIMEOUT)) {</span>
+<span class="nc" id="L173">            throw new IOException(&quot;cannot stop card helper: inspect the managed process before retrying&quot;);</span>
+        }
+<span class="nc" id="L175">        files.removeStoppedReadiness(ready);</span>
+<span class="nc" id="L176">        out.println(&quot;Stopped card helper.&quot;);</span>
+<span class="nc" id="L177">    }</span>
+
+    void status(LocalWorkerPaths paths, PrintStream out) throws IOException {
+<span class="nc" id="L180">        out.println(</span>
+<span class="nc bnc" id="L181" title="All 2 branches missed.">                running(CardHelperFiles.from(paths)).isPresent()</span>
+<span class="nc" id="L182">                        ? &quot;Card helper is running.&quot;</span>
+<span class="nc" id="L183">                        : &quot;Card helper is stopped.&quot;);</span>
+<span class="nc" id="L184">    }</span>
+
+    /// A live PID proves nothing by itself: another process can reuse it, and its arguments can be
+    /// unreadable. In the unreadable case the process lock decides, because only a running helper
+    /// holds it. Such a helper counts as running but is never verified, so nothing signals its PID.
+    private Optional&lt;RunningHelper&gt; running(CardHelperFiles files) throws IOException {
+        // Plain branching because the present branch inspects the recorded process with checked IO.
+<span class="nc" id="L191">        Optional&lt;CardHelperProtocol.Ready&gt; recorded =</span>
+<span class="nc" id="L192">                readinessRecord(files).filter(ready -&gt; platform.isAlive(ready.pid()));</span>
+<span class="nc bnc" id="L193" title="All 2 branches missed.">        if (recorded.isEmpty()) {</span>
+<span class="nc" id="L194">            return Optional.empty();</span>
+        }
+<span class="nc" id="L196">        CardHelperProtocol.Ready ready = recorded.orElseThrow();</span>
+<span class="nc" id="L197">        Optional&lt;List&lt;String&gt;&gt; arguments =</span>
+<span class="nc" id="L198">                platform.commandArguments(ready.pid()).filter(Predicate.not(List::isEmpty));</span>
+<span class="nc" id="L199">        boolean verified =</span>
+<span class="nc" id="L200">                arguments.filter(readable -&gt; ownsProcess(readable, files)).isPresent();</span>
+<span class="nc bnc" id="L201" title="All 6 branches missed.">        boolean running = verified || (arguments.isEmpty() &amp;&amp; files.helperHoldsLock());</span>
+<span class="nc bnc" id="L202" title="All 2 branches missed.">        return running ? Optional.of(new RunningHelper(ready, verified)) : Optional.empty();</span>
+    }
+
+    /// The record of a dead process goes too, because the next helper can get the same PID.
+    private static void discardStaleReadiness(CardHelperFiles files) throws IOException {
+        // Plain branching because the present branch deletes the record with checked IO.
+<span class="nc" id="L208">        Optional&lt;CardHelperProtocol.Ready&gt; recorded = readinessRecord(files);</span>
+<span class="nc bnc" id="L209" title="All 2 branches missed.">        if (recorded.isPresent()) {</span>
+<span class="nc" id="L210">            files.removeStoppedReadiness(recorded.orElseThrow());</span>
+        }
+<span class="nc" id="L212">    }</span>
+
+<span class="nc" id="L214">    private record RunningHelper(CardHelperProtocol.Ready ready, boolean verified) {}</span>
+
+    private static Optional&lt;CardHelperProtocol.Ready&gt; readinessRecord(CardHelperFiles files) {
+        try {
+<span class="nc" id="L218">            CardHelperProtocol.Ready ready = CardHelperProtocol.read(</span>
+<span class="nc" id="L219">                    CardHelperProtocol.json(),</span>
+<span class="nc" id="L220">                    CardHelperFiles.read(files.ready(), CardHelperProtocol.MAX_REQUEST_BYTES),</span>
+                    CardHelperProtocol.Ready.class);
+<span class="nc bnc" id="L222" title="All 4 branches missed.">            if (ready.version() != CardHelperProtocol.VERSION || ready.generation() == null) {</span>
+<span class="nc" id="L223">                return Optional.empty();</span>
+            }
+<span class="nc" id="L225">            return Optional.of(ready);</span>
+<span class="nc" id="L226">        } catch (IOException | IllegalArgumentException ignored) {</span>
+            // Missing, stale and invalid records never authorize signalling another process.
+<span class="nc" id="L228">            return Optional.empty();</span>
+        }
+    }
+
+    static boolean ownsProcess(List&lt;String&gt; arguments, CardHelperFiles files) {
+<span class="nc bnc" id="L233" title="All 2 branches missed.">        return arguments.contains(CardHelperMain.class.getName())</span>
+<span class="nc" id="L234">                &amp;&amp; arguments.stream()</span>
+<span class="nc" id="L235">                        .filter(argument -&gt; argument.startsWith(HELPER_MARKER))</span>
+<span class="nc" id="L236">                        .map(argument -&gt; Path.of(argument.substring(HELPER_MARKER.length())))</span>
+                        // A state directory selected through a link leads to the same helper.
+<span class="nc bnc" id="L238" title="All 2 branches missed.">                        .anyMatch(root -&gt; PathsEqual.samePath(root, files.root()));</span>
+    }
+
+    private static String marker(CardHelperFiles files) {
+<span class="nc" id="L242">        return HELPER_MARKER + files.root().toAbsolutePath().normalize();</span>
+    }
+
+    private static String applicationClasspath() throws IOException {
+<span class="nc" id="L246">        List&lt;Path&gt; entries = new ArrayList&lt;&gt;();</span>
+        try {
+            // Source launchers load the application separately from their bootstrap classpath.
+<span class="nc bnc" id="L249" title="All 2 branches missed.">            if (CardHelperMain.class.getClassLoader()</span>
+<span class="nc" id="L250">                    instanceof URLClassLoader loader) { // NOPMD - the application owns this borrowed classloader.</span>
+<span class="nc bnc" id="L251" title="All 2 branches missed.">                for (var url : loader.getURLs()) {</span>
+<span class="nc" id="L252">                    entries.add(Path.of(url.toURI()));</span>
+                }
+            } else {
+<span class="nc bnc" id="L255" title="All 2 branches missed.">                for (String entry : Splitter.on(File.pathSeparatorChar).split(System.getProperty(&quot;java.class.path&quot;))) {</span>
+<span class="nc" id="L256">                    entries.add(Path.of(entry));</span>
+<span class="nc" id="L257">                }</span>
+            }
+<span class="nc" id="L259">        } catch (URISyntaxException | IllegalArgumentException failure) {</span>
+<span class="nc" id="L260">            throw new IOException(&quot;cannot resolve card helper classpath: use local application files&quot;, failure);</span>
+<span class="nc" id="L261">        }</span>
+<span class="nc" id="L262">        return entries.stream()</span>
+<span class="nc" id="L263">                .map(Path::toAbsolutePath)</span>
+<span class="nc" id="L264">                .map(Path::normalize)</span>
+<span class="nc" id="L265">                .map(Path::toString)</span>
+<span class="nc" id="L266">                .collect(Collectors.joining(File.pathSeparator));</span>
+    }
+
+    private static List&lt;String&gt; command(LocalWorkerPaths paths, CardHelperFiles files) {
+<span class="nc" id="L270">        String java = Path.of(</span>
+<span class="nc" id="L271">                        System.getProperty(&quot;java.home&quot;),</span>
+                        &quot;bin&quot;,
+<span class="nc bnc" id="L273" title="All 2 branches missed.">                        PlatformEnvironment.current().windows() ? &quot;java.exe&quot; : &quot;java&quot;)</span>
+<span class="nc" id="L274">                .toString();</span>
+<span class="nc" id="L275">        return List.of(</span>
+                java,
+<span class="nc" id="L277">                marker(files),</span>
+<span class="nc" id="L278">                CardHelperMain.class.getName(),</span>
+<span class="nc" id="L279">                paths.configDir().toString(),</span>
+<span class="nc" id="L280">                files.root().toString());</span>
+    }
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

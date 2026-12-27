@@ -2,137 +2,199 @@
 
 import static com.google.common.base.Preconditions.checkArgument;
 
+import ch.fmartin.symphony.trello.process.WindowsProcessExit;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import tools.jackson.core.JacksonException;
 
-<span class="nc" id="L14">final class WindowsManagedProcessPlatform extends ProcessHandleManagedProcessPlatform {</span>
+final class WindowsManagedProcessPlatform extends ProcessHandleManagedProcessPlatform {
+    private final CommandRunner processQuery;
+
+    WindowsManagedProcessPlatform() {
+<span class="nc" id="L23">        this(new ProcessCommandRunner());</span>
+<span class="nc" id="L24">    }</span>
+
+<span class="nc" id="L26">    WindowsManagedProcessPlatform(CommandRunner processQuery) {</span>
+<span class="nc" id="L27">        this.processQuery = processQuery;</span>
+<span class="nc" id="L28">    }</span>
+
     @Override
     public ManagedProcessHandle start(
             List&lt;String&gt; command, Path workingDirectory, Map&lt;String, String&gt; environment, Path stdout, Path stderr)
             throws IOException {
-<span class="nc" id="L19">        createParentDirectories(stdout);</span>
-<span class="nc" id="L20">        createParentDirectories(stderr);</span>
-<span class="nc" id="L21">        Map&lt;String, String&gt; workerEnvironment = withoutInstallerCompletionEnvironment(environment);</span>
-<span class="nc" id="L22">        ProcessBuilder builder = new ProcessBuilder(</span>
-<span class="nc" id="L23">                        powershellExecutable(),</span>
+<span class="nc" id="L34">        createParentDirectories(stdout);</span>
+<span class="nc" id="L35">        createParentDirectories(stderr);</span>
+<span class="nc" id="L36">        ProcessBuilder builder = launcher(command, workingDirectory, environment, stdout, stderr);</span>
+<span class="nc" id="L37">        CommandResult result = new ProcessCommandRunner().run(builder);</span>
+<span class="nc bnc" id="L38" title="All 2 branches missed.">        if (!result.success()) {</span>
+<span class="nc" id="L39">            throw new IOException(&quot;cannot start Windows worker: launcher exited with code &quot; + result.exitCode()</span>
+                    + &quot;; check PowerShell availability and worker logs&quot;);
+        }
+<span class="nc" id="L42">        return new ManagedProcessHandle(parsePid(result.output()));</span>
+    }
+
+    static ProcessBuilder launcher(
+            List&lt;String&gt; command, Path workingDirectory, Map&lt;String, String&gt; environment, Path stdout, Path stderr) {
+<span class="nc" id="L47">        Map&lt;String, String&gt; workerEnvironment = withoutInstallerCompletionEnvironment(environment);</span>
+<span class="nc" id="L48">        ProcessBuilder builder = new ProcessBuilder(</span>
+<span class="nc" id="L49">                        powershellExecutable(),</span>
                         &quot;-NoProfile&quot;,
                         &quot;-NonInteractive&quot;,
                         &quot;-ExecutionPolicy&quot;,
                         &quot;Bypass&quot;,
                         &quot;-EncodedCommand&quot;,
-<span class="nc" id="L29">                        encodedStartProcessScript(command, workingDirectory, workerEnvironment, stdout, stderr))</span>
-<span class="nc" id="L30">                .redirectErrorStream(true);</span>
-<span class="nc" id="L31">        configureWorkerEnvironment(builder.environment(), Map.of());</span>
-<span class="nc" id="L32">        Process launcher = builder.start();</span>
-<span class="nc" id="L33">        var output = new String(launcher.getInputStream().readAllBytes(), StandardCharsets.UTF_8);</span>
-        try {
-<span class="nc" id="L35">            int exitCode = launcher.waitFor();</span>
-<span class="nc bnc" id="L36" title="All 2 branches missed.">            if (exitCode != 0) {</span>
-<span class="nc" id="L37">                throw new IOException(&quot;Windows worker launcher failed with exit code &quot; + exitCode + &quot;: &quot; + output);</span>
+<span class="nc" id="L55">                        encodedStartProcessScript(command, workingDirectory, Map.of(), stdout, stderr))</span>
+<span class="nc" id="L56">                .redirectErrorStream(true);</span>
+<span class="nc" id="L57">        configureWorkerEnvironment(builder.environment(), workerEnvironment);</span>
+<span class="nc" id="L58">        return builder;</span>
+    }
+
+    @Override
+    public Optional&lt;List&lt;String&gt;&gt; commandArguments(long pid) {
+<span class="nc bnc" id="L63" title="All 2 branches missed.">        if (pid &lt;= 0) {</span>
+<span class="nc" id="L64">            return Optional.empty();</span>
+        }
+<span class="nc" id="L66">        try (var input = WindowsManagedProcessPlatform.class.getResourceAsStream(&quot;/windows-process-arguments.ps1&quot;)) {</span>
+<span class="nc bnc" id="L67" title="All 2 branches missed.">            if (input == null) {</span>
+<span class="nc" id="L68">                return Optional.empty();</span>
             }
-<span class="nc" id="L39">            return new ManagedProcessHandle(parsePid(output));</span>
-<span class="nc" id="L40">        } catch (InterruptedException exception) {</span>
-<span class="nc" id="L41">            Thread.currentThread().interrupt();</span>
-<span class="nc" id="L42">            throw new IOException(&quot;Interrupted while starting Windows worker&quot;, exception);</span>
+<span class="nc" id="L70">            String script = new String(input.readAllBytes(), StandardCharsets.UTF_8)</span>
+<span class="nc" id="L71">                    .replace(&quot;@PROCESS_ID@&quot;, Long.toString(pid));</span>
+<span class="nc" id="L72">            CommandResult result = processQuery.run(</span>
+<span class="nc" id="L73">                    powershellExecutable(),</span>
+                    &quot;-NoProfile&quot;,
+                    &quot;-NonInteractive&quot;,
+                    &quot;-EncodedCommand&quot;,
+<span class="nc" id="L77">                    Base64.getEncoder().encodeToString(script.getBytes(StandardCharsets.UTF_16LE)));</span>
+<span class="nc bnc" id="L78" title="All 2 branches missed.">            if (!result.success()) {</span>
+<span class="nc" id="L79">                return Optional.empty();</span>
+            }
+<span class="nc" id="L81">            var arguments = ConnectedBoardRepository.jsonMapper().readValue(result.output(), String[].class);</span>
+<span class="nc bnc" id="L82" title="All 2 branches missed.">            return arguments == null ? Optional.empty() : Optional.of(List.of(arguments));</span>
+<span class="nc bnc" id="L83" title="All 4 branches missed.">        } catch (IOException | JacksonException | IllegalArgumentException ignored) {</span>
+            // An unavailable process identity never authorizes stopping a process.
+<span class="nc" id="L85">            return Optional.empty();</span>
         }
     }
 
     @Override
     public boolean appendsToExistingLogs() {
-<span class="nc" id="L48">        return false;</span>
+<span class="nc" id="L91">        return false;</span>
+    }
+
+    @Override
+    public boolean stop(long pid, Duration gracefulTimeout, Duration forcedTimeout) {
+<span class="nc" id="L96">        List&lt;Long&gt; processIds = Stream.concat(</span>
+<span class="nc" id="L97">                        Stream.of(pid),</span>
+<span class="nc" id="L98">                        ProcessHandle.of(pid).stream()</span>
+<span class="nc" id="L99">                                .flatMap(ProcessHandle::descendants)</span>
+<span class="nc" id="L100">                                .map(ProcessHandle::pid))</span>
+<span class="nc" id="L101">                .toList();</span>
+<span class="nc bnc" id="L102" title="All 2 branches missed.">        if (!super.stop(pid, gracefulTimeout, forcedTimeout)) {</span>
+<span class="nc" id="L103">            return false;</span>
+        }
+<span class="nc" id="L105">        return awaitExited(processIds, forcedTimeout);</span>
+    }
+
+    boolean awaitExited(List&lt;Long&gt; processIds, Duration timeout) {
+<span class="nc" id="L109">        return WindowsProcessExit.awaitExited(processIds, timeout);</span>
     }
 
     static String encodedStartProcessScript(
             List&lt;String&gt; command, Path workingDirectory, Map&lt;String, String&gt; environment, Path stdout, Path stderr) {
-<span class="nc bnc" id="L53" title="All 2 branches missed.">        checkArgument(!command.isEmpty(), &quot;command must not be empty&quot;);</span>
-<span class="nc" id="L54">        var script = new StringBuilder();</span>
-<span class="nc" id="L55">        script.append(&quot;$ErrorActionPreference = 'Stop'\n&quot;);</span>
-<span class="nc" id="L56">        script.append(&quot;[System.Environment]::SetEnvironmentVariable(&quot;)</span>
-<span class="nc" id="L57">                .append(powerShellString(LocalSetup.INSTALLER_COMPLETION_ENV))</span>
-<span class="nc" id="L58">                .append(&quot;, $null, 'Process')\n&quot;);</span>
-<span class="nc" id="L59">        withoutInstallerCompletionEnvironment(environment)</span>
-<span class="nc" id="L60">                .forEach((key, value) -&gt; script.append(&quot;[System.Environment]::SetEnvironmentVariable(&quot;)</span>
-<span class="nc" id="L61">                        .append(powerShellString(key))</span>
-<span class="nc" id="L62">                        .append(&quot;, &quot;)</span>
-<span class="nc" id="L63">                        .append(powerShellString(value))</span>
-<span class="nc" id="L64">                        .append(&quot;, 'Process')\n&quot;));</span>
-<span class="nc" id="L65">        script.append(&quot;$process = Start-Process -FilePath &quot;)</span>
-<span class="nc" id="L66">                .append(powerShellString(command.getFirst()))</span>
-<span class="nc" id="L67">                .append(&quot; -ArgumentList &quot;)</span>
-<span class="nc" id="L68">                .append(powerShellString(windowsCommandLine(command.subList(1, command.size()))))</span>
-<span class="nc" id="L69">                .append(&quot; -WorkingDirectory &quot;)</span>
-<span class="nc" id="L70">                .append(powerShellString(</span>
-<span class="nc" id="L71">                        workingDirectory.toAbsolutePath().normalize().toString()))</span>
-<span class="nc" id="L72">                .append(&quot; -RedirectStandardOutput &quot;)</span>
-<span class="nc" id="L73">                .append(powerShellString(stdout.toAbsolutePath().normalize().toString()))</span>
-<span class="nc" id="L74">                .append(&quot; -RedirectStandardError &quot;)</span>
-<span class="nc" id="L75">                .append(powerShellString(stderr.toAbsolutePath().normalize().toString()))</span>
-<span class="nc" id="L76">                .append(&quot; -WindowStyle Hidden -PassThru\n&quot;);</span>
-<span class="nc" id="L77">        script.append(&quot;[Console]::Out.WriteLine($process.Id)\n&quot;);</span>
-<span class="nc" id="L78">        return Base64.getEncoder().encodeToString(script.toString().getBytes(StandardCharsets.UTF_16LE));</span>
+<span class="nc bnc" id="L114" title="All 2 branches missed.">        checkArgument(!command.isEmpty(), &quot;command must not be empty&quot;);</span>
+<span class="nc" id="L115">        var script = new StringBuilder();</span>
+<span class="nc" id="L116">        script.append(&quot;$ErrorActionPreference = 'Stop'\n&quot;);</span>
+<span class="nc" id="L117">        script.append(&quot;$ProgressPreference = 'SilentlyContinue'\n&quot;);</span>
+<span class="nc" id="L118">        script.append(&quot;[System.Environment]::SetEnvironmentVariable(&quot;)</span>
+<span class="nc" id="L119">                .append(powerShellString(LocalSetup.INSTALLER_COMPLETION_ENV))</span>
+<span class="nc" id="L120">                .append(&quot;, $null, 'Process')\n&quot;);</span>
+<span class="nc" id="L121">        withoutInstallerCompletionEnvironment(environment)</span>
+<span class="nc" id="L122">                .forEach((key, value) -&gt; script.append(&quot;[System.Environment]::SetEnvironmentVariable(&quot;)</span>
+<span class="nc" id="L123">                        .append(powerShellString(key))</span>
+<span class="nc" id="L124">                        .append(&quot;, &quot;)</span>
+<span class="nc" id="L125">                        .append(powerShellString(value))</span>
+<span class="nc" id="L126">                        .append(&quot;, 'Process')\n&quot;));</span>
+<span class="nc" id="L127">        script.append(&quot;$process = Start-Process -FilePath &quot;)</span>
+<span class="nc" id="L128">                .append(powerShellString(command.getFirst()))</span>
+<span class="nc" id="L129">                .append(&quot; -ArgumentList &quot;)</span>
+<span class="nc" id="L130">                .append(powerShellString(windowsCommandLine(command.subList(1, command.size()))))</span>
+<span class="nc" id="L131">                .append(&quot; -WorkingDirectory &quot;)</span>
+<span class="nc" id="L132">                .append(powerShellString(</span>
+<span class="nc" id="L133">                        workingDirectory.toAbsolutePath().normalize().toString()))</span>
+<span class="nc" id="L134">                .append(&quot; -RedirectStandardOutput &quot;)</span>
+<span class="nc" id="L135">                .append(powerShellString(stdout.toAbsolutePath().normalize().toString()))</span>
+<span class="nc" id="L136">                .append(&quot; -RedirectStandardError &quot;)</span>
+<span class="nc" id="L137">                .append(powerShellString(stderr.toAbsolutePath().normalize().toString()))</span>
+<span class="nc" id="L138">                .append(&quot; -WindowStyle Hidden -PassThru\n&quot;);</span>
+<span class="nc" id="L139">        script.append(&quot;[Console]::Out.WriteLine($process.Id)\n&quot;);</span>
+<span class="nc" id="L140">        return Base64.getEncoder().encodeToString(script.toString().getBytes(StandardCharsets.UTF_16LE));</span>
     }
 
     static String windowsCommandLine(List&lt;String&gt; arguments) {
-<span class="nc" id="L82">        return arguments.stream()</span>
-<span class="nc" id="L83">                .map(WindowsManagedProcessPlatform::windowsArgument)</span>
-<span class="nc" id="L84">                .collect(Collectors.joining(&quot; &quot;));</span>
+<span class="nc" id="L144">        return arguments.stream()</span>
+<span class="nc" id="L145">                .map(WindowsManagedProcessPlatform::windowsArgument)</span>
+<span class="nc" id="L146">                .collect(Collectors.joining(&quot; &quot;));</span>
     }
 
     private static long parsePid(String output) throws IOException {
-<span class="nc" id="L88">        String trimmed = output.trim();</span>
+<span class="nc" id="L150">        String trimmed = output.trim();</span>
         try {
-<span class="nc" id="L90">            return Long.parseLong(trimmed);</span>
-<span class="nc" id="L91">        } catch (NumberFormatException exception) {</span>
-<span class="nc" id="L92">            throw new IOException(&quot;Windows worker launcher did not return a process id: &quot; + output, exception);</span>
+<span class="nc" id="L152">            return Long.parseLong(trimmed);</span>
+<span class="nc" id="L153">        } catch (NumberFormatException exception) {</span>
+<span class="nc" id="L154">            throw new IOException(&quot;Windows worker launcher did not return a process id: &quot; + output, exception);</span>
         }
     }
 
     private static String powershellExecutable() {
-<span class="nc" id="L97">        return &quot;powershell.exe&quot;;</span>
+<span class="nc" id="L159">        return &quot;powershell.exe&quot;;</span>
     }
 
     private static void createParentDirectories(Path path) throws IOException {
-<span class="nc" id="L101">        Path parent = path.toAbsolutePath().normalize().getParent();</span>
-<span class="nc bnc" id="L102" title="All 2 branches missed.">        if (parent != null) {</span>
-<span class="nc" id="L103">            Files.createDirectories(parent);</span>
+<span class="nc" id="L163">        Path parent = path.toAbsolutePath().normalize().getParent();</span>
+<span class="nc bnc" id="L164" title="All 2 branches missed.">        if (parent != null) {</span>
+<span class="nc" id="L165">            Files.createDirectories(parent);</span>
         }
-<span class="nc" id="L105">    }</span>
+<span class="nc" id="L167">    }</span>
 
     private static String powerShellString(String value) {
-<span class="nc" id="L108">        return &quot;'&quot; + value.replace(&quot;'&quot;, &quot;''&quot;) + &quot;'&quot;;</span>
+<span class="nc" id="L170">        return ShellCommandRenderer.argument(value, &quot;powershell&quot;);</span>
     }
 
     private static String windowsArgument(String argument) {
-<span class="nc bnc" id="L112" title="All 2 branches missed.">        if (argument.isEmpty()) {</span>
-<span class="nc" id="L113">            return &quot;\&quot;\&quot;&quot;;</span>
+<span class="nc bnc" id="L174" title="All 2 branches missed.">        if (argument.isEmpty()) {</span>
+<span class="nc" id="L175">            return &quot;\&quot;\&quot;&quot;;</span>
         }
-<span class="nc" id="L115">        boolean needsQuoting =</span>
-<span class="nc bnc" id="L116" title="All 4 branches missed.">                argument.chars().anyMatch(character -&gt; Character.isWhitespace(character) || character == '&quot;');</span>
-<span class="nc bnc" id="L117" title="All 2 branches missed.">        if (!needsQuoting) {</span>
-<span class="nc" id="L118">            return argument;</span>
+<span class="nc" id="L177">        boolean needsQuoting =</span>
+<span class="nc bnc" id="L178" title="All 4 branches missed.">                argument.chars().anyMatch(character -&gt; Character.isWhitespace(character) || character == '&quot;');</span>
+<span class="nc bnc" id="L179" title="All 2 branches missed.">        if (!needsQuoting) {</span>
+<span class="nc" id="L180">            return argument;</span>
         }
-<span class="nc" id="L120">        var quoted = new StringBuilder(&quot;\&quot;&quot;);</span>
-<span class="nc" id="L121">        int backslashes = 0;</span>
-<span class="nc bnc" id="L122" title="All 2 branches missed.">        for (int i = 0; i &lt; argument.length(); i++) {</span>
-<span class="nc" id="L123">            char character = argument.charAt(i);</span>
-<span class="nc bnc" id="L124" title="All 2 branches missed.">            if (character == '\\') {</span>
-<span class="nc" id="L125">                backslashes++;</span>
-<span class="nc bnc" id="L126" title="All 2 branches missed.">            } else if (character == '&quot;') {</span>
-<span class="nc" id="L127">                quoted.repeat(&quot;\\&quot;, backslashes * 2 + 1).append('&quot;');</span>
-<span class="nc" id="L128">                backslashes = 0;</span>
+<span class="nc" id="L182">        var quoted = new StringBuilder(&quot;\&quot;&quot;);</span>
+<span class="nc" id="L183">        int backslashes = 0;</span>
+<span class="nc bnc" id="L184" title="All 2 branches missed.">        for (int i = 0; i &lt; argument.length(); i++) {</span>
+<span class="nc" id="L185">            char character = argument.charAt(i);</span>
+<span class="nc bnc" id="L186" title="All 2 branches missed.">            if (character == '\\') {</span>
+<span class="nc" id="L187">                backslashes++;</span>
+<span class="nc bnc" id="L188" title="All 2 branches missed.">            } else if (character == '&quot;') {</span>
+<span class="nc" id="L189">                quoted.repeat(&quot;\\&quot;, backslashes * 2 + 1).append('&quot;');</span>
+<span class="nc" id="L190">                backslashes = 0;</span>
             } else {
-<span class="nc" id="L130">                quoted.repeat(&quot;\\&quot;, backslashes).append(character);</span>
-<span class="nc" id="L131">                backslashes = 0;</span>
+<span class="nc" id="L192">                quoted.repeat(&quot;\\&quot;, backslashes).append(character);</span>
+<span class="nc" id="L193">                backslashes = 0;</span>
             }
         }
-<span class="nc" id="L134">        quoted.repeat(&quot;\\&quot;, backslashes * 2).append('&quot;');</span>
-<span class="nc" id="L135">        return quoted.toString();</span>
+<span class="nc" id="L196">        quoted.repeat(&quot;\\&quot;, backslashes * 2).append('&quot;');</span>
+<span class="nc" id="L197">        return quoted.toString();</span>
     }
 }
 </pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

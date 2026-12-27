@@ -1,36 +1,105 @@
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>WindowsManagedProcessPlatformTest.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.setup</a> &gt; <span class="el_source">WindowsManagedProcessPlatformTest.java</span></div><h1>WindowsManagedProcessPlatformTest.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.setup;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
-<span class="nc" id="L13">final class WindowsManagedProcessPlatformTest {</span>
+<span class="nc" id="L19">final class WindowsManagedProcessPlatformTest {</span>
     @TempDir
     Path tempDir;
+
+    @EnabledOnOs(OS.WINDOWS)
+    @Test
+    void nativeExitWaitTimesOutWithoutSignallingALiveProcess() {
+        // given
+<span class="nc" id="L27">        var process = ProcessHandle.current();</span>
+<span class="nc" id="L28">        var platform = new WindowsManagedProcessPlatform();</span>
+
+        // when
+<span class="nc" id="L31">        boolean exited = platform.awaitExited(List.of(process.pid()), Duration.ZERO);</span>
+
+        // then
+<span class="nc" id="L34">        assertThat(exited).as(&quot;a live process has not signalled its exit&quot;).isFalse();</span>
+<span class="nc" id="L35">        assertThat(process.isAlive()).as(&quot;waiting never signals the process&quot;).isTrue();</span>
+<span class="nc" id="L36">    }</span>
+
+    @Test
+    void longClasspathRemainsInTheLauncherEnvironment() {
+        // given
+<span class="nc" id="L41">        String classpath = &quot;C:\\Users\\owner\\Symphony install\\lib\\dependency.jar;&quot;.repeat(400);</span>
+
+        // when
+<span class="nc" id="L44">        ProcessBuilder launcher = WindowsManagedProcessPlatform.launcher(</span>
+<span class="nc" id="L45">                List.of(&quot;java.exe&quot;, &quot;HelperMain&quot;),</span>
+                tempDir,
+<span class="nc" id="L47">                Map.of(&quot;CLASSPATH&quot;, classpath),</span>
+<span class="nc" id="L48">                tempDir.resolve(&quot;stdout.log&quot;),</span>
+<span class="nc" id="L49">                tempDir.resolve(&quot;stderr.log&quot;));</span>
+
+        // then
+<span class="nc" id="L52">        assertThat(launcher.environment().get(&quot;CLASSPATH&quot;)).isEqualTo(classpath);</span>
+<span class="nc" id="L53">        assertThat(launcher.command().getLast()).hasSizeLessThan(32767);</span>
+<span class="nc" id="L54">        assertThat(decode(launcher.command().getLast())).doesNotContain(classpath);</span>
+<span class="nc" id="L55">    }</span>
+
+    @Test
+    void readsProcessArgumentsThroughTheNativeQuery() {
+        // given
+<span class="nc" id="L60">        var runner = mock(CommandRunner.class);</span>
+<span class="nc" id="L61">        when(runner.run(any(String[].class)))</span>
+<span class="nc" id="L62">                .thenReturn(new CommandResult(0, &quot;[\&quot;java.exe\&quot;,\&quot;-Dmarker=path with spaces\&quot;,\&quot;HelperMain\&quot;]&quot;));</span>
+<span class="nc" id="L63">        var platform = new WindowsManagedProcessPlatform(runner);</span>
+
+        // when
+<span class="nc" id="L66">        var arguments = platform.commandArguments(12345);</span>
+
+        // then
+<span class="nc" id="L69">        assertThat(arguments).hasValue(List.of(&quot;java.exe&quot;, &quot;-Dmarker=path with spaces&quot;, &quot;HelperMain&quot;));</span>
+<span class="nc" id="L70">    }</span>
+
+    @Test
+    void malformedProcessArgumentsYieldNoProcessIdentity() {
+        // given
+<span class="nc" id="L75">        var runner = mock(CommandRunner.class);</span>
+<span class="nc" id="L76">        when(runner.run(any(String[].class))).thenReturn(new CommandResult(0, &quot;java.exe HelperMain&quot;));</span>
+<span class="nc" id="L77">        var platform = new WindowsManagedProcessPlatform(runner);</span>
+
+        // when
+<span class="nc" id="L80">        var arguments = platform.commandArguments(12345);</span>
+
+        // then
+<span class="nc" id="L83">        assertThat(arguments).isEmpty();</span>
+<span class="nc" id="L84">    }</span>
 
     @Test
     void launcherUsesDetachedStartProcessAndReturnsWorkerPid() {
         // given
-<span class="nc" id="L20">        Path workingDirectory = tempDir.resolve(&quot;app with spaces&quot;);</span>
-<span class="nc" id="L21">        Path stdout = tempDir.resolve(&quot;state/worker out.log&quot;);</span>
-<span class="nc" id="L22">        Path stderr = tempDir.resolve(&quot;state/worker err.log&quot;);</span>
+<span class="nc" id="L89">        Path workingDirectory = tempDir.resolve(&quot;app with spaces&quot;);</span>
+<span class="nc" id="L90">        Path stdout = tempDir.resolve(&quot;state/worker out.log&quot;);</span>
+<span class="nc" id="L91">        Path stderr = tempDir.resolve(&quot;state/worker err.log&quot;);</span>
 
         // when
-<span class="nc" id="L25">        String script = decode(WindowsManagedProcessPlatform.encodedStartProcessScript(</span>
-<span class="nc" id="L26">                List.of(</span>
+<span class="nc" id="L94">        String script = decode(WindowsManagedProcessPlatform.encodedStartProcessScript(</span>
+<span class="nc" id="L95">                List.of(</span>
                         &quot;C:/Program Files/Java/bin/java.exe&quot;,
                         &quot;-Dsymphony.trello.managed.app_home=C:/Program Files/Symphony/app&quot;,
                         &quot;-jar&quot;,
                         &quot;target/quarkus app/quarkus-run.jar&quot;,
                         &quot;C:/Users/Fran/workflows/WORKFLOW.md&quot;),
                 workingDirectory,
-<span class="nc" id="L33">                Map.of(</span>
+<span class="nc" id="L102">                Map.of(</span>
                         &quot;SYMPHONY_TRELLO_DOTENV&quot;,
                         &quot;C:/Users/Fran/config/.env&quot;,
                         LocalSetup.INSTALLER_COMPLETION_ENV,
@@ -39,51 +108,52 @@ import org.junit.jupiter.api.io.TempDir;
                 stderr));
 
         // then
-<span class="nc" id="L42">        assertThat(script)</span>
-<span class="nc" id="L43">                .contains(</span>
+<span class="nc" id="L111">        assertThat(script)</span>
+<span class="nc" id="L112">                .contains(</span>
                         &quot;$ErrorActionPreference = 'Stop'&quot;,
+                        &quot;$ProgressPreference = 'SilentlyContinue'&quot;,
                         &quot;[System.Environment]::SetEnvironmentVariable('SYMPHONY_TRELLO_INSTALLER_COMPLETION', $null, 'Process')&quot;,
                         &quot;[System.Environment]::SetEnvironmentVariable('SYMPHONY_TRELLO_DOTENV', 'C:/Users/Fran/config/.env', 'Process')&quot;,
                         &quot;$process = Start-Process -FilePath 'C:/Program Files/Java/bin/java.exe'&quot;,
                         &quot;-WorkingDirectory '&quot;
-<span class="nc" id="L49">                                + workingDirectory.toAbsolutePath().normalize() + &quot;'&quot;,</span>
-<span class="nc" id="L50">                        &quot;-RedirectStandardOutput '&quot; + stdout.toAbsolutePath().normalize() + &quot;'&quot;,</span>
-<span class="nc" id="L51">                        &quot;-RedirectStandardError '&quot; + stderr.toAbsolutePath().normalize() + &quot;'&quot;,</span>
+<span class="nc" id="L119">                                + workingDirectory.toAbsolutePath().normalize() + &quot;'&quot;,</span>
+<span class="nc" id="L120">                        &quot;-RedirectStandardOutput '&quot; + stdout.toAbsolutePath().normalize() + &quot;'&quot;,</span>
+<span class="nc" id="L121">                        &quot;-RedirectStandardError '&quot; + stderr.toAbsolutePath().normalize() + &quot;'&quot;,</span>
                         &quot;-WindowStyle Hidden -PassThru&quot;,
                         &quot;[Console]::Out.WriteLine($process.Id)&quot;)
-<span class="nc" id="L54">                .contains(</span>
+<span class="nc" id="L124">                .contains(</span>
                         &quot;-ArgumentList '\&quot;-Dsymphony.trello.managed.app_home=C:/Program Files/Symphony/app\&quot; -jar \&quot;target/quarkus app/quarkus-run.jar\&quot; C:/Users/Fran/workflows/WORKFLOW.md'&quot;)
-<span class="nc" id="L56">                .doesNotContain(&quot;'SYMPHONY_TRELLO_INSTALLER_COMPLETION', 'defer'&quot;);</span>
-<span class="nc" id="L57">    }</span>
+<span class="nc" id="L126">                .doesNotContain(&quot;'SYMPHONY_TRELLO_INSTALLER_COMPLETION', 'defer'&quot;);</span>
+<span class="nc" id="L127">    }</span>
 
     @Test
     void redirectedWorkerLogsAreRewrittenByStartProcess() {
         // given
-<span class="nc" id="L62">        var platform = new WindowsManagedProcessPlatform();</span>
+<span class="nc" id="L132">        var platform = new WindowsManagedProcessPlatform();</span>
 
         // when
-<span class="nc" id="L65">        boolean appendsToExistingLogs = platform.appendsToExistingLogs();</span>
+<span class="nc" id="L135">        boolean appendsToExistingLogs = platform.appendsToExistingLogs();</span>
 
         // then
-<span class="nc" id="L68">        assertThat(appendsToExistingLogs)</span>
-<span class="nc" id="L69">                .as(&quot;PowerShell Start-Process rewrites redirected worker logs&quot;)</span>
-<span class="nc" id="L70">                .isFalse();</span>
-<span class="nc" id="L71">    }</span>
+<span class="nc" id="L138">        assertThat(appendsToExistingLogs)</span>
+<span class="nc" id="L139">                .as(&quot;PowerShell Start-Process rewrites redirected worker logs&quot;)</span>
+<span class="nc" id="L140">                .isFalse();</span>
+<span class="nc" id="L141">    }</span>
 
     @Test
     void windowsCommandLineQuotesEmptyWhitespaceAndEmbeddedQuotes() {
         // given
-<span class="nc" id="L76">        List&lt;String&gt; arguments = List.of(&quot;&quot;, &quot;plain&quot;, &quot;has space&quot;, &quot;quote\&quot;inside&quot;, &quot;C:\\path with spaces\\&quot;);</span>
+<span class="nc" id="L146">        List&lt;String&gt; arguments = List.of(&quot;&quot;, &quot;plain&quot;, &quot;has space&quot;, &quot;quote\&quot;inside&quot;, &quot;C:\\path with spaces\\&quot;);</span>
 
         // when
-<span class="nc" id="L79">        String commandLine = WindowsManagedProcessPlatform.windowsCommandLine(arguments);</span>
+<span class="nc" id="L149">        String commandLine = WindowsManagedProcessPlatform.windowsCommandLine(arguments);</span>
 
         // then
-<span class="nc" id="L82">        assertThat(commandLine).isEqualTo(&quot;\&quot;\&quot; plain \&quot;has space\&quot; \&quot;quote\\\&quot;inside\&quot; \&quot;C:\\path with spaces\\\\\&quot;&quot;);</span>
-<span class="nc" id="L83">    }</span>
+<span class="nc" id="L152">        assertThat(commandLine).isEqualTo(&quot;\&quot;\&quot; plain \&quot;has space\&quot; \&quot;quote\\\&quot;inside\&quot; \&quot;C:\\path with spaces\\\\\&quot;&quot;);</span>
+<span class="nc" id="L153">    }</span>
 
     private static String decode(String encodedCommand) {
-<span class="nc" id="L86">        return new String(Base64.getDecoder().decode(encodedCommand), StandardCharsets.UTF_16LE);</span>
+<span class="nc" id="L156">        return new String(Base64.getDecoder().decode(encodedCommand), StandardCharsets.UTF_16LE);</span>
     }
 }
 </pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

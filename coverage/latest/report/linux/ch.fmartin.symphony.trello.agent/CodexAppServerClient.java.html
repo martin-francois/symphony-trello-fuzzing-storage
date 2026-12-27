@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>CodexAppServerClient.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.agent</a> &gt; <span class="el_source">CodexAppServerClient.java</span></div><h1>CodexAppServerClient.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.agent;
 
+import ch.fmartin.symphony.trello.config.ConfigException;
 import ch.fmartin.symphony.trello.config.EffectiveConfig;
 import ch.fmartin.symphony.trello.domain.Card;
 import ch.fmartin.symphony.trello.process.ProcessEnvironment;
 import ch.fmartin.symphony.trello.process.RuntimeProcessShutdown;
 import ch.fmartin.symphony.trello.time.ApplicationClock;
-import ch.fmartin.symphony.trello.workflow.CodexSandboxPolicy;
 import ch.fmartin.symphony.trello.workspace.WorkspaceManager;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -40,21 +40,25 @@ import tools.jackson.databind.node.ObjectNode;
 public class CodexAppServerClient {
 <span class="nc" id="L41">    private static final Logger LOG = Logger.getLogger(CodexAppServerClient.class);</span>
 
+    /// With paths that the agent must not read, Codex 0.180.0 checks files in dozens of short sandboxed
+    /// processes before it answers `thread/start`. On a busy machine that took almost 5 seconds.
+<span class="nc" id="L45">    static final Duration MINIMUM_SANDBOXED_THREAD_START_TIMEOUT = Duration.ofMinutes(1);</span>
+
     private final ObjectMapper json;
     private final TrelloHandoffToolHandler trelloTools;
     private final Clock clock;
-<span class="nc" id="L46">    private final Map&lt;String, RateLimitState&gt; rateLimitsByCodexCommand = new ConcurrentHashMap&lt;&gt;();</span>
+<span class="nc" id="L50">    private final Map&lt;String, RateLimitState&gt; rateLimitsByCodexCommand = new ConcurrentHashMap&lt;&gt;();</span>
 
     public CodexAppServerClient(ObjectMapper json, TrelloHandoffToolHandler trelloTools) {
-<span class="nc" id="L49">        this(json, trelloTools, ApplicationClock.systemUtc());</span>
-<span class="nc" id="L50">    }</span>
+<span class="nc" id="L53">        this(json, trelloTools, ApplicationClock.systemUtc());</span>
+<span class="nc" id="L54">    }</span>
 
     @Inject
-<span class="nc" id="L53">    public CodexAppServerClient(ObjectMapper json, TrelloHandoffToolHandler trelloTools, Clock clock) {</span>
-<span class="nc" id="L54">        this.json = json;</span>
-<span class="nc" id="L55">        this.trelloTools = trelloTools;</span>
-<span class="nc" id="L56">        this.clock = clock;</span>
-<span class="nc" id="L57">    }</span>
+<span class="nc" id="L57">    public CodexAppServerClient(ObjectMapper json, TrelloHandoffToolHandler trelloTools, Clock clock) {</span>
+<span class="nc" id="L58">        this.json = json;</span>
+<span class="nc" id="L59">        this.trelloTools = trelloTools;</span>
+<span class="nc" id="L60">        this.clock = clock;</span>
+<span class="nc" id="L61">    }</span>
 
     public AgentRunResult runTurn(
             EffectiveConfig config,
@@ -63,7 +67,7 @@ public class CodexAppServerClient {
             String prompt,
             String workerIdentity,
             AgentEventListener listener) {
-<span class="nc" id="L66">        return runSession(config, card, workspace, prompt, workerIdentity, listener, turn -&gt; TurnDecision.stop());</span>
+<span class="nc" id="L70">        return runSession(config, card, workspace, prompt, workerIdentity, listener, turn -&gt; TurnDecision.stop());</span>
     }
 
     public AgentRunResult runSession(
@@ -74,130 +78,140 @@ public class CodexAppServerClient {
             String workerIdentity,
             AgentEventListener listener,
             TurnController controller) {
-<span class="nc" id="L77">        WorkspaceManager.requireInsideRoot(config.workspace().root(), workspace);</span>
+<span class="nc" id="L81">        WorkspaceManager.requireInsideRoot(config.workspace().root(), workspace);</span>
         Process process;
         try {
-<span class="nc" id="L80">            ProcessBuilder processBuilder = new ProcessBuilder(</span>
-<span class="nc" id="L81">                            &quot;bash&quot;, &quot;-lc&quot;, config.codex().command())</span>
-<span class="nc" id="L82">                    .directory(workspace.toFile())</span>
-<span class="nc" id="L83">                    .redirectError(ProcessBuilder.Redirect.PIPE);</span>
-<span class="nc" id="L84">            ProcessEnvironment.removeDefaultSecrets(processBuilder);</span>
-<span class="nc" id="L85">            ProcessEnvironment.limitGitDiscovery(</span>
-<span class="nc" id="L86">                    processBuilder, config.workspace().root());</span>
-<span class="nc" id="L87">            process = processBuilder.start();</span>
-<span class="nc" id="L88">        } catch (IOException e) {</span>
-<span class="nc" id="L89">            return AgentRunResult.fail(&quot;codex_not_found: &quot; + e.getMessage());</span>
-<span class="nc" id="L90">        }</span>
+<span class="nc" id="L84">            ProcessBuilder processBuilder = new ProcessBuilder(</span>
+<span class="nc" id="L85">                            &quot;bash&quot;, &quot;-c&quot;, config.codex().command())</span>
+<span class="nc" id="L86">                    .directory(workspace.toFile())</span>
+<span class="nc" id="L87">                    .redirectError(ProcessBuilder.Redirect.PIPE);</span>
+<span class="nc" id="L88">            ProcessEnvironment.removeSecrets(processBuilder, config);</span>
+<span class="nc" id="L89">            ProcessEnvironment.limitGitDiscovery(</span>
+<span class="nc" id="L90">                    processBuilder, config.workspace().root());</span>
+<span class="nc" id="L91">            process = processBuilder.start();</span>
+<span class="nc" id="L92">        } catch (IOException e) {</span>
+<span class="nc" id="L93">            return AgentRunResult.fail(&quot;codex_not_found: &quot; + e.getMessage());</span>
+<span class="nc" id="L94">        }</span>
 
-<span class="nc" id="L92">        try (var session = new AppServerSession(process, config, card, workerIdentity, listener)) {</span>
-<span class="nc" id="L93">            ObjectNode capabilities = object();</span>
-<span class="nc bnc" id="L94" title="All 2 branches missed.">            if (trelloTools.shouldEnableExperimentalApi(config)) {</span>
-<span class="nc" id="L95">                capabilities.put(&quot;experimentalApi&quot;, true);</span>
-            }
-<span class="nc" id="L97">            session.start();</span>
-<span class="nc" id="L98">            JsonNode init = request(</span>
+<span class="nc" id="L96">        try (var session = new AppServerSession(process, config, card, workerIdentity, listener)) {</span>
+<span class="nc" id="L97">            var permissions = CodexPermissions.forSession(json, config, workspace);</span>
+<span class="nc" id="L98">            ObjectNode capabilities = object();</span>
+<span class="nc" id="L99">            capabilities.put(&quot;experimentalApi&quot;, true);</span>
+<span class="nc" id="L100">            session.start();</span>
+<span class="nc" id="L101">            JsonNode init = request(</span>
                     session,
                     &quot;initialize&quot;,
-<span class="nc" id="L101">                    object(</span>
+<span class="nc" id="L104">                    object(</span>
                             &quot;clientInfo&quot;,
-<span class="nc" id="L103">                            object(&quot;name&quot;, &quot;symphony-trello&quot;, &quot;version&quot;, &quot;0.1.0&quot;),</span>
+<span class="nc" id="L106">                            object(&quot;name&quot;, &quot;symphony-trello&quot;, &quot;version&quot;, &quot;0.1.0&quot;),</span>
                             &quot;capabilities&quot;,
                             capabilities),
-<span class="nc" id="L106">                    config.codex().readTimeout());</span>
-<span class="nc" id="L107">            LOG.debugf(</span>
+<span class="nc" id="L109">                    config.codex().readTimeout());</span>
+<span class="nc" id="L110">            LOG.debugf(</span>
                     &quot;codex_initialize outcome=completed user_agent=%s&quot;,
-<span class="nc" id="L109">                    init.path(&quot;userAgent&quot;).asString(&quot;&quot;));</span>
-<span class="nc" id="L110">            session.notify(&quot;initialized&quot;);</span>
+<span class="nc" id="L112">                    init.path(&quot;userAgent&quot;).asString(&quot;&quot;));</span>
+<span class="nc" id="L113">            session.notify(&quot;initialized&quot;);</span>
 
-<span class="nc" id="L112">            JsonNode thread = request(</span>
+<span class="nc" id="L115">            JsonNode thread = request(</span>
                     session,
                     &quot;thread/start&quot;,
-<span class="nc" id="L115">                    threadStartParams(config, workspace),</span>
-<span class="nc" id="L116">                    config.codex().readTimeout());</span>
-<span class="nc" id="L117">            String threadId = thread.at(&quot;/thread/id&quot;).asString(null);</span>
-<span class="nc bnc" id="L118" title="All 2 branches missed.">            if (threadId == null) {</span>
-<span class="nc" id="L119">                return AgentRunResult.fail(&quot;codex_protocol_error: missing thread id&quot;);</span>
+<span class="nc" id="L118">                    threadStartParams(config, workspace, permissions),</span>
+<span class="nc" id="L119">                    threadStartTimeout(config.codex()));</span>
+<span class="nc" id="L120">            permissions.requireSelected(thread);</span>
+<span class="nc" id="L121">            String threadId = thread.at(&quot;/thread/id&quot;).asString(null);</span>
+<span class="nc bnc" id="L122" title="All 2 branches missed.">            if (threadId == null) {</span>
+<span class="nc" id="L123">                return AgentRunResult.fail(&quot;codex_protocol_error: missing thread id&quot;);</span>
             }
 
-<span class="nc" id="L122">            String nextPrompt = prompt;</span>
-<span class="nc" id="L123">            int turnNumber = 0;</span>
-<span class="nc bnc" id="L124" title="All 2 branches missed.">            while (nextPrompt != null) {</span>
-<span class="nc" id="L125">                turnNumber++;</span>
-<span class="nc" id="L126">                session.currentTurn = new CompletableFuture&lt;&gt;();</span>
-<span class="nc" id="L127">                JsonNode turn = request(</span>
+<span class="nc" id="L126">            String nextPrompt = prompt;</span>
+<span class="nc" id="L127">            int turnNumber = 0;</span>
+<span class="nc bnc" id="L128" title="All 2 branches missed.">            while (nextPrompt != null) {</span>
+<span class="nc" id="L129">                turnNumber++;</span>
+<span class="nc" id="L130">                session.currentTurn = new CompletableFuture&lt;&gt;();</span>
+<span class="nc" id="L131">                JsonNode turn = request(</span>
                         session,
                         &quot;turn/start&quot;,
-<span class="nc" id="L130">                        turnStartParams(config, threadId, workspace, nextPrompt),</span>
-<span class="nc" id="L131">                        config.codex().readTimeout());</span>
-<span class="nc" id="L132">                String turnId = turn.at(&quot;/turn/id&quot;).asString(null);</span>
-<span class="nc bnc" id="L133" title="All 2 branches missed.">                if (turnId == null) {</span>
-<span class="nc" id="L134">                    return AgentRunResult.fail(&quot;codex_protocol_error: missing turn id&quot;);</span>
+<span class="nc" id="L134">                        turnStartParams(config, threadId, workspace, nextPrompt, permissions),</span>
+<span class="nc" id="L135">                        config.codex().readTimeout());</span>
+<span class="nc" id="L136">                String turnId = turn.at(&quot;/turn/id&quot;).asString(null);</span>
+<span class="nc bnc" id="L137" title="All 2 branches missed.">                if (turnId == null) {</span>
+<span class="nc" id="L138">                    return AgentRunResult.fail(&quot;codex_protocol_error: missing turn id&quot;);</span>
                 }
-<span class="nc" id="L136">                listener.onEvent(event(</span>
-<span class="nc bnc" id="L137" title="All 2 branches missed.">                        turnNumber == 1 ? &quot;session_started&quot; : &quot;session_continued&quot;,</span>
+<span class="nc" id="L140">                listener.onEvent(event(</span>
+<span class="nc bnc" id="L141" title="All 2 branches missed.">                        turnNumber == 1 ? &quot;session_started&quot; : &quot;session_continued&quot;,</span>
                         workerIdentity,
-<span class="nc" id="L139">                        process.pid(),</span>
+<span class="nc" id="L143">                        process.pid(),</span>
                         threadId,
                         turnId,
                         null,
-<span class="nc" id="L143">                        Map.of(),</span>
+<span class="nc" id="L147">                        Map.of(),</span>
                         turn));
-<span class="nc" id="L145">                session.currentTurn.complete(new TurnIdentity(threadId, turnId));</span>
+<span class="nc" id="L149">                session.currentTurn.complete(new TurnIdentity(threadId, turnId));</span>
 
                 JsonNode completed;
                 try {
-<span class="nc" id="L149">                    completed =</span>
-<span class="nc" id="L150">                            session.awaitTurnCompleted(turnId, config.codex().turnTimeout());</span>
-<span class="nc" id="L151">                } catch (TimeoutException e) {</span>
-<span class="nc" id="L152">                    return AgentRunResult.fail(&quot;turn_timeout: &quot; + e.getMessage());</span>
-<span class="nc" id="L153">                }</span>
-<span class="nc" id="L154">                JsonNode completedTurn = completed.path(&quot;turn&quot;);</span>
-<span class="nc" id="L155">                JsonNode error = completedTurn.path(&quot;error&quot;);</span>
-<span class="nc" id="L156">                String status = completedTurn.path(&quot;status&quot;).asString(&quot;&quot;);</span>
-<span class="nc bnc" id="L157" title="All 2 branches missed.">                if (&quot;interrupted&quot;.equals(status)) {</span>
-<span class="nc" id="L158">                    return AgentRunResult.fail(&quot;turn_interrupted: &quot; + turnFailureSummary(completedTurn, completed));</span>
+<span class="nc" id="L153">                    completed =</span>
+<span class="nc" id="L154">                            session.awaitTurnCompleted(turnId, config.codex().turnTimeout());</span>
+<span class="nc" id="L155">                } catch (TimeoutException e) {</span>
+<span class="nc" id="L156">                    return AgentRunResult.fail(&quot;turn_timeout: &quot; + e.getMessage());</span>
+<span class="nc" id="L157">                }</span>
+<span class="nc" id="L158">                JsonNode completedTurn = completed.path(&quot;turn&quot;);</span>
+<span class="nc" id="L159">                JsonNode error = completedTurn.path(&quot;error&quot;);</span>
+<span class="nc" id="L160">                String status = completedTurn.path(&quot;status&quot;).asString(&quot;&quot;);</span>
+<span class="nc bnc" id="L161" title="All 2 branches missed.">                if (&quot;interrupted&quot;.equals(status)) {</span>
+<span class="nc" id="L162">                    return AgentRunResult.fail(&quot;turn_interrupted: &quot; + turnFailureSummary(completedTurn, completed));</span>
                 }
-<span class="nc bnc" id="L160" title="All 4 branches missed.">                if (!error.isMissingNode() &amp;&amp; !error.isNull()) {</span>
-<span class="nc" id="L161">                    return turnFailureResult(&quot;turn_failed&quot;, error, session);</span>
+<span class="nc bnc" id="L164" title="All 4 branches missed.">                if (!error.isMissingNode() &amp;&amp; !error.isNull()) {</span>
+<span class="nc" id="L165">                    return turnFailureResult(&quot;turn_failed&quot;, error, session);</span>
                 }
-<span class="nc bnc" id="L163" title="All 2 branches missed.">                if (&quot;failed&quot;.equals(status)) {</span>
-<span class="nc" id="L164">                    return AgentRunResult.fail(&quot;turn_failed: &quot; + turnFailureSummary(completedTurn, completed));</span>
+<span class="nc bnc" id="L167" title="All 2 branches missed.">                if (&quot;failed&quot;.equals(status)) {</span>
+<span class="nc" id="L168">                    return AgentRunResult.fail(&quot;turn_failed: &quot; + turnFailureSummary(completedTurn, completed));</span>
                 }
-<span class="nc" id="L166">                listener.onSuccessfulTurn(threadId, turnId);</span>
-<span class="nc bnc" id="L167" title="All 2 branches missed.">                if (session.handoffSucceeded) {</span>
-<span class="nc" id="L168">                    break;</span>
+<span class="nc" id="L170">                listener.onSuccessfulTurn(threadId, turnId);</span>
+<span class="nc bnc" id="L171" title="All 2 branches missed.">                if (session.handoffSucceeded) {</span>
+<span class="nc" id="L172">                    break;</span>
                 }
-<span class="nc" id="L170">                TurnDecision decision = controller.afterSuccessfulTurn(turnNumber);</span>
-<span class="nc bnc" id="L171" title="All 2 branches missed.">                if (decision.failureReason() != null) {</span>
-<span class="nc" id="L172">                    return AgentRunResult.fail(decision.failureReason());</span>
+<span class="nc" id="L174">                TurnDecision decision = controller.afterSuccessfulTurn(turnNumber);</span>
+<span class="nc bnc" id="L175" title="All 2 branches missed.">                if (decision.failureReason() != null) {</span>
+<span class="nc" id="L176">                    return AgentRunResult.fail(decision.failureReason());</span>
                 }
-<span class="nc" id="L174">                nextPrompt = decision.nextPrompt();</span>
-<span class="nc" id="L175">            }</span>
-<span class="nc" id="L176">            return AgentRunResult.ok();</span>
-<span class="nc" id="L177">        } catch (Exception e) {</span>
-<span class="nc" id="L178">            return sessionFailure(e);</span>
+<span class="nc" id="L178">                nextPrompt = decision.nextPrompt();</span>
+<span class="nc" id="L179">            }</span>
+<span class="nc" id="L180">            return AgentRunResult.ok();</span>
+<span class="nc" id="L181">        } catch (Exception e) {</span>
+<span class="nc" id="L182">            return sessionFailure(e);</span>
         }
     }
 
+    static Duration threadStartTimeout(EffectiveConfig.CodexConfig codex) {
+<span class="nc" id="L187">        Duration configured = codex.readTimeout();</span>
+<span class="nc bnc" id="L188" title="All 4 branches missed.">        return codex.bypassesSandbox() || configured.compareTo(MINIMUM_SANDBOXED_THREAD_START_TIMEOUT) &gt; 0</span>
+<span class="nc" id="L189">                ? configured</span>
+<span class="nc" id="L190">                : MINIMUM_SANDBOXED_THREAD_START_TIMEOUT;</span>
+    }
+
     static AgentRunResult sessionFailure(Exception failure) {
-<span class="nc bnc" id="L183" title="All 2 branches missed.">        if (failure instanceof RuntimeProcessShutdown.UnconfirmedExitException) {</span>
-<span class="nc" id="L184">            return AgentRunResult.shutdownIncomplete(failure.getMessage());</span>
+<span class="nc bnc" id="L194" title="All 2 branches missed.">        if (failure instanceof RuntimeProcessShutdown.UnconfirmedExitException) {</span>
+<span class="nc" id="L195">            return AgentRunResult.shutdownIncomplete(failure.getMessage());</span>
         }
-<span class="nc bnc" id="L186" title="All 2 branches missed.">        for (Throwable suppressed : failure.getSuppressed()) {</span>
-<span class="nc bnc" id="L187" title="All 2 branches missed.">            if (suppressed instanceof RuntimeProcessShutdown.UnconfirmedExitException) {</span>
-<span class="nc" id="L188">                return AgentRunResult.shutdownIncomplete(suppressed.getMessage());</span>
+<span class="nc bnc" id="L197" title="All 2 branches missed.">        for (Throwable suppressed : failure.getSuppressed()) {</span>
+<span class="nc bnc" id="L198" title="All 2 branches missed.">            if (suppressed instanceof RuntimeProcessShutdown.UnconfirmedExitException) {</span>
+<span class="nc" id="L199">                return AgentRunResult.shutdownIncomplete(suppressed.getMessage());</span>
             }
         }
-<span class="nc bnc" id="L191" title="All 2 branches missed.">        if (failure instanceof CodexAppServerTerminalException terminal) {</span>
-<span class="nc bnc" id="L192" title="All 2 branches missed.">            return terminal.failureCategory() == AgentRunResult.FailureCategory.CODEX_USAGE_LIMIT</span>
-<span class="nc" id="L193">                    ? AgentRunResult.codexUsageLimit(</span>
-<span class="nc" id="L194">                            terminal.code() + &quot;: &quot; + terminal.getMessage(), terminal.retryNotBefore())</span>
-<span class="nc" id="L195">                    : AgentRunResult.fail(terminal.code() + &quot;: &quot; + terminal.getMessage());</span>
+<span class="nc bnc" id="L202" title="All 2 branches missed.">        if (failure instanceof CodexAppServerTerminalException terminal) {</span>
+<span class="nc bnc" id="L203" title="All 2 branches missed.">            return terminal.failureCategory() == AgentRunResult.FailureCategory.CODEX_USAGE_LIMIT</span>
+<span class="nc" id="L204">                    ? AgentRunResult.codexUsageLimit(</span>
+<span class="nc" id="L205">                            terminal.code() + &quot;: &quot; + terminal.getMessage(), terminal.retryNotBefore())</span>
+<span class="nc" id="L206">                    : AgentRunResult.fail(terminal.code() + &quot;: &quot; + terminal.getMessage());</span>
         }
-<span class="nc bnc" id="L197" title="All 2 branches missed.">        if (failure instanceof TimeoutException) {</span>
-<span class="nc" id="L198">            return AgentRunResult.fail(&quot;response_timeout: &quot; + failure.getMessage());</span>
+<span class="nc bnc" id="L208" title="All 2 branches missed.">        if (failure instanceof ConfigException refusal) {</span>
+<span class="nc" id="L209">            return AgentRunResult.fail(refusal.code() + &quot;: &quot; + refusal.getMessage());</span>
         }
-<span class="nc" id="L200">        return AgentRunResult.fail(&quot;codex_protocol_error: &quot; + failure.getMessage());</span>
+<span class="nc bnc" id="L211" title="All 2 branches missed.">        if (failure instanceof TimeoutException) {</span>
+<span class="nc" id="L212">            return AgentRunResult.fail(&quot;response_timeout: &quot; + failure.getMessage());</span>
+        }
+<span class="nc" id="L214">        return AgentRunResult.fail(&quot;codex_protocol_error: &quot; + failure.getMessage());</span>
     }
 
     @FunctionalInterface
@@ -205,17 +219,17 @@ public class CodexAppServerClient {
         TurnDecision afterSuccessfulTurn(int completedTurns);
     }
 
-<span class="nc" id="L208">    public record TurnDecision(String nextPrompt, String failureReason) {</span>
+<span class="nc" id="L222">    public record TurnDecision(String nextPrompt, String failureReason) {</span>
         public static TurnDecision stop() {
-<span class="nc" id="L210">            return new TurnDecision(null, null);</span>
+<span class="nc" id="L224">            return new TurnDecision(null, null);</span>
         }
 
         public static TurnDecision continueWith(String prompt) {
-<span class="nc" id="L214">            return new TurnDecision(prompt, null);</span>
+<span class="nc" id="L228">            return new TurnDecision(prompt, null);</span>
         }
 
         public static TurnDecision fail(String reason) {
-<span class="nc" id="L218">            return new TurnDecision(null, reason);</span>
+<span class="nc" id="L232">            return new TurnDecision(null, reason);</span>
         }
     }
 
@@ -223,53 +237,46 @@ public class CodexAppServerClient {
         private JsonNode latest;
     }
 
-    private ObjectNode threadStartParams(EffectiveConfig config, Path workspace) {
-<span class="nc" id="L227">        ObjectNode params = object(&quot;cwd&quot;, workspace.toString(), &quot;serviceName&quot;, &quot;symphony-trello&quot;, &quot;ephemeral&quot;, true);</span>
-<span class="nc" id="L228">        putIfPresent(params, &quot;approvalPolicy&quot;, config.codex().approvalPolicy());</span>
-<span class="nc" id="L229">        putIfPresent(params, &quot;sandbox&quot;, config.codex().threadSandbox());</span>
-<span class="nc" id="L230">        putIfPresent(params, &quot;model&quot;, config.codex().model());</span>
-<span class="nc" id="L231">        var toolSpecs = trelloTools.toolSpecs(config);</span>
-<span class="nc bnc" id="L232" title="All 2 branches missed.">        if (!toolSpecs.isEmpty()) {</span>
-<span class="nc" id="L233">            params.set(&quot;dynamicTools&quot;, toolSpecs);</span>
+    private ObjectNode threadStartParams(EffectiveConfig config, Path workspace, CodexPermissions permissions) {
+<span class="nc" id="L241">        ObjectNode params = object(&quot;cwd&quot;, workspace.toString(), &quot;serviceName&quot;, &quot;symphony-trello&quot;, &quot;ephemeral&quot;, true);</span>
+<span class="nc" id="L242">        putIfPresent(params, &quot;approvalPolicy&quot;, config.codex().approvalPolicy());</span>
+<span class="nc" id="L243">        permissions.applyThread(params);</span>
+<span class="nc" id="L244">        putIfPresent(params, &quot;model&quot;, config.codex().model());</span>
+<span class="nc" id="L245">        var toolSpecs = trelloTools.toolSpecs(config);</span>
+<span class="nc bnc" id="L246" title="All 2 branches missed.">        if (!toolSpecs.isEmpty()) {</span>
+<span class="nc" id="L247">            params.set(&quot;dynamicTools&quot;, toolSpecs);</span>
         }
-<span class="nc" id="L235">        return params;</span>
+<span class="nc" id="L249">        return params;</span>
     }
 
-    private ObjectNode turnStartParams(EffectiveConfig config, String threadId, Path workspace, String prompt) {
-<span class="nc" id="L239">        ObjectNode params = object(&quot;threadId&quot;, threadId, &quot;cwd&quot;, workspace.toString());</span>
-<span class="nc" id="L240">        params.set(&quot;input&quot;, json.createArrayNode().add(object(&quot;type&quot;, &quot;text&quot;, &quot;text&quot;, prompt)));</span>
-<span class="nc" id="L241">        putIfPresent(params, &quot;approvalPolicy&quot;, config.codex().approvalPolicy());</span>
-<span class="nc" id="L242">        putIfPresent(params, &quot;model&quot;, config.codex().model());</span>
-<span class="nc" id="L243">        putIfPresent(params, &quot;effort&quot;, config.codex().reasoningEffort());</span>
-<span class="nc" id="L244">        putIfPresent(params, &quot;sandboxPolicy&quot;, sandboxPolicy(config));</span>
-<span class="nc" id="L245">        return params;</span>
-    }
-
-    private JsonNode sandboxPolicy(EffectiveConfig config) {
-<span class="nc" id="L249">        return CodexSandboxPolicy.effectivePolicy(</span>
-                json,
-<span class="nc" id="L251">                config.codex().turnSandboxPolicy(),</span>
-<span class="nc" id="L252">                config.codex().additionalWritableRoots(),</span>
-<span class="nc" id="L253">                config.codex().forceDangerFullAccess());</span>
+    private ObjectNode turnStartParams(
+            EffectiveConfig config, String threadId, Path workspace, String prompt, CodexPermissions permissions) {
+<span class="nc" id="L254">        ObjectNode params = object(&quot;threadId&quot;, threadId, &quot;cwd&quot;, workspace.toString());</span>
+<span class="nc" id="L255">        params.set(&quot;input&quot;, json.createArrayNode().add(object(&quot;type&quot;, &quot;text&quot;, &quot;text&quot;, prompt)));</span>
+<span class="nc" id="L256">        putIfPresent(params, &quot;approvalPolicy&quot;, config.codex().approvalPolicy());</span>
+<span class="nc" id="L257">        putIfPresent(params, &quot;model&quot;, config.codex().model());</span>
+<span class="nc" id="L258">        putIfPresent(params, &quot;effort&quot;, config.codex().reasoningEffort());</span>
+<span class="nc" id="L259">        permissions.applyTurn(params);</span>
+<span class="nc" id="L260">        return params;</span>
     }
 
     private void putIfPresent(ObjectNode node, String key, Object value) {
-<span class="nc bnc" id="L257" title="All 2 branches missed.">        if (value != null) {</span>
-<span class="nc" id="L258">            node.set(key, json.valueToTree(value));</span>
+<span class="nc bnc" id="L264" title="All 2 branches missed.">        if (value != null) {</span>
+<span class="nc" id="L265">            node.set(key, json.valueToTree(value));</span>
         }
-<span class="nc" id="L260">    }</span>
+<span class="nc" id="L267">    }</span>
 
     private JsonNode request(AppServerSession session, String method, ObjectNode params, Duration timeout)
             throws Exception {
-<span class="nc" id="L264">        return session.request(method, params, timeout);</span>
+<span class="nc" id="L271">        return session.request(method, params, timeout);</span>
     }
 
     private ObjectNode object(Object... keyValues) {
-<span class="nc" id="L268">        ObjectNode node = json.createObjectNode();</span>
-<span class="nc bnc" id="L269" title="All 2 branches missed.">        for (int i = 0; i &lt; keyValues.length; i += 2) {</span>
-<span class="nc" id="L270">            node.set(keyValues[i].toString(), json.valueToTree(keyValues[i + 1]));</span>
+<span class="nc" id="L275">        ObjectNode node = json.createObjectNode();</span>
+<span class="nc bnc" id="L276" title="All 2 branches missed.">        for (int i = 0; i &lt; keyValues.length; i += 2) {</span>
+<span class="nc" id="L277">            node.set(keyValues[i].toString(), json.valueToTree(keyValues[i + 1]));</span>
         }
-<span class="nc" id="L272">        return node;</span>
+<span class="nc" id="L279">        return node;</span>
     }
 
     private AgentEvent event(
@@ -281,38 +288,38 @@ public class CodexAppServerClient {
             String message,
             Map&lt;String, Long&gt; usage,
             JsonNode payload) {
-<span class="nc" id="L284">        return new AgentEvent(name, clock.instant(), workerIdentity, pid, threadId, turnId, message, usage, payload);</span>
+<span class="nc" id="L291">        return new AgentEvent(name, clock.instant(), workerIdentity, pid, threadId, turnId, message, usage, payload);</span>
     }
 
     private static String summarize(JsonNode node) {
-<span class="nc" id="L288">        String message = node.path(&quot;message&quot;).asString(null);</span>
-<span class="nc bnc" id="L289" title="All 2 branches missed.">        return message == null ? node.toString() : message;</span>
+<span class="nc" id="L295">        String message = node.path(&quot;message&quot;).asString(null);</span>
+<span class="nc bnc" id="L296" title="All 2 branches missed.">        return message == null ? node.toString() : message;</span>
     }
 
     private static String turnFailureSummary(JsonNode turn, JsonNode completed) {
-<span class="nc" id="L293">        JsonNode error = turn.path(&quot;error&quot;);</span>
-<span class="nc bnc" id="L294" title="All 4 branches missed.">        if (!error.isMissingNode() &amp;&amp; !error.isNull()) {</span>
-<span class="nc" id="L295">            return summarize(error);</span>
+<span class="nc" id="L300">        JsonNode error = turn.path(&quot;error&quot;);</span>
+<span class="nc bnc" id="L301" title="All 4 branches missed.">        if (!error.isMissingNode() &amp;&amp; !error.isNull()) {</span>
+<span class="nc" id="L302">            return summarize(error);</span>
         }
-<span class="nc" id="L297">        String status = turn.path(&quot;status&quot;).asString(null);</span>
-<span class="nc bnc" id="L298" title="All 2 branches missed.">        return status == null ? summarize(completed) : &quot;turn status &quot; + status;</span>
+<span class="nc" id="L304">        String status = turn.path(&quot;status&quot;).asString(null);</span>
+<span class="nc bnc" id="L305" title="All 2 branches missed.">        return status == null ? summarize(completed) : &quot;turn status &quot; + status;</span>
     }
 
     private AgentRunResult turnFailureResult(String code, JsonNode error, AppServerSession session) {
-<span class="nc bnc" id="L302" title="All 2 branches missed.">        return isUsageLimitError(error)</span>
-<span class="nc" id="L303">                ? AgentRunResult.codexUsageLimit(</span>
-<span class="nc" id="L304">                        code + &quot;: &quot; + turnErrorMessage(error), session.usageLimitRetryNotBefore())</span>
-<span class="nc" id="L305">                : AgentRunResult.fail(code + &quot;: &quot; + summarize(error));</span>
+<span class="nc bnc" id="L309" title="All 2 branches missed.">        return isUsageLimitError(error)</span>
+<span class="nc" id="L310">                ? AgentRunResult.codexUsageLimit(</span>
+<span class="nc" id="L311">                        code + &quot;: &quot; + turnErrorMessage(error), session.usageLimitRetryNotBefore())</span>
+<span class="nc" id="L312">                : AgentRunResult.fail(code + &quot;: &quot; + summarize(error));</span>
     }
 
     private static String turnErrorMessage(JsonNode error) {
-<span class="nc" id="L309">        String message = error.path(&quot;message&quot;).asString(null);</span>
-<span class="nc bnc" id="L310" title="All 4 branches missed.">        return message == null || message.isBlank() ? &quot;Codex turn failed&quot; : message.strip();</span>
+<span class="nc" id="L316">        String message = error.path(&quot;message&quot;).asString(null);</span>
+<span class="nc bnc" id="L317" title="All 4 branches missed.">        return message == null || message.isBlank() ? &quot;Codex turn failed&quot; : message.strip();</span>
     }
 
     private static boolean isUsageLimitError(JsonNode error) {
-<span class="nc bnc" id="L314" title="All 2 branches missed.">        return error.path(&quot;codexErrorInfo&quot;).isString()</span>
-<span class="nc bnc" id="L315" title="All 2 branches missed.">                &amp;&amp; &quot;usageLimitExceeded&quot;.equals(error.path(&quot;codexErrorInfo&quot;).stringValue(null));</span>
+<span class="nc bnc" id="L321" title="All 2 branches missed.">        return error.path(&quot;codexErrorInfo&quot;).isString()</span>
+<span class="nc bnc" id="L322" title="All 2 branches missed.">                &amp;&amp; &quot;usageLimitExceeded&quot;.equals(error.path(&quot;codexErrorInfo&quot;).stringValue(null));</span>
     }
 
     private static final class CodexAppServerTerminalException extends IOException {
@@ -321,34 +328,34 @@ public class CodexAppServerClient {
         private final Optional&lt;Instant&gt; retryNotBefore;
 
         private CodexAppServerTerminalException(String code, String message) {
-<span class="nc" id="L324">            this(code, message, AgentRunResult.FailureCategory.GENERIC, Optional.empty());</span>
-<span class="nc" id="L325">        }</span>
+<span class="nc" id="L331">            this(code, message, AgentRunResult.FailureCategory.GENERIC, Optional.empty());</span>
+<span class="nc" id="L332">        }</span>
 
         private CodexAppServerTerminalException(
                 String code,
                 String message,
                 AgentRunResult.FailureCategory failureCategory,
                 Optional&lt;Instant&gt; retryNotBefore) {
-<span class="nc" id="L332">            super(message);</span>
-<span class="nc" id="L333">            this.code = code;</span>
-<span class="nc" id="L334">            this.failureCategory = failureCategory;</span>
-<span class="nc" id="L335">            this.retryNotBefore = retryNotBefore;</span>
-<span class="nc" id="L336">        }</span>
+<span class="nc" id="L339">            super(message);</span>
+<span class="nc" id="L340">            this.code = code;</span>
+<span class="nc" id="L341">            this.failureCategory = failureCategory;</span>
+<span class="nc" id="L342">            this.retryNotBefore = retryNotBefore;</span>
+<span class="nc" id="L343">        }</span>
 
         private String code() {
-<span class="nc" id="L339">            return code;</span>
+<span class="nc" id="L346">            return code;</span>
         }
 
         private AgentRunResult.FailureCategory failureCategory() {
-<span class="nc" id="L343">            return failureCategory;</span>
+<span class="nc" id="L350">            return failureCategory;</span>
         }
 
         private Optional&lt;Instant&gt; retryNotBefore() {
-<span class="nc" id="L347">            return retryNotBefore;</span>
+<span class="nc" id="L354">            return retryNotBefore;</span>
         }
     }
 
-<span class="nc" id="L351">    private record TurnIdentity(String threadId, String turnId) {}</span>
+<span class="nc" id="L358">    private record TurnIdentity(String threadId, String turnId) {}</span>
 
     private final class AppServerSession implements AutoCloseable {
         private final Process process;
@@ -356,20 +363,20 @@ public class CodexAppServerClient {
         private final Card card;
         private final String workerIdentity;
         private final AgentEventListener listener;
-<span class="nc" id="L359">        private volatile CompletableFuture&lt;TurnIdentity&gt; currentTurn = new CompletableFuture&lt;&gt;();</span>
+<span class="nc" id="L366">        private volatile CompletableFuture&lt;TurnIdentity&gt; currentTurn = new CompletableFuture&lt;&gt;();</span>
         private volatile boolean handoffSucceeded;
         private volatile String endedTurnId;
         // One session owner sends protocol requests sequentially; reader threads only consume IDs.
         private int nextRequestId;
-<span class="nc" id="L364">        private final Map&lt;Integer, CompletableFuture&lt;JsonNode&gt;&gt; responses = new ConcurrentHashMap&lt;&gt;();</span>
+<span class="nc" id="L371">        private final Map&lt;Integer, CompletableFuture&lt;JsonNode&gt;&gt; responses = new ConcurrentHashMap&lt;&gt;();</span>
         // The turn-completion monitor owns these three maps and the early/late completion handoff.
-<span class="nc" id="L366">        private final Map&lt;String, CompletableFuture&lt;JsonNode&gt;&gt; turnCompletions = new HashMap&lt;&gt;();</span>
-<span class="nc" id="L367">        private final Map&lt;String, JsonNode&gt; completedTurns = new HashMap&lt;&gt;();</span>
-<span class="nc" id="L368">        private final Map&lt;String, Throwable&gt; terminalTurnFailures = new HashMap&lt;&gt;();</span>
-<span class="nc" id="L369">        private final Object turnCompletionLock = new Object();</span>
-<span class="nc" id="L370">        private final Object writerLock = new Object();</span>
-<span class="nc" id="L371">        private final AtomicReference&lt;Throwable&gt; readerFailure = new AtomicReference&lt;&gt;();</span>
-<span class="nc" id="L372">        private final TurnSilenceTimeout turnSilence = new TurnSilenceTimeout(System::nanoTime);</span>
+<span class="nc" id="L373">        private final Map&lt;String, CompletableFuture&lt;JsonNode&gt;&gt; turnCompletions = new HashMap&lt;&gt;();</span>
+<span class="nc" id="L374">        private final Map&lt;String, JsonNode&gt; completedTurns = new HashMap&lt;&gt;();</span>
+<span class="nc" id="L375">        private final Map&lt;String, Throwable&gt; terminalTurnFailures = new HashMap&lt;&gt;();</span>
+<span class="nc" id="L376">        private final Object turnCompletionLock = new Object();</span>
+<span class="nc" id="L377">        private final Object writerLock = new Object();</span>
+<span class="nc" id="L378">        private final AtomicReference&lt;Throwable&gt; readerFailure = new AtomicReference&lt;&gt;();</span>
+<span class="nc" id="L379">        private final TurnSilenceTimeout turnSilence = new TurnSilenceTimeout(System::nanoTime);</span>
         private final RateLimitState rateLimitState;
         private final BufferedWriter writer;
 
@@ -378,474 +385,474 @@ public class CodexAppServerClient {
                 EffectiveConfig config,
                 Card card,
                 String workerIdentity,
-<span class="nc" id="L381">                AgentEventListener listener) {</span>
-<span class="nc" id="L382">            this.process = process;</span>
-<span class="nc" id="L383">            this.config = config;</span>
-<span class="nc" id="L384">            this.card = card;</span>
-<span class="nc" id="L385">            this.workerIdentity = workerIdentity;</span>
-<span class="nc" id="L386">            this.listener = listener;</span>
-<span class="nc" id="L387">            this.rateLimitState =</span>
-<span class="nc" id="L388">                    rateLimitsByCodexCommand.computeIfAbsent(config.codex().command(), ignored -&gt; new RateLimitState());</span>
-<span class="nc" id="L389">            this.writer = process.outputWriter(StandardCharsets.UTF_8);</span>
-<span class="nc" id="L390">        }</span>
+<span class="nc" id="L388">                AgentEventListener listener) {</span>
+<span class="nc" id="L389">            this.process = process;</span>
+<span class="nc" id="L390">            this.config = config;</span>
+<span class="nc" id="L391">            this.card = card;</span>
+<span class="nc" id="L392">            this.workerIdentity = workerIdentity;</span>
+<span class="nc" id="L393">            this.listener = listener;</span>
+<span class="nc" id="L394">            this.rateLimitState =</span>
+<span class="nc" id="L395">                    rateLimitsByCodexCommand.computeIfAbsent(config.codex().command(), ignored -&gt; new RateLimitState());</span>
+<span class="nc" id="L396">            this.writer = process.outputWriter(StandardCharsets.UTF_8);</span>
+<span class="nc" id="L397">        }</span>
 
         void start() {
-<span class="nc" id="L393">            Thread.ofVirtual().name(&quot;codex-app-server-stdout&quot;).start(this::readStdout);</span>
-<span class="nc" id="L394">            Thread.ofVirtual().name(&quot;codex-app-server-stderr&quot;).start(this::readStderr);</span>
-<span class="nc" id="L395">        }</span>
+<span class="nc" id="L400">            Thread.ofVirtual().name(&quot;codex-app-server-stdout&quot;).start(this::readStdout);</span>
+<span class="nc" id="L401">            Thread.ofVirtual().name(&quot;codex-app-server-stderr&quot;).start(this::readStderr);</span>
+<span class="nc" id="L402">        }</span>
 
         JsonNode request(String method, ObjectNode params, Duration timeout) throws Exception {
-<span class="nc" id="L398">            Throwable failure = readerFailure.get();</span>
-<span class="nc bnc" id="L399" title="All 2 branches missed.">            if (failure != null) {</span>
-<span class="nc" id="L400">                throw unwrapReaderFailure(failure);</span>
+<span class="nc" id="L405">            Throwable failure = readerFailure.get();</span>
+<span class="nc bnc" id="L406" title="All 2 branches missed.">            if (failure != null) {</span>
+<span class="nc" id="L407">                throw unwrapReaderFailure(failure);</span>
             }
-<span class="nc" id="L402">            nextRequestId++;</span>
-<span class="nc" id="L403">            int id = nextRequestId;</span>
-<span class="nc" id="L404">            var future = new CompletableFuture&lt;JsonNode&gt;();</span>
-<span class="nc" id="L405">            responses.put(id, future);</span>
-<span class="nc" id="L406">            ObjectNode request = object(&quot;id&quot;, id, &quot;method&quot;, method, &quot;params&quot;, params);</span>
-<span class="nc" id="L407">            write(request);</span>
-<span class="nc" id="L408">            failure = readerFailure.get();</span>
-<span class="nc bnc" id="L409" title="All 4 branches missed.">            if (failure != null &amp;&amp; !future.isDone()) {</span>
-<span class="nc" id="L410">                responses.remove(id);</span>
-<span class="nc" id="L411">                throw unwrapReaderFailure(failure);</span>
+<span class="nc" id="L409">            nextRequestId++;</span>
+<span class="nc" id="L410">            int id = nextRequestId;</span>
+<span class="nc" id="L411">            var future = new CompletableFuture&lt;JsonNode&gt;();</span>
+<span class="nc" id="L412">            responses.put(id, future);</span>
+<span class="nc" id="L413">            ObjectNode request = object(&quot;id&quot;, id, &quot;method&quot;, method, &quot;params&quot;, params);</span>
+<span class="nc" id="L414">            write(request);</span>
+<span class="nc" id="L415">            failure = readerFailure.get();</span>
+<span class="nc bnc" id="L416" title="All 4 branches missed.">            if (failure != null &amp;&amp; !future.isDone()) {</span>
+<span class="nc" id="L417">                responses.remove(id);</span>
+<span class="nc" id="L418">                throw unwrapReaderFailure(failure);</span>
             }
             try {
-<span class="nc" id="L414">                return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);</span>
-<span class="nc" id="L415">            } catch (ExecutionException e) {</span>
-<span class="nc" id="L416">                throw unwrapResponseFailure(e);</span>
+<span class="nc" id="L421">                return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);</span>
+<span class="nc" id="L422">            } catch (ExecutionException e) {</span>
+<span class="nc" id="L423">                throw unwrapResponseFailure(e);</span>
             } finally {
-<span class="nc" id="L418">                responses.remove(id);</span>
+<span class="nc" id="L425">                responses.remove(id);</span>
             }
         }
 
         void notify(String method) throws IOException {
-<span class="nc" id="L423">            write(object(&quot;method&quot;, method));</span>
-<span class="nc" id="L424">        }</span>
+<span class="nc" id="L430">            write(object(&quot;method&quot;, method));</span>
+<span class="nc" id="L431">        }</span>
 
         /// Waits for the turn to end. `silenceTimeout` is the longest time without app-server output,
         /// not a cap on the whole turn.
         JsonNode awaitTurnCompleted(String turnId, Duration silenceTimeout) throws Exception {
             CompletableFuture&lt;JsonNode&gt; future;
-<span class="nc" id="L430">            synchronized (turnCompletionLock) {</span>
-<span class="nc" id="L431">                Throwable terminalFailure = terminalTurnFailures.remove(turnId);</span>
-<span class="nc bnc" id="L432" title="All 2 branches missed.">                if (terminalFailure != null) {</span>
-<span class="nc" id="L433">                    throw unwrapReaderFailure(terminalFailure);</span>
+<span class="nc" id="L437">            synchronized (turnCompletionLock) {</span>
+<span class="nc" id="L438">                Throwable terminalFailure = terminalTurnFailures.remove(turnId);</span>
+<span class="nc bnc" id="L439" title="All 2 branches missed.">                if (terminalFailure != null) {</span>
+<span class="nc" id="L440">                    throw unwrapReaderFailure(terminalFailure);</span>
                 }
-<span class="nc" id="L435">                JsonNode completed = completedTurns.remove(turnId);</span>
-<span class="nc bnc" id="L436" title="All 2 branches missed.">                if (completed != null) {</span>
-<span class="nc" id="L437">                    return completed;</span>
+<span class="nc" id="L442">                JsonNode completed = completedTurns.remove(turnId);</span>
+<span class="nc bnc" id="L443" title="All 2 branches missed.">                if (completed != null) {</span>
+<span class="nc" id="L444">                    return completed;</span>
                 }
-<span class="nc" id="L439">                Throwable failure = readerFailure.get();</span>
-<span class="nc bnc" id="L440" title="All 2 branches missed.">                if (failure != null) {</span>
-<span class="nc" id="L441">                    throw unwrapReaderFailure(failure);</span>
+<span class="nc" id="L446">                Throwable failure = readerFailure.get();</span>
+<span class="nc bnc" id="L447" title="All 2 branches missed.">                if (failure != null) {</span>
+<span class="nc" id="L448">                    throw unwrapReaderFailure(failure);</span>
                 }
-<span class="nc" id="L443">                future = new CompletableFuture&lt;&gt;();</span>
-<span class="nc" id="L444">                turnCompletions.put(turnId, future);</span>
-<span class="nc" id="L445">            }</span>
+<span class="nc" id="L450">                future = new CompletableFuture&lt;&gt;();</span>
+<span class="nc" id="L451">                turnCompletions.put(turnId, future);</span>
+<span class="nc" id="L452">            }</span>
             try {
-<span class="nc" id="L447">                return turnSilence.await(nanos -&gt; future.get(nanos, TimeUnit.NANOSECONDS), silenceTimeout);</span>
-<span class="nc" id="L448">            } catch (ExecutionException e) {</span>
-<span class="nc" id="L449">                throw unwrapReaderFailure(e);</span>
+<span class="nc" id="L454">                return turnSilence.await(nanos -&gt; future.get(nanos, TimeUnit.NANOSECONDS), silenceTimeout);</span>
+<span class="nc" id="L455">            } catch (ExecutionException e) {</span>
+<span class="nc" id="L456">                throw unwrapReaderFailure(e);</span>
             } finally {
-<span class="nc" id="L451">                synchronized (turnCompletionLock) {</span>
-<span class="nc" id="L452">                    turnCompletions.remove(turnId);</span>
-<span class="nc" id="L453">                }</span>
+<span class="nc" id="L458">                synchronized (turnCompletionLock) {</span>
+<span class="nc" id="L459">                    turnCompletions.remove(turnId);</span>
+<span class="nc" id="L460">                }</span>
             }
         }
 
         private void write(ObjectNode message) throws IOException {
-<span class="nc" id="L458">            synchronized (writerLock) {</span>
-<span class="nc" id="L459">                writer.write(json.writeValueAsString(message));</span>
-<span class="nc" id="L460">                writer.newLine();</span>
-<span class="nc" id="L461">                writer.flush();</span>
-<span class="nc" id="L462">            }</span>
-<span class="nc" id="L463">        }</span>
+<span class="nc" id="L465">            synchronized (writerLock) {</span>
+<span class="nc" id="L466">                writer.write(json.writeValueAsString(message));</span>
+<span class="nc" id="L467">                writer.newLine();</span>
+<span class="nc" id="L468">                writer.flush();</span>
+<span class="nc" id="L469">            }</span>
+<span class="nc" id="L470">        }</span>
 
         private void readStdout() {
-<span class="nc" id="L466">            try (var reader = new BufferedReader(</span>
-<span class="nc" id="L467">                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8), 10 * 1024 * 1024)) {</span>
-<span class="nc" id="L468">                String line = reader.readLine();</span>
-<span class="nc bnc" id="L469" title="All 2 branches missed.">                while (line != null) {</span>
-<span class="nc" id="L470">                    turnSilence.outputReceived();</span>
-<span class="nc" id="L471">                    handleMessage(json.readTree(line));</span>
-<span class="nc" id="L472">                    line = reader.readLine();</span>
+<span class="nc" id="L473">            try (var reader = new BufferedReader(</span>
+<span class="nc" id="L474">                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8), 10 * 1024 * 1024)) {</span>
+<span class="nc" id="L475">                String line = reader.readLine();</span>
+<span class="nc bnc" id="L476" title="All 2 branches missed.">                while (line != null) {</span>
+<span class="nc" id="L477">                    turnSilence.outputReceived();</span>
+<span class="nc" id="L478">                    handleMessage(json.readTree(line));</span>
+<span class="nc" id="L479">                    line = reader.readLine();</span>
                 }
-<span class="nc" id="L474">                failPending(new CodexAppServerTerminalException(</span>
+<span class="nc" id="L481">                failPending(new CodexAppServerTerminalException(</span>
                         &quot;process_exit&quot;, &quot;codex app-server stdout closed before active turn completed&quot;));
-<span class="nc" id="L476">            } catch (Exception e) {</span>
-<span class="nc" id="L477">                failPending(e);</span>
-<span class="nc" id="L478">            }</span>
-<span class="nc" id="L479">        }</span>
+<span class="nc" id="L483">            } catch (Exception e) {</span>
+<span class="nc" id="L484">                failPending(e);</span>
+<span class="nc" id="L485">            }</span>
+<span class="nc" id="L486">        }</span>
 
         private void readStderr() {
-<span class="nc" id="L482">            try (var reader =</span>
-<span class="nc" id="L483">                    new BufferedReader(new InputStreamReader(process.getErrorStream(), StandardCharsets.UTF_8))) {</span>
-<span class="nc" id="L484">                String line = reader.readLine();</span>
-<span class="nc bnc" id="L485" title="All 2 branches missed.">                while (line != null) {</span>
+<span class="nc" id="L489">            try (var reader =</span>
+<span class="nc" id="L490">                    new BufferedReader(new InputStreamReader(process.getErrorStream(), StandardCharsets.UTF_8))) {</span>
+<span class="nc" id="L491">                String line = reader.readLine();</span>
+<span class="nc bnc" id="L492" title="All 2 branches missed.">                while (line != null) {</span>
                     // Upstream Symphony reads stderr on the same stream as stdout, so it counts as output.
-<span class="nc" id="L487">                    turnSilence.outputReceived();</span>
-<span class="nc" id="L488">                    LOG.debugf(&quot;codex_stderr pid=%d message=%s&quot;, process.pid(), line);</span>
-<span class="nc" id="L489">                    line = reader.readLine();</span>
+<span class="nc" id="L494">                    turnSilence.outputReceived();</span>
+<span class="nc" id="L495">                    LOG.debugf(&quot;codex_stderr pid=%d message=%s&quot;, process.pid(), line);</span>
+<span class="nc" id="L496">                    line = reader.readLine();</span>
                 }
-<span class="nc" id="L491">            } catch (IOException e) {</span>
-<span class="nc" id="L492">                LOG.debugf(&quot;codex_stderr pid=%d outcome=reader_failed reason=%s&quot;, process.pid(), e.getMessage());</span>
-<span class="nc" id="L493">            }</span>
-<span class="nc" id="L494">        }</span>
+<span class="nc" id="L498">            } catch (IOException e) {</span>
+<span class="nc" id="L499">                LOG.debugf(&quot;codex_stderr pid=%d outcome=reader_failed reason=%s&quot;, process.pid(), e.getMessage());</span>
+<span class="nc" id="L500">            }</span>
+<span class="nc" id="L501">        }</span>
 
         private void handleMessage(JsonNode message) throws IOException {
-<span class="nc bnc" id="L497" title="All 8 branches missed.">            if (message.has(&quot;id&quot;) &amp;&amp; (message.has(&quot;result&quot;) || message.has(&quot;error&quot;)) &amp;&amp; !message.has(&quot;method&quot;)) {</span>
-<span class="nc" id="L498">                CompletableFuture&lt;JsonNode&gt; future =</span>
-<span class="nc" id="L499">                        responses.remove(message.path(&quot;id&quot;).asInt());</span>
-<span class="nc bnc" id="L500" title="All 2 branches missed.">                if (future != null) {</span>
-<span class="nc bnc" id="L501" title="All 2 branches missed.">                    if (message.has(&quot;error&quot;)) {</span>
-<span class="nc" id="L502">                        future.completeExceptionally(</span>
-<span class="nc" id="L503">                                new IOException(message.path(&quot;error&quot;).toString()));</span>
+<span class="nc bnc" id="L504" title="All 8 branches missed.">            if (message.has(&quot;id&quot;) &amp;&amp; (message.has(&quot;result&quot;) || message.has(&quot;error&quot;)) &amp;&amp; !message.has(&quot;method&quot;)) {</span>
+<span class="nc" id="L505">                CompletableFuture&lt;JsonNode&gt; future =</span>
+<span class="nc" id="L506">                        responses.remove(message.path(&quot;id&quot;).asInt());</span>
+<span class="nc bnc" id="L507" title="All 2 branches missed.">                if (future != null) {</span>
+<span class="nc bnc" id="L508" title="All 2 branches missed.">                    if (message.has(&quot;error&quot;)) {</span>
+<span class="nc" id="L509">                        future.completeExceptionally(</span>
+<span class="nc" id="L510">                                new IOException(message.path(&quot;error&quot;).toString()));</span>
                     } else {
-<span class="nc" id="L505">                        future.complete(message.path(&quot;result&quot;));</span>
+<span class="nc" id="L512">                        future.complete(message.path(&quot;result&quot;));</span>
                     }
                 }
-<span class="nc" id="L508">                return;</span>
+<span class="nc" id="L515">                return;</span>
             }
-<span class="nc bnc" id="L510" title="All 4 branches missed.">            if (message.has(&quot;id&quot;) &amp;&amp; message.has(&quot;method&quot;)) {</span>
-<span class="nc" id="L511">                respondToServerRequest(message);</span>
-<span class="nc" id="L512">                return;</span>
+<span class="nc bnc" id="L517" title="All 4 branches missed.">            if (message.has(&quot;id&quot;) &amp;&amp; message.has(&quot;method&quot;)) {</span>
+<span class="nc" id="L518">                respondToServerRequest(message);</span>
+<span class="nc" id="L519">                return;</span>
             }
-<span class="nc bnc" id="L514" title="All 2 branches missed.">            if (message.has(&quot;method&quot;)) {</span>
-<span class="nc" id="L515">                handleNotification(message);</span>
+<span class="nc bnc" id="L521" title="All 2 branches missed.">            if (message.has(&quot;method&quot;)) {</span>
+<span class="nc" id="L522">                handleNotification(message);</span>
             }
-<span class="nc" id="L517">        }</span>
+<span class="nc" id="L524">        }</span>
 
         private void respondToServerRequest(JsonNode request) throws IOException {
-<span class="nc" id="L520">            int id = request.path(&quot;id&quot;).asInt();</span>
-<span class="nc" id="L521">            String method = request.path(&quot;method&quot;).asString(&quot;&quot;);</span>
-<span class="nc bnc" id="L522" title="All 6 branches missed.">            ObjectNode result = switch (method) {</span>
-<span class="nc" id="L523">                case &quot;item/commandExecution/requestApproval&quot; -&gt; object(&quot;decision&quot;, &quot;acceptForSession&quot;);</span>
-<span class="nc" id="L524">                case &quot;item/fileChange/requestApproval&quot; -&gt; object(&quot;decision&quot;, &quot;acceptForSession&quot;);</span>
-<span class="nc" id="L525">                case &quot;item/permissions/requestApproval&quot; -&gt; object(&quot;decision&quot;, &quot;cancel&quot;);</span>
-<span class="nc" id="L526">                case &quot;item/tool/requestUserInput&quot;, &quot;mcpServer/elicitation/request&quot; -&gt; object(&quot;answers&quot;, object());</span>
-<span class="nc" id="L527">                case &quot;item/tool/call&quot; -&gt; handleToolCall(request.path(&quot;params&quot;));</span>
-<span class="nc" id="L528">                default -&gt; null;</span>
+<span class="nc" id="L527">            int id = request.path(&quot;id&quot;).asInt();</span>
+<span class="nc" id="L528">            String method = request.path(&quot;method&quot;).asString(&quot;&quot;);</span>
+<span class="nc bnc" id="L529" title="All 6 branches missed.">            ObjectNode result = switch (method) {</span>
+<span class="nc" id="L530">                case &quot;item/commandExecution/requestApproval&quot; -&gt; object(&quot;decision&quot;, &quot;acceptForSession&quot;);</span>
+<span class="nc" id="L531">                case &quot;item/fileChange/requestApproval&quot; -&gt; object(&quot;decision&quot;, &quot;acceptForSession&quot;);</span>
+<span class="nc" id="L532">                case &quot;item/permissions/requestApproval&quot; -&gt; object(&quot;decision&quot;, &quot;cancel&quot;);</span>
+<span class="nc" id="L533">                case &quot;item/tool/requestUserInput&quot;, &quot;mcpServer/elicitation/request&quot; -&gt; object(&quot;answers&quot;, object());</span>
+<span class="nc" id="L534">                case &quot;item/tool/call&quot; -&gt; handleToolCall(request.path(&quot;params&quot;));</span>
+<span class="nc" id="L535">                default -&gt; null;</span>
             };
-<span class="nc bnc" id="L530" title="All 2 branches missed.">            if (result == null) {</span>
-<span class="nc" id="L531">                write(object(</span>
-<span class="nc" id="L532">                        &quot;id&quot;, id, &quot;error&quot;, object(&quot;code&quot;, -32601, &quot;message&quot;, &quot;Unsupported client request: &quot; + method)));</span>
+<span class="nc bnc" id="L537" title="All 2 branches missed.">            if (result == null) {</span>
+<span class="nc" id="L538">                write(object(</span>
+<span class="nc" id="L539">                        &quot;id&quot;, id, &quot;error&quot;, object(&quot;code&quot;, -32601, &quot;message&quot;, &quot;Unsupported client request: &quot; + method)));</span>
             } else {
-<span class="nc" id="L534">                write(object(&quot;id&quot;, id, &quot;result&quot;, result));</span>
+<span class="nc" id="L541">                write(object(&quot;id&quot;, id, &quot;result&quot;, result));</span>
             }
-<span class="nc" id="L536">        }</span>
+<span class="nc" id="L543">        }</span>
 
         private ObjectNode handleToolCall(JsonNode params) {
-<span class="nc" id="L539">            return trelloTools.handle(config, card, params, new TrelloHandoffToolHandler.HandoffMoveObserver() {</span>
+<span class="nc" id="L546">            return trelloTools.handle(config, card, params, new TrelloHandoffToolHandler.HandoffMoveObserver() {</span>
                 private CardHandoffMove move;
 
                 @Override
                 public boolean beforeMove(String boardId, String listId) {
                     TurnIdentity owner;
                     try {
-<span class="nc" id="L546">                        owner = currentTurn.get(config.codex().readTimeout().toMillis(), TimeUnit.MILLISECONDS);</span>
-<span class="nc" id="L547">                    } catch (InterruptedException e) {</span>
-<span class="nc" id="L548">                        Thread.currentThread().interrupt();</span>
-<span class="nc" id="L549">                        return false;</span>
-<span class="nc" id="L550">                    } catch (ExecutionException | TimeoutException e) {</span>
-<span class="nc" id="L551">                        return false;</span>
-<span class="nc" id="L552">                    }</span>
-<span class="nc bnc" id="L553" title="All 2 branches missed.">                    if (owner.turnId().equals(endedTurnId)</span>
-<span class="nc bnc" id="L554" title="All 2 branches missed.">                            || !owner.threadId().equals(params.path(&quot;threadId&quot;).asString(&quot;&quot;))</span>
-<span class="nc bnc" id="L555" title="All 2 branches missed.">                            || !owner.turnId().equals(params.path(&quot;turnId&quot;).asString(&quot;&quot;))) {</span>
+<span class="nc" id="L553">                        owner = currentTurn.get(config.codex().readTimeout().toMillis(), TimeUnit.MILLISECONDS);</span>
+<span class="nc" id="L554">                    } catch (InterruptedException e) {</span>
+<span class="nc" id="L555">                        Thread.currentThread().interrupt();</span>
 <span class="nc" id="L556">                        return false;</span>
+<span class="nc" id="L557">                    } catch (ExecutionException | TimeoutException e) {</span>
+<span class="nc" id="L558">                        return false;</span>
+<span class="nc" id="L559">                    }</span>
+<span class="nc bnc" id="L560" title="All 2 branches missed.">                    if (owner.turnId().equals(endedTurnId)</span>
+<span class="nc bnc" id="L561" title="All 2 branches missed.">                            || !owner.threadId().equals(params.path(&quot;threadId&quot;).asString(&quot;&quot;))</span>
+<span class="nc bnc" id="L562" title="All 2 branches missed.">                            || !owner.turnId().equals(params.path(&quot;turnId&quot;).asString(&quot;&quot;))) {</span>
+<span class="nc" id="L563">                        return false;</span>
                     }
-<span class="nc" id="L558">                    move = new CardHandoffMove(</span>
-<span class="nc" id="L559">                            UUID.randomUUID().toString(),</span>
+<span class="nc" id="L565">                    move = new CardHandoffMove(</span>
+<span class="nc" id="L566">                            UUID.randomUUID().toString(),</span>
                             workerIdentity,
-<span class="nc" id="L561">                            owner.threadId(),</span>
-<span class="nc" id="L562">                            owner.turnId(),</span>
-<span class="nc" id="L563">                            card.id(),</span>
+<span class="nc" id="L568">                            owner.threadId(),</span>
+<span class="nc" id="L569">                            owner.turnId(),</span>
+<span class="nc" id="L570">                            card.id(),</span>
                             boardId,
                             listId);
-<span class="nc" id="L566">                    return listener.beforeHandoffMove(move);</span>
+<span class="nc" id="L573">                    return listener.beforeHandoffMove(move);</span>
                 }
 
                 @Override
                 public void afterMove(boolean succeeded) {
-<span class="nc bnc" id="L571" title="All 2 branches missed.">                    if (succeeded) {</span>
-<span class="nc" id="L572">                        handoffSucceeded = true;</span>
+<span class="nc bnc" id="L578" title="All 2 branches missed.">                    if (succeeded) {</span>
+<span class="nc" id="L579">                        handoffSucceeded = true;</span>
                     }
-<span class="nc" id="L574">                    listener.afterHandoffMove(move, succeeded);</span>
-<span class="nc" id="L575">                }</span>
+<span class="nc" id="L581">                    listener.afterHandoffMove(move, succeeded);</span>
+<span class="nc" id="L582">                }</span>
             });
         }
 
         private void handleNotification(JsonNode message) {
-<span class="nc" id="L580">            String method = message.path(&quot;method&quot;).asString(&quot;&quot;);</span>
-<span class="nc" id="L581">            JsonNode params = message.path(&quot;params&quot;);</span>
-<span class="nc" id="L582">            String threadId = params.path(&quot;threadId&quot;).asString(null);</span>
-<span class="nc" id="L583">            String turnId = turnId(params);</span>
-<span class="nc" id="L584">            Map&lt;String, Long&gt; usage = extractUsage(method, params);</span>
-<span class="nc bnc" id="L585" title="All 2 branches missed.">            if (turnId != null</span>
-<span class="nc bnc" id="L586" title="All 2 branches missed.">                    &amp;&amp; (Objects.equals(method, &quot;turn/completed&quot;)</span>
-<span class="nc bnc" id="L587" title="All 2 branches missed.">                            || isTurnFailure(method)</span>
-<span class="nc bnc" id="L588" title="All 2 branches missed.">                            || isTurnCancellation(method)</span>
-<span class="nc bnc" id="L589" title="All 2 branches missed.">                            || isTerminalError(method, params))) {</span>
-<span class="nc" id="L590">                endedTurnId = turnId;</span>
+<span class="nc" id="L587">            String method = message.path(&quot;method&quot;).asString(&quot;&quot;);</span>
+<span class="nc" id="L588">            JsonNode params = message.path(&quot;params&quot;);</span>
+<span class="nc" id="L589">            String threadId = params.path(&quot;threadId&quot;).asString(null);</span>
+<span class="nc" id="L590">            String turnId = turnId(params);</span>
+<span class="nc" id="L591">            Map&lt;String, Long&gt; usage = extractUsage(method, params);</span>
+<span class="nc bnc" id="L592" title="All 2 branches missed.">            if (turnId != null</span>
+<span class="nc bnc" id="L593" title="All 2 branches missed.">                    &amp;&amp; (Objects.equals(method, &quot;turn/completed&quot;)</span>
+<span class="nc bnc" id="L594" title="All 2 branches missed.">                            || isTurnFailure(method)</span>
+<span class="nc bnc" id="L595" title="All 2 branches missed.">                            || isTurnCancellation(method)</span>
+<span class="nc bnc" id="L596" title="All 2 branches missed.">                            || isTerminalError(method, params))) {</span>
+<span class="nc" id="L597">                endedTurnId = turnId;</span>
             }
-<span class="nc bnc" id="L592" title="All 2 branches missed.">            if (Objects.equals(method, &quot;account/rateLimits/updated&quot;)) {</span>
-<span class="nc" id="L593">                synchronized (rateLimitState) {</span>
-<span class="nc" id="L594">                    JsonNode update = params.path(&quot;rateLimits&quot;);</span>
-<span class="nc" id="L595">                    JsonNode payload = mergedRateLimits(update);</span>
-<span class="nc" id="L596">                    boolean accepted = listener.onEventAndReportAccepted(event(</span>
+<span class="nc bnc" id="L599" title="All 2 branches missed.">            if (Objects.equals(method, &quot;account/rateLimits/updated&quot;)) {</span>
+<span class="nc" id="L600">                synchronized (rateLimitState) {</span>
+<span class="nc" id="L601">                    JsonNode update = params.path(&quot;rateLimits&quot;);</span>
+<span class="nc" id="L602">                    JsonNode payload = mergedRateLimits(update);</span>
+<span class="nc" id="L603">                    boolean accepted = listener.onEventAndReportAccepted(event(</span>
                             method,
                             workerIdentity,
-<span class="nc" id="L599">                            process.pid(),</span>
+<span class="nc" id="L606">                            process.pid(),</span>
                             threadId,
                             turnId,
-<span class="nc" id="L602">                            summarize(params),</span>
+<span class="nc" id="L609">                            summarize(params),</span>
                             usage,
                             payload));
-<span class="nc bnc" id="L605" title="All 4 branches missed.">                    if (accepted &amp;&amp; update.isObject()) {</span>
-<span class="nc" id="L606">                        rateLimitState.latest = payload.deepCopy();</span>
+<span class="nc bnc" id="L612" title="All 4 branches missed.">                    if (accepted &amp;&amp; update.isObject()) {</span>
+<span class="nc" id="L613">                        rateLimitState.latest = payload.deepCopy();</span>
                     }
-<span class="nc" id="L608">                }</span>
-<span class="nc" id="L609">                return;</span>
+<span class="nc" id="L615">                }</span>
+<span class="nc" id="L616">                return;</span>
             }
-<span class="nc" id="L611">            listener.onEvent(event(</span>
+<span class="nc" id="L618">            listener.onEvent(event(</span>
                     method,
                     workerIdentity,
-<span class="nc" id="L614">                    process.pid(),</span>
+<span class="nc" id="L621">                    process.pid(),</span>
                     threadId,
                     turnId,
-<span class="nc" id="L617">                    notificationSummary(method, params),</span>
+<span class="nc" id="L624">                    notificationSummary(method, params),</span>
                     usage,
                     params));
-<span class="nc bnc" id="L620" title="All 4 branches missed.">            if (Objects.equals(method, &quot;turn/completed&quot;) &amp;&amp; turnId != null) {</span>
+<span class="nc bnc" id="L627" title="All 4 branches missed.">            if (Objects.equals(method, &quot;turn/completed&quot;) &amp;&amp; turnId != null) {</span>
                 CompletableFuture&lt;JsonNode&gt; future;
-<span class="nc" id="L622">                synchronized (turnCompletionLock) {</span>
-<span class="nc" id="L623">                    future = turnCompletions.remove(turnId);</span>
-<span class="nc bnc" id="L624" title="All 2 branches missed.">                    if (future == null) {</span>
-<span class="nc" id="L625">                        completedTurns.put(turnId, params);</span>
-<span class="nc" id="L626">                        return;</span>
+<span class="nc" id="L629">                synchronized (turnCompletionLock) {</span>
+<span class="nc" id="L630">                    future = turnCompletions.remove(turnId);</span>
+<span class="nc bnc" id="L631" title="All 2 branches missed.">                    if (future == null) {</span>
+<span class="nc" id="L632">                        completedTurns.put(turnId, params);</span>
+<span class="nc" id="L633">                        return;</span>
                     }
-<span class="nc" id="L628">                }</span>
-<span class="nc" id="L629">                future.complete(params);</span>
-<span class="nc bnc" id="L630" title="All 4 branches missed.">            } else if (isTurnFailure(method) &amp;&amp; turnId != null) {</span>
-<span class="nc" id="L631">                completeTurnExceptionally(turnId, terminalTurnFailure(&quot;turn_failed&quot;, turnError(params), params));</span>
-<span class="nc bnc" id="L632" title="All 4 branches missed.">            } else if (isTurnCancellation(method) &amp;&amp; turnId != null) {</span>
-<span class="nc" id="L633">                completeTurnExceptionally(</span>
-<span class="nc" id="L634">                        turnId, new CodexAppServerTerminalException(&quot;turn_cancelled&quot;, summarize(params)));</span>
-<span class="nc bnc" id="L635" title="All 4 branches missed.">            } else if (isTerminalError(method, params) &amp;&amp; turnId != null) {</span>
-<span class="nc" id="L636">                completeTurnExceptionally(</span>
-<span class="nc" id="L637">                        turnId, terminalTurnFailure(&quot;turn_failed&quot;, params.path(&quot;error&quot;), params.path(&quot;error&quot;)));</span>
+<span class="nc" id="L635">                }</span>
+<span class="nc" id="L636">                future.complete(params);</span>
+<span class="nc bnc" id="L637" title="All 4 branches missed.">            } else if (isTurnFailure(method) &amp;&amp; turnId != null) {</span>
+<span class="nc" id="L638">                completeTurnExceptionally(turnId, terminalTurnFailure(&quot;turn_failed&quot;, turnError(params), params));</span>
+<span class="nc bnc" id="L639" title="All 4 branches missed.">            } else if (isTurnCancellation(method) &amp;&amp; turnId != null) {</span>
+<span class="nc" id="L640">                completeTurnExceptionally(</span>
+<span class="nc" id="L641">                        turnId, new CodexAppServerTerminalException(&quot;turn_cancelled&quot;, summarize(params)));</span>
+<span class="nc bnc" id="L642" title="All 4 branches missed.">            } else if (isTerminalError(method, params) &amp;&amp; turnId != null) {</span>
+<span class="nc" id="L643">                completeTurnExceptionally(</span>
+<span class="nc" id="L644">                        turnId, terminalTurnFailure(&quot;turn_failed&quot;, params.path(&quot;error&quot;), params.path(&quot;error&quot;)));</span>
             }
-<span class="nc" id="L639">        }</span>
+<span class="nc" id="L646">        }</span>
 
         private JsonNode mergedRateLimits(JsonNode update) {
-<span class="nc bnc" id="L642" title="All 2 branches missed.">            if (!update.isObject()) {</span>
-<span class="nc" id="L643">                JsonNode latest = rateLimitState.latest;</span>
-<span class="nc bnc" id="L644" title="All 2 branches missed.">                return latest == null ? json.getNodeFactory().nullNode() : latest.deepCopy();</span>
+<span class="nc bnc" id="L649" title="All 2 branches missed.">            if (!update.isObject()) {</span>
+<span class="nc" id="L650">                JsonNode latest = rateLimitState.latest;</span>
+<span class="nc bnc" id="L651" title="All 2 branches missed.">                return latest == null ? json.getNodeFactory().nullNode() : latest.deepCopy();</span>
             }
-<span class="nc" id="L646">            JsonNode previous = rateLimitState.latest;</span>
-<span class="nc bnc" id="L647" title="All 4 branches missed.">            ObjectNode merged = previous != null &amp;&amp; previous.isObject() ? ((ObjectNode) previous).deepCopy() : object();</span>
-<span class="nc" id="L648">            mergeAvailableRateLimitMetadata(merged, update);</span>
-<span class="nc" id="L649">            mergeRateLimitWindow(merged, update, &quot;primary&quot;);</span>
-<span class="nc" id="L650">            mergeRateLimitWindow(merged, update, &quot;secondary&quot;);</span>
-<span class="nc" id="L651">            return merged;</span>
+<span class="nc" id="L653">            JsonNode previous = rateLimitState.latest;</span>
+<span class="nc bnc" id="L654" title="All 4 branches missed.">            ObjectNode merged = previous != null &amp;&amp; previous.isObject() ? ((ObjectNode) previous).deepCopy() : object();</span>
+<span class="nc" id="L655">            mergeAvailableRateLimitMetadata(merged, update);</span>
+<span class="nc" id="L656">            mergeRateLimitWindow(merged, update, &quot;primary&quot;);</span>
+<span class="nc" id="L657">            mergeRateLimitWindow(merged, update, &quot;secondary&quot;);</span>
+<span class="nc" id="L658">            return merged;</span>
         }
 
         private void mergeAvailableRateLimitMetadata(ObjectNode merged, JsonNode update) {
-<span class="nc" id="L655">            update.propertyNames().iterator().forEachRemaining(name -&gt; {</span>
-<span class="nc bnc" id="L656" title="All 4 branches missed.">                if (!Objects.equals(name, &quot;primary&quot;) &amp;&amp; !Objects.equals(name, &quot;secondary&quot;)) {</span>
-<span class="nc" id="L657">                    mergeAvailableField(merged, update, name);</span>
+<span class="nc" id="L662">            update.propertyNames().iterator().forEachRemaining(name -&gt; {</span>
+<span class="nc bnc" id="L663" title="All 4 branches missed.">                if (!Objects.equals(name, &quot;primary&quot;) &amp;&amp; !Objects.equals(name, &quot;secondary&quot;)) {</span>
+<span class="nc" id="L664">                    mergeAvailableField(merged, update, name);</span>
                 }
-<span class="nc" id="L659">            });</span>
-<span class="nc" id="L660">        }</span>
+<span class="nc" id="L666">            });</span>
+<span class="nc" id="L667">        }</span>
 
         private void mergeRateLimitWindow(ObjectNode merged, JsonNode update, String name) {
-<span class="nc" id="L663">            JsonNode incoming = update.get(name);</span>
-<span class="nc bnc" id="L664" title="All 6 branches missed.">            if (incoming == null || incoming.isNull() || !incoming.isObject()) {</span>
-<span class="nc" id="L665">                return;</span>
+<span class="nc" id="L670">            JsonNode incoming = update.get(name);</span>
+<span class="nc bnc" id="L671" title="All 6 branches missed.">            if (incoming == null || incoming.isNull() || !incoming.isObject()) {</span>
+<span class="nc" id="L672">                return;</span>
             }
-<span class="nc" id="L667">            JsonNode previous = merged.get(name);</span>
-<span class="nc bnc" id="L668" title="All 4 branches missed.">            ObjectNode window = previous != null &amp;&amp; previous.isObject() ? ((ObjectNode) previous).deepCopy() : object();</span>
-<span class="nc" id="L669">            incoming.propertyNames().iterator().forEachRemaining(field -&gt; mergeAvailableField(window, incoming, field));</span>
-<span class="nc" id="L670">            merged.set(name, window);</span>
-<span class="nc" id="L671">        }</span>
+<span class="nc" id="L674">            JsonNode previous = merged.get(name);</span>
+<span class="nc bnc" id="L675" title="All 4 branches missed.">            ObjectNode window = previous != null &amp;&amp; previous.isObject() ? ((ObjectNode) previous).deepCopy() : object();</span>
+<span class="nc" id="L676">            incoming.propertyNames().iterator().forEachRemaining(field -&gt; mergeAvailableField(window, incoming, field));</span>
+<span class="nc" id="L677">            merged.set(name, window);</span>
+<span class="nc" id="L678">        }</span>
 
         private void mergeAvailableField(ObjectNode merged, JsonNode update, String name) {
-<span class="nc" id="L674">            JsonNode available = update.get(name);</span>
-<span class="nc bnc" id="L675" title="All 4 branches missed.">            if (available != null &amp;&amp; !available.isNull()) {</span>
-<span class="nc" id="L676">                merged.set(name, available.deepCopy());</span>
+<span class="nc" id="L681">            JsonNode available = update.get(name);</span>
+<span class="nc bnc" id="L682" title="All 4 branches missed.">            if (available != null &amp;&amp; !available.isNull()) {</span>
+<span class="nc" id="L683">                merged.set(name, available.deepCopy());</span>
             }
-<span class="nc" id="L678">        }</span>
+<span class="nc" id="L685">        }</span>
 
         private CodexAppServerTerminalException terminalTurnFailure(
                 String code, JsonNode error, JsonNode messageFallback) {
-<span class="nc bnc" id="L682" title="All 2 branches missed.">            if (isUsageLimitError(error)) {</span>
-<span class="nc" id="L683">                return new CodexAppServerTerminalException(</span>
+<span class="nc bnc" id="L689" title="All 2 branches missed.">            if (isUsageLimitError(error)) {</span>
+<span class="nc" id="L690">                return new CodexAppServerTerminalException(</span>
                         code,
-<span class="nc" id="L685">                        turnErrorMessage(error),</span>
+<span class="nc" id="L692">                        turnErrorMessage(error),</span>
                         AgentRunResult.FailureCategory.CODEX_USAGE_LIMIT,
-<span class="nc" id="L687">                        usageLimitRetryNotBefore());</span>
+<span class="nc" id="L694">                        usageLimitRetryNotBefore());</span>
             }
-<span class="nc" id="L689">            return new CodexAppServerTerminalException(code, summarize(messageFallback));</span>
+<span class="nc" id="L696">            return new CodexAppServerTerminalException(code, summarize(messageFallback));</span>
         }
 
         private JsonNode turnError(JsonNode params) {
-<span class="nc" id="L693">            JsonNode error = params.path(&quot;turn&quot;).path(&quot;error&quot;);</span>
-<span class="nc bnc" id="L694" title="All 4 branches missed.">            return error.isMissingNode() || error.isNull() ? params : error;</span>
+<span class="nc" id="L700">            JsonNode error = params.path(&quot;turn&quot;).path(&quot;error&quot;);</span>
+<span class="nc bnc" id="L701" title="All 4 branches missed.">            return error.isMissingNode() || error.isNull() ? params : error;</span>
         }
 
         private String notificationSummary(String method, JsonNode params) {
-<span class="nc bnc" id="L698" title="All 3 branches missed.">            JsonNode error = switch (method) {</span>
-<span class="nc" id="L699">                case &quot;turn/completed&quot;, &quot;turn/failed&quot; -&gt; turnError(params);</span>
-<span class="nc" id="L700">                case &quot;error&quot; -&gt; params.path(&quot;error&quot;);</span>
-<span class="nc" id="L701">                default -&gt; json.getNodeFactory().missingNode();</span>
+<span class="nc bnc" id="L705" title="All 3 branches missed.">            JsonNode error = switch (method) {</span>
+<span class="nc" id="L706">                case &quot;turn/completed&quot;, &quot;turn/failed&quot; -&gt; turnError(params);</span>
+<span class="nc" id="L707">                case &quot;error&quot; -&gt; params.path(&quot;error&quot;);</span>
+<span class="nc" id="L708">                default -&gt; json.getNodeFactory().missingNode();</span>
             };
-<span class="nc bnc" id="L703" title="All 2 branches missed.">            return isUsageLimitError(error) ? turnErrorMessage(error) : summarize(params);</span>
+<span class="nc bnc" id="L710" title="All 2 branches missed.">            return isUsageLimitError(error) ? turnErrorMessage(error) : summarize(params);</span>
         }
 
         private Optional&lt;Instant&gt; usageLimitRetryNotBefore() {
             JsonNode snapshot;
-<span class="nc" id="L708">            synchronized (rateLimitState) {</span>
-<span class="nc" id="L709">                snapshot = rateLimitState.latest;</span>
-<span class="nc" id="L710">            }</span>
-<span class="nc bnc" id="L711" title="All 4 branches missed.">            if (snapshot == null || !snapshot.isObject()) {</span>
-<span class="nc" id="L712">                return Optional.empty();</span>
+<span class="nc" id="L715">            synchronized (rateLimitState) {</span>
+<span class="nc" id="L716">                snapshot = rateLimitState.latest;</span>
+<span class="nc" id="L717">            }</span>
+<span class="nc bnc" id="L718" title="All 4 branches missed.">            if (snapshot == null || !snapshot.isObject()) {</span>
+<span class="nc" id="L719">                return Optional.empty();</span>
             }
-<span class="nc" id="L714">            Instant now = clock.instant();</span>
-<span class="nc" id="L715">            return Stream.of(snapshot.path(&quot;primary&quot;), snapshot.path(&quot;secondary&quot;))</span>
-<span class="nc" id="L716">                    .map(window -&gt; exhaustedWindowReset(window, now))</span>
-<span class="nc" id="L717">                    .flatMap(Optional::stream)</span>
-<span class="nc" id="L718">                    .max(Instant::compareTo);</span>
+<span class="nc" id="L721">            Instant now = clock.instant();</span>
+<span class="nc" id="L722">            return Stream.of(snapshot.path(&quot;primary&quot;), snapshot.path(&quot;secondary&quot;))</span>
+<span class="nc" id="L723">                    .map(window -&gt; exhaustedWindowReset(window, now))</span>
+<span class="nc" id="L724">                    .flatMap(Optional::stream)</span>
+<span class="nc" id="L725">                    .max(Instant::compareTo);</span>
         }
 
         private Optional&lt;Instant&gt; exhaustedWindowReset(JsonNode window, Instant now) {
-<span class="nc" id="L722">            JsonNode usedPercent = window.path(&quot;usedPercent&quot;);</span>
-<span class="nc" id="L723">            JsonNode resetsAt = window.path(&quot;resetsAt&quot;);</span>
-<span class="nc bnc" id="L724" title="All 2 branches missed.">            if (!window.isObject()</span>
-<span class="nc bnc" id="L725" title="All 2 branches missed.">                    || !usedPercent.isIntegralNumber()</span>
-<span class="nc bnc" id="L726" title="All 2 branches missed.">                    || !usedPercent.canConvertToInt()</span>
-<span class="nc bnc" id="L727" title="All 2 branches missed.">                    || usedPercent.intValue() &lt; 100</span>
-<span class="nc bnc" id="L728" title="All 2 branches missed.">                    || !resetsAt.isIntegralNumber()</span>
-<span class="nc bnc" id="L729" title="All 2 branches missed.">                    || !resetsAt.canConvertToLong()) {</span>
-<span class="nc" id="L730">                return Optional.empty();</span>
+<span class="nc" id="L729">            JsonNode usedPercent = window.path(&quot;usedPercent&quot;);</span>
+<span class="nc" id="L730">            JsonNode resetsAt = window.path(&quot;resetsAt&quot;);</span>
+<span class="nc bnc" id="L731" title="All 2 branches missed.">            if (!window.isObject()</span>
+<span class="nc bnc" id="L732" title="All 2 branches missed.">                    || !usedPercent.isIntegralNumber()</span>
+<span class="nc bnc" id="L733" title="All 2 branches missed.">                    || !usedPercent.canConvertToInt()</span>
+<span class="nc bnc" id="L734" title="All 2 branches missed.">                    || usedPercent.intValue() &lt; 100</span>
+<span class="nc bnc" id="L735" title="All 2 branches missed.">                    || !resetsAt.isIntegralNumber()</span>
+<span class="nc bnc" id="L736" title="All 2 branches missed.">                    || !resetsAt.canConvertToLong()) {</span>
+<span class="nc" id="L737">                return Optional.empty();</span>
             }
             try {
-<span class="nc" id="L733">                Instant reset = Instant.ofEpochSecond(resetsAt.longValue());</span>
-<span class="nc bnc" id="L734" title="All 2 branches missed.">                return reset.isAfter(now) ? Optional.of(reset) : Optional.empty();</span>
-<span class="nc" id="L735">            } catch (DateTimeException | ArithmeticException e) {</span>
-<span class="nc" id="L736">                return Optional.empty();</span>
+<span class="nc" id="L740">                Instant reset = Instant.ofEpochSecond(resetsAt.longValue());</span>
+<span class="nc bnc" id="L741" title="All 2 branches missed.">                return reset.isAfter(now) ? Optional.of(reset) : Optional.empty();</span>
+<span class="nc" id="L742">            } catch (DateTimeException | ArithmeticException e) {</span>
+<span class="nc" id="L743">                return Optional.empty();</span>
             }
         }
 
         private boolean isTurnFailure(String method) {
-<span class="nc" id="L741">            return Objects.equals(method, &quot;turn/failed&quot;);</span>
+<span class="nc" id="L748">            return Objects.equals(method, &quot;turn/failed&quot;);</span>
         }
 
         private boolean isTurnCancellation(String method) {
-<span class="nc bnc" id="L745" title="All 4 branches missed.">            return Objects.equals(method, &quot;turn/cancelled&quot;) || Objects.equals(method, &quot;turn/canceled&quot;);</span>
+<span class="nc bnc" id="L752" title="All 4 branches missed.">            return Objects.equals(method, &quot;turn/cancelled&quot;) || Objects.equals(method, &quot;turn/canceled&quot;);</span>
         }
 
         private boolean isTerminalError(String method, JsonNode params) {
-<span class="nc bnc" id="L749" title="All 4 branches missed.">            return Objects.equals(method, &quot;error&quot;) &amp;&amp; !params.path(&quot;willRetry&quot;).asBoolean(false);</span>
+<span class="nc bnc" id="L756" title="All 4 branches missed.">            return Objects.equals(method, &quot;error&quot;) &amp;&amp; !params.path(&quot;willRetry&quot;).asBoolean(false);</span>
         }
 
         private void completeTurnExceptionally(String turnId, Throwable failure) {
             CompletableFuture&lt;JsonNode&gt; future;
-<span class="nc" id="L754">            synchronized (turnCompletionLock) {</span>
-<span class="nc" id="L755">                future = turnCompletions.remove(turnId);</span>
-<span class="nc bnc" id="L756" title="All 2 branches missed.">                if (future == null) {</span>
-<span class="nc" id="L757">                    terminalTurnFailures.put(turnId, failure);</span>
-<span class="nc" id="L758">                    return;</span>
+<span class="nc" id="L761">            synchronized (turnCompletionLock) {</span>
+<span class="nc" id="L762">                future = turnCompletions.remove(turnId);</span>
+<span class="nc bnc" id="L763" title="All 2 branches missed.">                if (future == null) {</span>
+<span class="nc" id="L764">                    terminalTurnFailures.put(turnId, failure);</span>
+<span class="nc" id="L765">                    return;</span>
                 }
-<span class="nc" id="L760">            }</span>
-<span class="nc" id="L761">            future.completeExceptionally(failure);</span>
-<span class="nc" id="L762">        }</span>
+<span class="nc" id="L767">            }</span>
+<span class="nc" id="L768">            future.completeExceptionally(failure);</span>
+<span class="nc" id="L769">        }</span>
 
         private void failPending(Throwable failure) {
-<span class="nc" id="L765">            readerFailure.compareAndSet(null, failure);</span>
-<span class="nc" id="L766">            responses.values().forEach(future -&gt; future.completeExceptionally(failure));</span>
-<span class="nc" id="L767">            synchronized (turnCompletionLock) {</span>
-<span class="nc" id="L768">                turnCompletions.values().forEach(future -&gt; future.completeExceptionally(failure));</span>
-<span class="nc" id="L769">                turnCompletions.clear();</span>
-<span class="nc" id="L770">            }</span>
-<span class="nc" id="L771">        }</span>
+<span class="nc" id="L772">            readerFailure.compareAndSet(null, failure);</span>
+<span class="nc" id="L773">            responses.values().forEach(future -&gt; future.completeExceptionally(failure));</span>
+<span class="nc" id="L774">            synchronized (turnCompletionLock) {</span>
+<span class="nc" id="L775">                turnCompletions.values().forEach(future -&gt; future.completeExceptionally(failure));</span>
+<span class="nc" id="L776">                turnCompletions.clear();</span>
+<span class="nc" id="L777">            }</span>
+<span class="nc" id="L778">        }</span>
 
         private String turnId(JsonNode params) {
-<span class="nc" id="L774">            String nestedTurnId = params.at(&quot;/turn/id&quot;).asString(null);</span>
-<span class="nc bnc" id="L775" title="All 2 branches missed.">            return nestedTurnId == null ? params.path(&quot;turnId&quot;).asString(null) : nestedTurnId;</span>
+<span class="nc" id="L781">            String nestedTurnId = params.at(&quot;/turn/id&quot;).asString(null);</span>
+<span class="nc bnc" id="L782" title="All 2 branches missed.">            return nestedTurnId == null ? params.path(&quot;turnId&quot;).asString(null) : nestedTurnId;</span>
         }
 
         private Exception unwrapReaderFailure(ExecutionException failure) {
-<span class="nc" id="L779">            return unwrapReaderFailure(failure.getCause(), failure);</span>
+<span class="nc" id="L786">            return unwrapReaderFailure(failure.getCause(), failure);</span>
         }
 
         private Exception unwrapReaderFailure(Throwable failure) {
-<span class="nc" id="L783">            return unwrapReaderFailure(failure, null);</span>
+<span class="nc" id="L790">            return unwrapReaderFailure(failure, null);</span>
         }
 
         private Exception unwrapReaderFailure(Throwable failure, Throwable wrapper) {
-<span class="nc bnc" id="L787" title="All 2 branches missed.">            if (failure instanceof CodexAppServerTerminalException terminalFailure) {</span>
-<span class="nc" id="L788">                addSuppressedWrapper(terminalFailure, wrapper);</span>
-<span class="nc" id="L789">                return terminalFailure;</span>
+<span class="nc bnc" id="L794" title="All 2 branches missed.">            if (failure instanceof CodexAppServerTerminalException terminalFailure) {</span>
+<span class="nc" id="L795">                addSuppressedWrapper(terminalFailure, wrapper);</span>
+<span class="nc" id="L796">                return terminalFailure;</span>
             }
-<span class="nc bnc" id="L791" title="All 2 branches missed.">            return new IOException(&quot;app-server reader failed&quot;, wrapper == null ? failure : wrapper);</span>
+<span class="nc bnc" id="L798" title="All 2 branches missed.">            return new IOException(&quot;app-server reader failed&quot;, wrapper == null ? failure : wrapper);</span>
         }
 
         private Exception unwrapResponseFailure(ExecutionException failure) {
-<span class="nc" id="L795">            Throwable cause = failure.getCause();</span>
-<span class="nc bnc" id="L796" title="All 2 branches missed.">            if (cause instanceof CodexAppServerTerminalException terminalFailure) {</span>
-<span class="nc" id="L797">                terminalFailure.addSuppressed(failure);</span>
-<span class="nc" id="L798">                return terminalFailure;</span>
+<span class="nc" id="L802">            Throwable cause = failure.getCause();</span>
+<span class="nc bnc" id="L803" title="All 2 branches missed.">            if (cause instanceof CodexAppServerTerminalException terminalFailure) {</span>
+<span class="nc" id="L804">                terminalFailure.addSuppressed(failure);</span>
+<span class="nc" id="L805">                return terminalFailure;</span>
             }
-<span class="nc bnc" id="L800" title="All 2 branches missed.">            if (cause instanceof Exception exception) {</span>
-<span class="nc" id="L801">                exception.addSuppressed(failure);</span>
-<span class="nc" id="L802">                return exception;</span>
+<span class="nc bnc" id="L807" title="All 2 branches missed.">            if (cause instanceof Exception exception) {</span>
+<span class="nc" id="L808">                exception.addSuppressed(failure);</span>
+<span class="nc" id="L809">                return exception;</span>
             }
-<span class="nc" id="L804">            return new IOException(&quot;app-server request failed&quot;, failure);</span>
+<span class="nc" id="L811">            return new IOException(&quot;app-server request failed&quot;, failure);</span>
         }
 
         private void addSuppressedWrapper(Exception exception, Throwable wrapper) {
-<span class="nc bnc" id="L808" title="All 2 branches missed.">            if (wrapper != null) {</span>
-<span class="nc" id="L809">                exception.addSuppressed(wrapper);</span>
+<span class="nc bnc" id="L815" title="All 2 branches missed.">            if (wrapper != null) {</span>
+<span class="nc" id="L816">                exception.addSuppressed(wrapper);</span>
             }
-<span class="nc" id="L811">        }</span>
+<span class="nc" id="L818">        }</span>
 
         private Map&lt;String, Long&gt; extractUsage(String method, JsonNode params) {
-<span class="nc bnc" id="L814" title="All 2 branches missed.">            if (!&quot;thread/tokenUsage/updated&quot;.equals(method)) {</span>
-<span class="nc" id="L815">                return Map.of();</span>
+<span class="nc bnc" id="L821" title="All 2 branches missed.">            if (!&quot;thread/tokenUsage/updated&quot;.equals(method)) {</span>
+<span class="nc" id="L822">                return Map.of();</span>
             }
-<span class="nc" id="L817">            JsonNode usage = params.path(&quot;usage&quot;);</span>
-<span class="nc bnc" id="L818" title="All 6 branches missed.">            if (usage.isMissingNode() || usage.isNull() || usage.isEmpty()) {</span>
-<span class="nc" id="L819">                usage = params.path(&quot;tokenUsage&quot;).path(&quot;total&quot;);</span>
+<span class="nc" id="L824">            JsonNode usage = params.path(&quot;usage&quot;);</span>
+<span class="nc bnc" id="L825" title="All 6 branches missed.">            if (usage.isMissingNode() || usage.isNull() || usage.isEmpty()) {</span>
+<span class="nc" id="L826">                usage = params.path(&quot;tokenUsage&quot;).path(&quot;total&quot;);</span>
             }
-<span class="nc" id="L821">            return Map.of(</span>
+<span class="nc" id="L828">            return Map.of(</span>
                     &quot;input_tokens&quot;,
-<span class="nc" id="L823">                    usage.path(&quot;inputTokens&quot;).asLong(usage.path(&quot;input_tokens&quot;).asLong(0)),</span>
+<span class="nc" id="L830">                    usage.path(&quot;inputTokens&quot;).asLong(usage.path(&quot;input_tokens&quot;).asLong(0)),</span>
                     &quot;output_tokens&quot;,
-<span class="nc" id="L825">                    usage.path(&quot;outputTokens&quot;)</span>
-<span class="nc" id="L826">                            .asLong(usage.path(&quot;output_tokens&quot;).asLong(0)),</span>
+<span class="nc" id="L832">                    usage.path(&quot;outputTokens&quot;)</span>
+<span class="nc" id="L833">                            .asLong(usage.path(&quot;output_tokens&quot;).asLong(0)),</span>
                     &quot;total_tokens&quot;,
-<span class="nc" id="L828">                    usage.path(&quot;totalTokens&quot;).asLong(usage.path(&quot;total_tokens&quot;).asLong(0)));</span>
+<span class="nc" id="L835">                    usage.path(&quot;totalTokens&quot;).asLong(usage.path(&quot;total_tokens&quot;).asLong(0)));</span>
         }
 
         @Override
         public void close() {
             try {
-<span class="nc" id="L834">                RuntimeProcessShutdown.stop(process);</span>
+<span class="nc" id="L841">                RuntimeProcessShutdown.stop(process);</span>
             } finally {
-<span class="nc" id="L836">                closeWriter();</span>
+<span class="nc" id="L843">                closeWriter();</span>
             }
-<span class="nc" id="L838">        }</span>
+<span class="nc" id="L845">        }</span>
 
         private void closeWriter() {
-<span class="nc" id="L841">            synchronized (writerLock) {</span>
+<span class="nc" id="L848">            synchronized (writerLock) {</span>
                 try {
-<span class="nc" id="L843">                    writer.close();</span>
-<span class="nc" id="L844">                } catch (IOException e) {</span>
-<span class="nc" id="L845">                    LOG.debugf(&quot;codex_stdin pid=%d outcome=close_failed reason=%s&quot;, process.pid(), e.getMessage());</span>
-<span class="nc" id="L846">                }</span>
-<span class="nc" id="L847">            }</span>
-<span class="nc" id="L848">        }</span>
+<span class="nc" id="L850">                    writer.close();</span>
+<span class="nc" id="L851">                } catch (IOException e) {</span>
+<span class="nc" id="L852">                    LOG.debugf(&quot;codex_stdin pid=%d outcome=close_failed reason=%s&quot;, process.pid(), e.getMessage());</span>
+<span class="nc" id="L853">                }</span>
+<span class="nc" id="L854">            }</span>
+<span class="nc" id="L855">        }</span>
     }
 }
 </pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

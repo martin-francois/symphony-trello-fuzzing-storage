@@ -6,9 +6,12 @@ import ch.fmartin.symphony.trello.process.RuntimeProcessShutdown;
 import ch.fmartin.symphony.trello.setup.ConnectedWorkflowResolver;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.function.UnaryOperator;
 import org.jboss.logging.Logger;
@@ -16,94 +19,147 @@ import org.jspecify.annotations.Nullable;
 
 @ApplicationScoped
 public class HookRunner {
-<span class="nc" id="L19">    private static final Logger LOG = Logger.getLogger(HookRunner.class);</span>
+<span class="nc" id="L22">    private static final Logger LOG = Logger.getLogger(HookRunner.class);</span>
     private static final int LOG_OUTPUT_LIMIT = 4_096;
+    // Three UTF-8 bytes per UTF-16 code unit suffice to detect character-level truncation,
+    // including one extra code unit beyond the preserved prefix.
+    private static final int CAPTURE_BYTE_LIMIT = 3 * (LOG_OUTPUT_LIMIT + 1);
+    private static final int READ_BUFFER_SIZE = 8_192;
+<span class="nc" id="L28">    private static final Duration OUTPUT_POLL_INTERVAL = Duration.ofMillis(5);</span>
 
     private final UnaryOperator&lt;EffectiveConfig&gt; credentialProtection;
 
     @Inject
     public HookRunner(ConnectedWorkflowResolver connectedWorkflows) {
-<span class="nc" id="L26">        this(connectedWorkflows::protectHook);</span>
-<span class="nc" id="L27">    }</span>
+<span class="nc" id="L34">        this(connectedWorkflows::protectHook);</span>
+<span class="nc" id="L35">    }</span>
 
     /// @param credentialProtection adds the credential sources known when a hook runs, because a
     ///     hook can run long after its config was resolved
-<span class="nc" id="L31">    public HookRunner(UnaryOperator&lt;EffectiveConfig&gt; credentialProtection) {</span>
-<span class="nc" id="L32">        this.credentialProtection = credentialProtection;</span>
-<span class="nc" id="L33">    }</span>
+<span class="nc" id="L39">    public HookRunner(UnaryOperator&lt;EffectiveConfig&gt; credentialProtection) {</span>
+<span class="nc" id="L40">        this.credentialProtection = credentialProtection;</span>
+<span class="nc" id="L41">    }</span>
 
     public void runRequired(String name, @Nullable String script, Path cwd, EffectiveConfig config) {
-<span class="nc bnc" id="L36" title="All 4 branches missed.">        if (script == null || script.isBlank()) {</span>
-<span class="nc" id="L37">            return;</span>
+<span class="nc bnc" id="L44" title="All 4 branches missed.">        if (script == null || script.isBlank()) {</span>
+<span class="nc" id="L45">            return;</span>
         }
-<span class="nc" id="L39">        HookResult result = run(name, script, cwd, config);</span>
-<span class="nc bnc" id="L40" title="All 2 branches missed.">        if (!result.success()) {</span>
-<span class="nc" id="L41">            throw new WorkspaceException(&quot;hook_failed&quot;, &quot;Hook &quot; + name + &quot; failed: &quot; + result.summary());</span>
+<span class="nc" id="L47">        HookResult result = run(name, script, cwd, config);</span>
+<span class="nc bnc" id="L48" title="All 2 branches missed.">        if (!result.success()) {</span>
+<span class="nc" id="L49">            throw new WorkspaceException(&quot;hook_failed&quot;, &quot;Hook &quot; + name + &quot; failed: &quot; + result.summary());</span>
         }
-<span class="nc" id="L43">    }</span>
+<span class="nc" id="L51">    }</span>
 
     public void runBestEffort(String name, @Nullable String script, @Nullable Path cwd, EffectiveConfig config) {
-<span class="nc bnc" id="L46" title="All 6 branches missed.">        if (script == null || script.isBlank() || cwd == null) {</span>
-<span class="nc" id="L47">            return;</span>
+<span class="nc bnc" id="L54" title="All 6 branches missed.">        if (script == null || script.isBlank() || cwd == null) {</span>
+<span class="nc" id="L55">            return;</span>
         }
-<span class="nc" id="L49">        HookResult result = run(name, script, cwd, config);</span>
-<span class="nc bnc" id="L50" title="All 2 branches missed.">        if (!result.success()) {</span>
-<span class="nc" id="L51">            LOG.warnf(&quot;hook=%s outcome=failed reason=%s&quot;, name, result.summary());</span>
+<span class="nc" id="L57">        HookResult result = run(name, script, cwd, config);</span>
+<span class="nc bnc" id="L58" title="All 2 branches missed.">        if (!result.success()) {</span>
+<span class="nc" id="L59">            LOG.warnf(&quot;hook=%s outcome=failed reason=%s&quot;, name, result.summary());</span>
         }
-<span class="nc" id="L53">    }</span>
+<span class="nc" id="L61">    }</span>
 
     private HookResult run(String name, String script, Path cwd, EffectiveConfig config) {
-<span class="nc" id="L56">        LOG.infof(&quot;hook=%s cwd=%s outcome=started&quot;, name, cwd);</span>
+<span class="nc" id="L64">        LOG.infof(&quot;hook=%s cwd=%s outcome=started&quot;, name, cwd);</span>
         Process process;
         try {
-<span class="nc" id="L59">            ProcessBuilder processBuilder = new ProcessBuilder(List.of(&quot;bash&quot;, &quot;-c&quot;, script))</span>
-<span class="nc" id="L60">                    .directory(cwd.toFile())</span>
-<span class="nc" id="L61">                    .redirectErrorStream(true);</span>
-<span class="nc" id="L62">            ProcessEnvironment.removeSecrets(processBuilder, credentialProtection.apply(config));</span>
-<span class="nc" id="L63">            Path workspaceParent = cwd.toAbsolutePath().normalize().getParent();</span>
-<span class="nc bnc" id="L64" title="All 2 branches missed.">            if (workspaceParent != null) {</span>
-<span class="nc" id="L65">                ProcessEnvironment.limitGitDiscovery(processBuilder, workspaceParent);</span>
+<span class="nc" id="L67">            ProcessBuilder processBuilder = new ProcessBuilder(List.of(&quot;bash&quot;, &quot;-c&quot;, script))</span>
+<span class="nc" id="L68">                    .directory(cwd.toFile())</span>
+<span class="nc" id="L69">                    .redirectErrorStream(true);</span>
+<span class="nc" id="L70">            ProcessEnvironment.removeSecrets(processBuilder, credentialProtection.apply(config));</span>
+<span class="nc" id="L71">            Path workspaceParent = cwd.toAbsolutePath().normalize().getParent();</span>
+<span class="nc bnc" id="L72" title="All 2 branches missed.">            if (workspaceParent != null) {</span>
+<span class="nc" id="L73">                ProcessEnvironment.limitGitDiscovery(processBuilder, workspaceParent);</span>
             }
-<span class="nc" id="L67">            process = processBuilder.start();</span>
-<span class="nc" id="L68">        } catch (IOException e) {</span>
-<span class="nc" id="L69">            return HookResult.failure(&quot;start_failed: &quot; + e.getMessage());</span>
-<span class="nc" id="L70">        }</span>
-        try {
-<span class="nc" id="L72">            boolean finished = process.waitFor(config.hooks().timeout());</span>
-<span class="nc bnc" id="L73" title="All 2 branches missed.">            if (!finished) {</span>
-<span class="nc" id="L74">                return HookResult.failure(</span>
-<span class="nc" id="L75">                        &quot;timeout after &quot; + config.hooks().timeout().toMillis() + &quot; ms&quot;);</span>
+<span class="nc" id="L75">            process = processBuilder.start();</span>
+<span class="nc" id="L76">        } catch (IOException e) {</span>
+<span class="nc" id="L77">            return HookResult.failure(&quot;start_failed: &quot; + e.getMessage());</span>
+<span class="nc" id="L78">        }</span>
+<span class="nc" id="L79">        try (InputStream input = process.getInputStream()) {</span>
+            try {
+<span class="nc" id="L81">                var captured = new ByteArrayOutputStream(CAPTURE_BYTE_LIMIT);</span>
+<span class="nc" id="L82">                boolean finished =</span>
+<span class="nc" id="L83">                        waitForAndCapture(process, input, config.hooks().timeout(), captured);</span>
+<span class="nc" id="L84">                String output = truncate(captured.toString(StandardCharsets.UTF_8));</span>
+<span class="nc bnc" id="L85" title="All 2 branches missed.">                if (!finished) {</span>
+<span class="nc" id="L86">                    return HookResult.failure(</span>
+<span class="nc" id="L87">                            &quot;timeout after &quot; + config.hooks().timeout().toMillis() + &quot; ms output=&quot; + output);</span>
+                }
+<span class="nc bnc" id="L89" title="All 2 branches missed.">                if (process.exitValue() == 0) {</span>
+<span class="nc" id="L90">                    LOG.infof(&quot;hook=%s cwd=%s outcome=completed&quot;, name, cwd);</span>
+<span class="nc" id="L91">                    return HookResult.success(output);</span>
+                }
+<span class="nc" id="L93">                return HookResult.failure(&quot;exit_code=&quot; + process.exitValue() + &quot; output=&quot; + output);</span>
+<span class="nc" id="L94">            } catch (InterruptedException e) {</span>
+<span class="nc" id="L95">                Thread.currentThread().interrupt();</span>
+<span class="nc" id="L96">                return HookResult.failure(&quot;interrupted&quot;);</span>
+            } finally {
+                // Confirm process shutdown before closing its output pipe.
+<span class="nc" id="L99">                RuntimeProcessShutdown.stop(process);</span>
             }
-<span class="nc" id="L77">            String output = truncate(new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8));</span>
-<span class="nc bnc" id="L78" title="All 2 branches missed.">            if (process.exitValue() == 0) {</span>
-<span class="nc" id="L79">                LOG.infof(&quot;hook=%s cwd=%s outcome=completed&quot;, name, cwd);</span>
-<span class="nc" id="L80">                return HookResult.success(output);</span>
-            }
-<span class="nc" id="L82">            return HookResult.failure(&quot;exit_code=&quot; + process.exitValue() + &quot; output=&quot; + output);</span>
-<span class="nc" id="L83">        } catch (InterruptedException e) {</span>
-<span class="nc" id="L84">            Thread.currentThread().interrupt();</span>
-<span class="nc" id="L85">            return HookResult.failure(&quot;interrupted&quot;);</span>
-<span class="nc" id="L86">        } catch (IOException e) {</span>
-<span class="nc" id="L87">            return HookResult.failure(&quot;output_read_failed: &quot; + e.getMessage());</span>
-        } finally {
-<span class="nc" id="L89">            RuntimeProcessShutdown.stop(process);</span>
+<span class="nc bnc" id="L101" title="All 6 branches missed.">        } catch (IOException e) {</span>
+<span class="nc" id="L102">            return HookResult.failure(&quot;output_read_failed: &quot; + e.getMessage());</span>
         }
     }
+
+    private static boolean waitForAndCapture(
+            Process process, InputStream input, Duration timeout, ByteArrayOutputStream captured)
+            throws IOException, InterruptedException {
+<span class="nc" id="L109">        long deadline = System.nanoTime() + timeout.toNanos();</span>
+<span class="nc" id="L110">        byte[] buffer = new byte[READ_BUFFER_SIZE];</span>
+        while (true) {
+<span class="nc bnc" id="L112" title="All 2 branches missed.">            if (Thread.interrupted()) {</span>
+<span class="nc" id="L113">                throw new InterruptedException();</span>
+            }
+<span class="nc bnc" id="L115" title="All 2 branches missed.">            boolean exited = !process.isAlive();</span>
+<span class="nc" id="L116">            long remaining = deadline - System.nanoTime();</span>
+            // Drain a snapshot of available bytes without waiting for EOF. A descendant can
+            // still hold the pipe open, so an unbounded read after exit would defeat the deadline.
+<span class="nc" id="L119">            int available = input.available();</span>
+<span class="nc bnc" id="L120" title="All 2 branches missed.">            if (available &gt; 0) {</span>
+<span class="nc" id="L121">                drainAvailable(input, buffer, captured, available);</span>
+            }
+<span class="nc bnc" id="L123" title="All 2 branches missed.">            if (exited) {</span>
+<span class="nc" id="L124">                return true;</span>
+            }
+<span class="nc bnc" id="L126" title="All 2 branches missed.">            if (remaining &lt;= 0) {</span>
+<span class="nc" id="L127">                return false;</span>
+            }
+<span class="nc bnc" id="L129" title="All 2 branches missed.">            if (available == 0) {</span>
+<span class="nc" id="L130">                process.waitFor(Duration.ofNanos(Math.min(remaining, OUTPUT_POLL_INTERVAL.toNanos())));</span>
+            }
+<span class="nc" id="L132">        }</span>
+    }
+
+    private static void drainAvailable(InputStream input, byte[] buffer, ByteArrayOutputStream captured, int available)
+            throws IOException {
+<span class="nc" id="L137">        int remaining = available;</span>
+<span class="nc bnc" id="L138" title="All 2 branches missed.">        while (remaining &gt; 0) {</span>
+<span class="nc" id="L139">            int count = input.read(buffer, 0, Math.min(buffer.length, remaining));</span>
+<span class="nc bnc" id="L140" title="All 2 branches missed.">            if (count &lt;= 0) {</span>
+<span class="nc" id="L141">                return;</span>
+            }
+<span class="nc" id="L143">            int retained = Math.min(count, CAPTURE_BYTE_LIMIT - captured.size());</span>
+<span class="nc" id="L144">            captured.write(buffer, 0, retained);</span>
+<span class="nc" id="L145">            remaining -= count;</span>
+<span class="nc" id="L146">        }</span>
+<span class="nc" id="L147">    }</span>
 
     private static String truncate(String output) {
-<span class="nc bnc" id="L94" title="All 4 branches missed.">        if (output == null || output.length() &lt;= LOG_OUTPUT_LIMIT) {</span>
-<span class="nc" id="L95">            return output;</span>
+<span class="nc bnc" id="L150" title="All 4 branches missed.">        if (output == null || output.length() &lt;= LOG_OUTPUT_LIMIT) {</span>
+<span class="nc" id="L151">            return output;</span>
         }
-<span class="nc" id="L97">        return output.substring(0, LOG_OUTPUT_LIMIT) + &quot;...&quot;;</span>
+<span class="nc" id="L153">        return output.substring(0, LOG_OUTPUT_LIMIT) + &quot;...&quot;;</span>
     }
 
-<span class="nc" id="L100">    private record HookResult(boolean success, String summary) {</span>
+<span class="nc" id="L156">    private record HookResult(boolean success, String summary) {</span>
         static HookResult success(String output) {
-<span class="nc" id="L102">            return new HookResult(true, output);</span>
+<span class="nc" id="L158">            return new HookResult(true, output);</span>
         }
 
         static HookResult failure(String reason) {
-<span class="nc" id="L106">            return new HookResult(false, reason);</span>
+<span class="nc" id="L162">            return new HookResult(false, reason);</span>
         }
     }
 }

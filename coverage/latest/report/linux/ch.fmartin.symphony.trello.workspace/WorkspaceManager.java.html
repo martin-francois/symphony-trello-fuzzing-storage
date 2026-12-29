@@ -1,89 +1,156 @@
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="en"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>WorkspaceManager.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">JaCoCo Coverage Report</a> &gt; <a href="index.source.html" class="el_package">ch.fmartin.symphony.trello.workspace</a> &gt; <span class="el_source">WorkspaceManager.java</span></div><h1>WorkspaceManager.java</h1><pre class="source lang-java linenums">package ch.fmartin.symphony.trello.workspace;
 
 import ch.fmartin.symphony.trello.config.EffectiveConfig;
+import com.google.common.base.Throwables;
 import jakarta.enterprise.context.ApplicationScoped;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import org.jspecify.annotations.Nullable;
 
 @ApplicationScoped
 public class WorkspaceManager {
-<span class="nc" id="L14">    private static final Pattern UNSAFE = Pattern.compile(&quot;[^A-Za-z0-9._-]&quot;);</span>
+<span class="nc" id="L21">    private static final Pattern UNSAFE = Pattern.compile(&quot;[^A-Za-z0-9._-]&quot;);</span>
 
     private final HookRunner hooks;
+<span class="nc" id="L24">    private final Set&lt;Path&gt; failedRollbacks = ConcurrentHashMap.newKeySet();</span>
 
-<span class="nc" id="L18">    public WorkspaceManager(HookRunner hooks) {</span>
-<span class="nc" id="L19">        this.hooks = hooks;</span>
-<span class="nc" id="L20">    }</span>
+<span class="nc" id="L26">    public WorkspaceManager(HookRunner hooks) {</span>
+<span class="nc" id="L27">        this.hooks = hooks;</span>
+<span class="nc" id="L28">    }</span>
 
     public Workspace createForCard(String cardIdentifier, EffectiveConfig config) {
-<span class="nc" id="L23">        String key = sanitize(cardIdentifier);</span>
-<span class="nc" id="L24">        Path root = config.workspace().root().toAbsolutePath().normalize();</span>
-<span class="nc" id="L25">        Path workspacePath = root.resolve(key).toAbsolutePath().normalize();</span>
-<span class="nc" id="L26">        requireInsideRoot(root, workspacePath);</span>
+<span class="nc" id="L31">        String key = sanitize(cardIdentifier);</span>
+<span class="nc" id="L32">        Path root = config.workspace().root().toAbsolutePath().normalize();</span>
+<span class="nc" id="L33">        Path workspacePath = root.resolve(key).toAbsolutePath().normalize();</span>
+<span class="nc" id="L34">        requireInsideRoot(root, workspacePath);</span>
+<span class="nc" id="L35">        rejectIncompleteWorkspace(workspacePath);</span>
 
         try {
-<span class="nc" id="L29">            Files.createDirectories(root);</span>
-<span class="nc" id="L30">            boolean created = Files.notExists(workspacePath);</span>
-<span class="nc bnc" id="L31" title="All 2 branches missed.">            if (created) {</span>
-<span class="nc" id="L32">                Files.createDirectory(workspacePath);</span>
-<span class="nc bnc" id="L33" title="All 2 branches missed.">            } else if (!Files.isDirectory(workspacePath)) {</span>
-<span class="nc" id="L34">                throw new WorkspaceException(</span>
+<span class="nc" id="L38">            Files.createDirectories(root);</span>
+<span class="nc" id="L39">            boolean created = Files.notExists(workspacePath);</span>
+<span class="nc bnc" id="L40" title="All 2 branches missed.">            if (created) {</span>
+<span class="nc" id="L41">                Files.createDirectory(workspacePath);</span>
+<span class="nc bnc" id="L42" title="All 2 branches missed.">            } else if (!Files.isDirectory(workspacePath)) {</span>
+<span class="nc" id="L43">                throw new WorkspaceException(</span>
                         &quot;workspace_not_directory&quot;, workspacePath + &quot; exists but is not a directory&quot;);
             }
-<span class="nc" id="L37">            var workspace = new Workspace(workspacePath, key, created);</span>
-<span class="nc bnc" id="L38" title="All 2 branches missed.">            if (created) {</span>
-<span class="nc" id="L39">                hooks.runRequired(&quot;after_create&quot;, config.hooks().afterCreate(), workspacePath, config);</span>
+<span class="nc" id="L46">            var workspace = new Workspace(workspacePath, key, created);</span>
+<span class="nc bnc" id="L47" title="All 2 branches missed.">            if (created) {</span>
+                try {
+<span class="nc" id="L49">                    hooks.runRequired(&quot;after_create&quot;, config.hooks().afterCreate(), workspacePath, config);</span>
+<span class="nc" id="L50">                } catch (WorkspaceException failure) {</span>
+                    // A normal hook failure is reported only after shutdown is confirmed.
+                    // UnconfirmedExitException must escape without touching the workspace.
+<span class="nc" id="L53">                    rollbackCreation(workspacePath, config, failure);</span>
+<span class="nc" id="L54">                    throw failure;</span>
+<span class="nc" id="L55">                }</span>
             }
-<span class="nc" id="L41">            return workspace;</span>
-<span class="nc" id="L42">        } catch (IOException e) {</span>
-<span class="nc" id="L43">            throw new WorkspaceException(&quot;workspace_create_failed&quot;, &quot;Workspace creation failed: &quot; + workspacePath, e);</span>
+<span class="nc" id="L57">            return workspace;</span>
+<span class="nc" id="L58">        } catch (IOException e) {</span>
+<span class="nc" id="L59">            throw new WorkspaceException(&quot;workspace_create_failed&quot;, &quot;Workspace creation failed: &quot; + workspacePath, e);</span>
         }
     }
 
+    private void rejectIncompleteWorkspace(Path workspacePath) {
+<span class="nc bnc" id="L64" title="All 2 branches missed.">        if (failedRollbacks.contains(workspacePath)) {</span>
+<span class="nc bnc" id="L65" title="All 2 branches missed.">            if (Files.notExists(workspacePath, LinkOption.NOFOLLOW_LINKS)) {</span>
+<span class="nc" id="L66">                failedRollbacks.remove(workspacePath);</span>
+            } else {
+<span class="nc" id="L68">                throw new WorkspaceException(</span>
+                        &quot;workspace_create_failed&quot;,
+                        &quot;Inspect and remove incomplete workspace before retry: &quot; + workspacePath);
+            }
+        }
+<span class="nc" id="L73">    }</span>
+
+    private void rollbackCreation(Path workspacePath, EffectiveConfig config, WorkspaceException failure) {
+        try {
+<span class="nc" id="L77">            removeUninterrupted(workspacePath, config);</span>
+<span class="nc" id="L78">        } catch (WorkspaceException cleanupFailure) {</span>
+<span class="nc" id="L79">            failedRollbacks.add(workspacePath);</span>
+<span class="nc" id="L80">            var rollbackFailure = new WorkspaceException(</span>
+<span class="nc" id="L81">                    failure.code(),</span>
+<span class="nc" id="L82">                    failure.getMessage() + &quot;; cannot remove incomplete workspace: &quot; + workspacePath,</span>
+                    cleanupFailure);
+<span class="nc" id="L84">            rollbackFailure.addSuppressed(failure);</span>
+<span class="nc" id="L85">            throw rollbackFailure;</span>
+<span class="nc" id="L86">        }</span>
+<span class="nc" id="L87">    }</span>
+
+    /// Rollback runs inside the worker task, so a cancellation can arrive at any time. A separate
+    /// thread keeps it from stopping before_remove halfway; join() keeps the interrupt for the worker.
+    private void removeUninterrupted(Path workspacePath, EffectiveConfig config) {
+        try {
+<span class="nc" id="L93">            CompletableFuture.runAsync(</span>
+<span class="nc" id="L94">                            () -&gt; removeWorkspace(workspacePath, config),</span>
+<span class="nc" id="L95">                            Thread.ofVirtual().name(&quot;symphony-workspace-rollback&quot;)::start)</span>
+<span class="nc" id="L96">                    .join();</span>
+<span class="nc" id="L97">        } catch (CompletionException e) {</span>
+<span class="nc" id="L98">            Throwables.throwIfUnchecked(e.getCause());</span>
+<span class="nc" id="L99">            throw e;</span>
+<span class="nc" id="L100">        }</span>
+<span class="nc" id="L101">    }</span>
+
     public void removeForIdentifierIfPresent(@Nullable String cardIdentifier, EffectiveConfig config) {
-<span class="nc bnc" id="L48" title="All 4 branches missed.">        if (cardIdentifier == null || cardIdentifier.isBlank()) {</span>
-<span class="nc" id="L49">            return;</span>
+<span class="nc bnc" id="L104" title="All 4 branches missed.">        if (cardIdentifier == null || cardIdentifier.isBlank()) {</span>
+<span class="nc" id="L105">            return;</span>
         }
-<span class="nc" id="L51">        Path root = config.workspace().root().toAbsolutePath().normalize();</span>
-<span class="nc" id="L52">        Path workspacePath =</span>
-<span class="nc" id="L53">                root.resolve(sanitize(cardIdentifier)).toAbsolutePath().normalize();</span>
-<span class="nc" id="L54">        requireInsideRoot(root, workspacePath);</span>
-<span class="nc bnc" id="L55" title="All 2 branches missed.">        if (!Files.exists(workspacePath)) {</span>
-<span class="nc" id="L56">            return;</span>
+<span class="nc" id="L107">        Path root = config.workspace().root().toAbsolutePath().normalize();</span>
+<span class="nc" id="L108">        Path workspacePath =</span>
+<span class="nc" id="L109">                root.resolve(sanitize(cardIdentifier)).toAbsolutePath().normalize();</span>
+<span class="nc" id="L110">        requireInsideRoot(root, workspacePath);</span>
+<span class="nc bnc" id="L111" title="All 2 branches missed.">        if (!Files.exists(workspacePath)) {</span>
+<span class="nc bnc" id="L112" title="All 2 branches missed.">            if (Files.notExists(workspacePath, LinkOption.NOFOLLOW_LINKS)) {</span>
+<span class="nc" id="L113">                failedRollbacks.remove(workspacePath);</span>
+            }
+<span class="nc" id="L115">            return;</span>
         }
-<span class="nc" id="L58">        hooks.runBestEffort(&quot;before_remove&quot;, config.hooks().beforeRemove(), workspacePath, config);</span>
-<span class="nc" id="L59">        try (var paths = Files.walk(workspacePath)) {</span>
-<span class="nc" id="L60">            paths.sorted(Comparator.reverseOrder()).forEach(path -&gt; {</span>
+<span class="nc" id="L117">        removeWorkspace(workspacePath, config);</span>
+<span class="nc" id="L118">        failedRollbacks.remove(workspacePath);</span>
+<span class="nc" id="L119">    }</span>
+
+    private void removeWorkspace(Path workspacePath, EffectiveConfig config) {
+<span class="nc" id="L122">        hooks.runBestEffort(&quot;before_remove&quot;, config.hooks().beforeRemove(), workspacePath, config);</span>
+<span class="nc bnc" id="L123" title="All 2 branches missed.">        if (Files.notExists(workspacePath, LinkOption.NOFOLLOW_LINKS)) {</span>
+<span class="nc" id="L124">            return;</span>
+        }
+<span class="nc" id="L126">        try (var paths = Files.walk(workspacePath)) {</span>
+<span class="nc" id="L127">            paths.sorted(Comparator.reverseOrder()).forEach(path -&gt; {</span>
                 try {
-<span class="nc" id="L62">                    Files.deleteIfExists(path);</span>
-<span class="nc" id="L63">                } catch (IOException e) {</span>
-<span class="nc" id="L64">                    throw new WorkspaceException(&quot;workspace_remove_failed&quot;, &quot;Failed to delete &quot; + path, e);</span>
-<span class="nc" id="L65">                }</span>
-<span class="nc" id="L66">            });</span>
-<span class="nc" id="L67">        } catch (IOException e) {</span>
-<span class="nc" id="L68">            throw new WorkspaceException(&quot;workspace_remove_failed&quot;, &quot;Failed to remove workspace &quot; + workspacePath, e);</span>
-<span class="nc" id="L69">        }</span>
-<span class="nc" id="L70">    }</span>
+<span class="nc" id="L129">                    Files.deleteIfExists(path);</span>
+<span class="nc" id="L130">                } catch (IOException e) {</span>
+<span class="nc" id="L131">                    throw new WorkspaceException(&quot;workspace_remove_failed&quot;, &quot;Failed to delete &quot; + path, e);</span>
+<span class="nc" id="L132">                }</span>
+<span class="nc" id="L133">            });</span>
+<span class="nc" id="L134">        } catch (IOException | UncheckedIOException e) {</span>
+<span class="nc" id="L135">            throw new WorkspaceException(&quot;workspace_remove_failed&quot;, &quot;Failed to remove workspace &quot; + workspacePath, e);</span>
+<span class="nc" id="L136">        }</span>
+<span class="nc" id="L137">    }</span>
 
     public static void requireInsideRoot(Path root, Path workspacePath) {
-<span class="nc" id="L73">        Path normalizedRoot = root.toAbsolutePath().normalize();</span>
-<span class="nc" id="L74">        Path normalizedWorkspace = workspacePath.toAbsolutePath().normalize();</span>
-<span class="nc bnc" id="L75" title="All 4 branches missed.">        if (!normalizedWorkspace.startsWith(normalizedRoot) || normalizedWorkspace.equals(normalizedRoot)) {</span>
-<span class="nc" id="L76">            throw new WorkspaceException(</span>
+<span class="nc" id="L140">        Path normalizedRoot = root.toAbsolutePath().normalize();</span>
+<span class="nc" id="L141">        Path normalizedWorkspace = workspacePath.toAbsolutePath().normalize();</span>
+<span class="nc bnc" id="L142" title="All 4 branches missed.">        if (!normalizedWorkspace.startsWith(normalizedRoot) || normalizedWorkspace.equals(normalizedRoot)) {</span>
+<span class="nc" id="L143">            throw new WorkspaceException(</span>
                     &quot;workspace_outside_root&quot;,
                     &quot;Workspace path must be a child of workspace root: &quot; + normalizedWorkspace);
         }
-<span class="nc" id="L80">    }</span>
+<span class="nc" id="L147">    }</span>
 
     public static String sanitize(@Nullable String identifier) {
-<span class="nc bnc" id="L83" title="All 4 branches missed.">        if (identifier == null || identifier.isBlank()) {</span>
-<span class="nc" id="L84">            throw new WorkspaceException(&quot;workspace_identifier_missing&quot;, &quot;Card identifier is required&quot;);</span>
+<span class="nc bnc" id="L150" title="All 4 branches missed.">        if (identifier == null || identifier.isBlank()) {</span>
+<span class="nc" id="L151">            throw new WorkspaceException(&quot;workspace_identifier_missing&quot;, &quot;Card identifier is required&quot;);</span>
         }
-<span class="nc" id="L86">        return UNSAFE.matcher(identifier).replaceAll(&quot;_&quot;);</span>
+<span class="nc" id="L153">        return UNSAFE.matcher(identifier).replaceAll(&quot;_&quot;);</span>
     }
 }
 </pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

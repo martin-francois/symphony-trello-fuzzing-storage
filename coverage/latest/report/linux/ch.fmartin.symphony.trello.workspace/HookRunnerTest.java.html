@@ -8,14 +8,15 @@ import ch.fmartin.symphony.trello.config.ConfigResolver;
 import ch.fmartin.symphony.trello.config.EffectiveConfig;
 import ch.fmartin.symphony.trello.workflow.WorkflowDefinition;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-<span class="nc" id="L17">final class HookRunnerTest {</span>
-<span class="nc" id="L18">    private final HookRunner hooks = new HookRunner(UnaryOperator.identity());</span>
+<span class="nc" id="L18">final class HookRunnerTest {</span>
+<span class="nc" id="L19">    private final HookRunner hooks = new HookRunner(UnaryOperator.identity());</span>
 
     @TempDir
     Path tempDir;
@@ -23,51 +24,105 @@ import org.junit.jupiter.api.io.TempDir;
     @Test
     void requiredHookFailureIncludesExitCodeAndOutput() {
         // given
-<span class="nc" id="L26">        EffectiveConfig config = hooksConfig();</span>
+<span class="nc" id="L27">        EffectiveConfig config = hooksConfig();</span>
 
         // when
-<span class="nc" id="L29">        Throwable thrown =</span>
-<span class="nc" id="L30">                catchThrowable(() -&gt; hooks.runRequired(&quot;before_run&quot;, &quot;echo nope &amp;&amp; exit 7&quot;, tempDir, config));</span>
+<span class="nc" id="L30">        Throwable thrown =</span>
+<span class="nc" id="L31">                catchThrowable(() -&gt; hooks.runRequired(&quot;before_run&quot;, &quot;echo nope &amp;&amp; exit 7&quot;, tempDir, config));</span>
 
         // then
-<span class="nc" id="L33">        assertThat(thrown)</span>
-<span class="nc" id="L34">                .isInstanceOf(WorkspaceException.class)</span>
-<span class="nc" id="L35">                .hasMessageContaining(&quot;Hook before_run failed&quot;)</span>
-<span class="nc" id="L36">                .hasMessageContaining(&quot;exit_code=7&quot;)</span>
-<span class="nc" id="L37">                .hasMessageContaining(&quot;nope&quot;);</span>
-<span class="nc" id="L38">    }</span>
+<span class="nc" id="L34">        assertThat(thrown)</span>
+<span class="nc" id="L35">                .isInstanceOf(WorkspaceException.class)</span>
+<span class="nc" id="L36">                .hasMessageContaining(&quot;Hook before_run failed&quot;)</span>
+<span class="nc" id="L37">                .hasMessageContaining(&quot;exit_code=7&quot;)</span>
+<span class="nc" id="L38">                .hasMessageContaining(&quot;nope&quot;);</span>
+<span class="nc" id="L39">    }</span>
+
+    @Test
+    void requiredHookCompletesWithVerboseBuildOutput() throws Exception {
+        // given
+<span class="nc" id="L44">        Files.writeString(tempDir.resolve(&quot;build.log&quot;), &quot;Compilation finished for source file.\n&quot;.repeat(30_000));</span>
+
+        // when
+<span class="nc" id="L47">        Throwable thrown =</span>
+<span class="nc" id="L48">                catchThrowable(() -&gt; hooks.runRequired(&quot;before_run&quot;, &quot;exec cat build.log&quot;, tempDir, hooksConfig(5000)));</span>
+
+        // then
+<span class="nc" id="L51">        assertThat(thrown).isNull();</span>
+<span class="nc" id="L52">    }</span>
+
+    @Test
+    void requiredVerboseHookFailurePreservesExitCodeAndBoundedUtf8Prefix() throws Exception {
+        // given
+<span class="nc" id="L57">        String prefix = &quot;编&quot;.repeat(4096);</span>
+<span class="nc" id="L58">        Files.writeString(tempDir.resolve(&quot;build.log&quot;), prefix + &quot;Compilation output.\n&quot;.repeat(60_000));</span>
+
+        // when
+<span class="nc" id="L61">        Throwable thrown = catchThrowable(</span>
+<span class="nc" id="L62">                () -&gt; hooks.runRequired(&quot;before_run&quot;, &quot;cat build.log; exit 7&quot;, tempDir, hooksConfig(5000)));</span>
+
+        // then
+<span class="nc" id="L65">        assertThat(thrown)</span>
+<span class="nc" id="L66">                .isInstanceOf(WorkspaceException.class)</span>
+<span class="nc" id="L67">                .hasMessage(&quot;Hook before_run failed: exit_code=7 output=%s...&quot;, prefix);</span>
+<span class="nc" id="L68">    }</span>
+
+    @Test
+    void requiredHookTimeoutIncludesOutputAndStopsAttachedChild() throws Exception {
+        // given
+<span class="nc" id="L73">        String script = &quot;&quot;&quot;</span>
+                sleep 30 &amp;
+                child=$!
+                trap 'wait &quot;$child&quot; || true; exit' TERM
+                printf '%s\n' &quot;$child&quot; &gt; child.pid
+                printf '%s\n' 'build started'
+                wait &quot;$child&quot;
+                &quot;&quot;&quot;;
+
+        // when
+<span class="nc" id="L83">        Throwable thrown = catchThrowable(() -&gt; hooks.runRequired(&quot;before_run&quot;, script, tempDir, hooksConfig(2000)));</span>
+
+        // then
+<span class="nc" id="L86">        assertThat(thrown)</span>
+<span class="nc" id="L87">                .isInstanceOf(WorkspaceException.class)</span>
+<span class="nc" id="L88">                .hasMessageContaining(&quot;timeout after 2000 ms&quot;)</span>
+<span class="nc" id="L89">                .hasMessageContaining(&quot;build started&quot;);</span>
+<span class="nc" id="L90">        long childPid =</span>
+<span class="nc" id="L91">                Long.parseLong(Files.readString(tempDir.resolve(&quot;child.pid&quot;)).strip());</span>
+<span class="nc" id="L92">        assertThat(ProcessHandle.of(childPid)).isEmpty();</span>
+<span class="nc" id="L93">    }</span>
 
     @Test
     void requiredHookRunsInWorkspaceWithNonLoginShell() throws Exception {
         // given
-<span class="nc" id="L43">        EffectiveConfig config = hooksConfig();</span>
+<span class="nc" id="L98">        EffectiveConfig config = hooksConfig();</span>
 
         // when
-<span class="nc" id="L46">        hooks.runRequired(</span>
+<span class="nc" id="L101">        hooks.runRequired(</span>
                 &quot;before_run&quot;,
                 &quot;pwd &gt; cwd.txt &amp;&amp; if shopt -q login_shell; then exit 9; fi &amp;&amp; echo non-login &gt; shell.txt&quot;,
                 tempDir,
                 config);
 
         // then
-<span class="nc" id="L53">        assertThat(tempDir.resolve(&quot;cwd.txt&quot;)).content(StandardCharsets.UTF_8).contains(tempDir.toString());</span>
-<span class="nc" id="L54">        assertThat(tempDir.resolve(&quot;shell.txt&quot;)).content(StandardCharsets.UTF_8).contains(&quot;non-login&quot;);</span>
-<span class="nc" id="L55">    }</span>
+<span class="nc" id="L108">        assertThat(tempDir.resolve(&quot;cwd.txt&quot;)).content(StandardCharsets.UTF_8).contains(tempDir.toString());</span>
+<span class="nc" id="L109">        assertThat(tempDir.resolve(&quot;shell.txt&quot;)).content(StandardCharsets.UTF_8).contains(&quot;non-login&quot;);</span>
+<span class="nc" id="L110">    }</span>
 
     @Test
     void removesInheritedCustomCredentialVariableBeforeRunningHook() throws Exception {
         // given
-<span class="nc bnc" id="L60" title="All 2 branches missed.">        assumeTrue(System.getenv(&quot;HOME&quot;) != null, &quot;HOME provides an inherited variable for this boundary test&quot;);</span>
-<span class="nc" id="L61">        var config = new ConfigResolver()</span>
-<span class="nc" id="L62">                .resolve(new WorkflowDefinition(</span>
-<span class="nc" id="L63">                        tempDir.resolve(&quot;WORKFLOW.md&quot;), Map.of(&quot;tracker&quot;, Map.of(&quot;api_token&quot;, &quot;$HOME&quot;)), &quot;&quot;));</span>
+<span class="nc bnc" id="L115" title="All 2 branches missed.">        assumeTrue(System.getenv(&quot;HOME&quot;) != null, &quot;HOME provides an inherited variable for this boundary test&quot;);</span>
+<span class="nc" id="L116">        var config = new ConfigResolver()</span>
+<span class="nc" id="L117">                .resolve(new WorkflowDefinition(</span>
+<span class="nc" id="L118">                        tempDir.resolve(&quot;WORKFLOW.md&quot;), Map.of(&quot;tracker&quot;, Map.of(&quot;api_token&quot;, &quot;$HOME&quot;)), &quot;&quot;));</span>
 
         // when
-<span class="nc" id="L66">        hooks.runRequired(&quot;before_run&quot;, &quot;printf '%s' \&quot;${HOME-unset}\&quot; &gt; inherited.txt&quot;, tempDir, config);</span>
+<span class="nc" id="L121">        hooks.runRequired(&quot;before_run&quot;, &quot;printf '%s' \&quot;${HOME-unset}\&quot; &gt; inherited.txt&quot;, tempDir, config);</span>
 
         // then
-<span class="nc" id="L69">        assertThat(tempDir.resolve(&quot;inherited.txt&quot;)).hasContent(&quot;unset&quot;);</span>
-<span class="nc" id="L70">    }</span>
+<span class="nc" id="L124">        assertThat(tempDir.resolve(&quot;inherited.txt&quot;)).hasContent(&quot;unset&quot;);</span>
+<span class="nc" id="L125">    }</span>
 
     @Test
     void bestEffortHookIgnoresBlankScriptMissingDirectoryAndFailures() {
@@ -75,23 +130,27 @@ import org.junit.jupiter.api.io.TempDir;
         // production behavior under test; muting shared logger categories would be JVM-global
         // state and is unsafe with parallel test execution.
         // given
-<span class="nc" id="L78">        EffectiveConfig config = hooksConfig();</span>
+<span class="nc" id="L133">        EffectiveConfig config = hooksConfig();</span>
 
         // when
-<span class="nc" id="L81">        Throwable thrown = catchThrowable(() -&gt; {</span>
-<span class="nc" id="L82">            hooks.runBestEffort(&quot;after_run&quot;, &quot;&quot;, tempDir, config);</span>
-<span class="nc" id="L83">            hooks.runBestEffort(&quot;after_run&quot;, &quot;exit 1&quot;, null, config);</span>
-<span class="nc" id="L84">            hooks.runBestEffort(&quot;after_run&quot;, &quot;echo ignored &amp;&amp; exit 1&quot;, tempDir, config);</span>
-<span class="nc" id="L85">        });</span>
+<span class="nc" id="L136">        Throwable thrown = catchThrowable(() -&gt; {</span>
+<span class="nc" id="L137">            hooks.runBestEffort(&quot;after_run&quot;, &quot;&quot;, tempDir, config);</span>
+<span class="nc" id="L138">            hooks.runBestEffort(&quot;after_run&quot;, &quot;exit 1&quot;, null, config);</span>
+<span class="nc" id="L139">            hooks.runBestEffort(&quot;after_run&quot;, &quot;echo ignored &amp;&amp; exit 1&quot;, tempDir, config);</span>
+<span class="nc" id="L140">        });</span>
 
         // then
-<span class="nc" id="L88">        assertThat(thrown).isNull();</span>
-<span class="nc" id="L89">    }</span>
+<span class="nc" id="L143">        assertThat(thrown).isNull();</span>
+<span class="nc" id="L144">    }</span>
 
     private EffectiveConfig hooksConfig() {
-<span class="nc" id="L92">        return new ConfigResolver()</span>
-<span class="nc" id="L93">                .resolve(new WorkflowDefinition(</span>
-<span class="nc" id="L94">                        tempDir.resolve(&quot;WORKFLOW.md&quot;), Map.of(&quot;hooks&quot;, Map.of(&quot;timeout_ms&quot;, 2000)), &quot;&quot;));</span>
+<span class="nc" id="L147">        return hooksConfig(2000);</span>
+    }
+
+    private EffectiveConfig hooksConfig(int timeoutMillis) {
+<span class="nc" id="L151">        return new ConfigResolver()</span>
+<span class="nc" id="L152">                .resolve(new WorkflowDefinition(</span>
+<span class="nc" id="L153">                        tempDir.resolve(&quot;WORKFLOW.md&quot;), Map.of(&quot;hooks&quot;, Map.of(&quot;timeout_ms&quot;, timeoutMillis)), &quot;&quot;));</span>
     }
 }
 </pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

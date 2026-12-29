@@ -26,6 +26,8 @@ import org.snakeyaml.engine.v2.events.ScalarEvent;
 import org.snakeyaml.engine.v2.events.SequenceStartEvent;
 import org.snakeyaml.engine.v2.exceptions.Mark;
 import tools.jackson.core.JacksonException;
+import tools.jackson.core.StreamWriteConstraints;
+import tools.jackson.core.json.JsonFactory;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.dataformat.yaml.YAMLFactory;
@@ -41,19 +43,26 @@ public final class WorkflowFrontMatterEditor {
     private static final int MAX_STEPS = 1_000;
 
     private static final int NESTED_INDENT = 2;
-<span class="nc" id="L44">    private static final CharMatcher LINE_BREAKS = CharMatcher.anyOf(&quot;\r\n&quot;).precomputed();</span>
-<span class="nc" id="L45">    private static final CharMatcher SPACES = CharMatcher.is(' ');</span>
-<span class="nc" id="L46">    private static final CharMatcher BLANKS = CharMatcher.anyOf(&quot; \t&quot;).precomputed();</span>
-<span class="nc" id="L47">    private static final Set&lt;ScalarStyle&gt; BLOCK_SCALAR_STYLES = Set.of(ScalarStyle.LITERAL, ScalarStyle.FOLDED);</span>
+<span class="nc" id="L46">    private static final CharMatcher LINE_BREAKS = CharMatcher.anyOf(&quot;\r\n&quot;).precomputed();</span>
+<span class="nc" id="L47">    private static final CharMatcher SPACES = CharMatcher.is(' ');</span>
+<span class="nc" id="L48">    private static final CharMatcher BLANKS = CharMatcher.anyOf(&quot; \t&quot;).precomputed();</span>
+<span class="nc" id="L49">    private static final Set&lt;ScalarStyle&gt; BLOCK_SCALAR_STYLES = Set.of(ScalarStyle.LITERAL, ScalarStyle.FOLDED);</span>
     /// The anchor and tag before the `|` or `&gt;` can be on lines of their own.
-<span class="nc" id="L49">    private static final Pattern BLOCK_SCALAR_HEADER =</span>
-<span class="nc" id="L50">            Pattern.compile(&quot;(?:[&amp;!]\\S*\\s+)*[|&gt;]\\S*(?&lt;comment&gt;[ \\t]+#.*)&quot;);</span>
-<span class="nc" id="L51">    private static final ObjectMapper BLOCK_YAML = new YAMLMapper(YAMLFactory.builder()</span>
-<span class="nc" id="L52">            .disable(YAMLWriteFeature.WRITE_DOC_START_MARKER)</span>
-<span class="nc" id="L53">            .disable(YAMLWriteFeature.SPLIT_LINES)</span>
-<span class="nc" id="L54">            .build());</span>
+<span class="nc" id="L51">    private static final Pattern BLOCK_SCALAR_HEADER =</span>
+<span class="nc" id="L52">            Pattern.compile(&quot;(?:[&amp;!]\\S*\\s+)*[|&gt;]\\S*(?&lt;comment&gt;[ \\t]+#.*)&quot;);</span>
+    /// A setting that [WorkflowFrontMatterYaml] reads must also be writable. Jackson stops writing at
+    /// 500 levels by default.
+<span class="nc" id="L55">    private static final StreamWriteConstraints WRITE_CONSTRAINTS = StreamWriteConstraints.builder()</span>
+<span class="nc" id="L56">            .maxNestingDepth(WorkflowFrontMatterYaml.MAX_NESTING_DEPTH)</span>
+<span class="nc" id="L57">            .build();</span>
+<span class="nc" id="L58">    private static final ObjectMapper BLOCK_YAML = new YAMLMapper(YAMLFactory.builder()</span>
+<span class="nc" id="L59">            .streamWriteConstraints(WRITE_CONSTRAINTS)</span>
+<span class="nc" id="L60">            .disable(YAMLWriteFeature.WRITE_DOC_START_MARKER)</span>
+<span class="nc" id="L61">            .disable(YAMLWriteFeature.SPLIT_LINES)</span>
+<span class="nc" id="L62">            .build());</span>
     /// JSON is valid inside YAML flow collections and as a scalar anywhere.
-<span class="nc" id="L56">    private static final ObjectMapper FLOW_YAML = new JsonMapper();</span>
+<span class="nc" id="L64">    private static final ObjectMapper FLOW_YAML = new JsonMapper(</span>
+<span class="nc" id="L65">            JsonFactory.builder().streamWriteConstraints(WRITE_CONSTRAINTS).build());</span>
 
     private WorkflowFrontMatterEditor() {}
 
@@ -65,74 +74,81 @@ public final class WorkflowFrontMatterEditor {
     /// setting is anchored, a later step sees that its aliases changed too and writes their former
     /// values out.
     public static Optional&lt;String&gt; withSettings(String frontMatter, Map&lt;String, Object&gt; intended) {
-<span class="nc" id="L68">        String lineBreak = lineBreak(frontMatter);</span>
-<span class="nc" id="L69">        String text = frontMatter;</span>
-<span class="nc bnc" id="L70" title="All 2 branches missed.">        for (int step = 0; step &lt; MAX_STEPS; step++) {</span>
+<span class="nc" id="L77">        String lineBreak = lineBreak(frontMatter);</span>
+<span class="nc" id="L78">        String text = frontMatter;</span>
+<span class="nc bnc" id="L79" title="All 2 branches missed.">        for (int step = 0; step &lt; MAX_STEPS; step++) {</span>
             Map&lt;String, Object&gt; current;
             try {
-<span class="nc" id="L73">                current = WorkflowFrontMatterYaml.readMap(text);</span>
-<span class="nc" id="L74">            } catch (JacksonException ignored) {</span>
+<span class="nc" id="L82">                current = WorkflowFrontMatterYaml.readMap(text);</span>
+<span class="nc" id="L83">            } catch (JacksonException ignored) {</span>
                 // The edit broke the YAML, for example by removing an anchor. The caller reports that
                 // the settings cannot be changed in place, and nothing was written.
-<span class="nc" id="L77">                return Optional.empty();</span>
-<span class="nc" id="L78">            }</span>
-<span class="nc bnc" id="L79" title="All 2 branches missed.">            if (sameValue(current, intended)) {</span>
-<span class="nc" id="L80">                return Optional.of(text);</span>
-            }
-<span class="nc" id="L82">            String edited = withoutFinalLineBreak(</span>
-<span class="nc bnc" id="L83" title="All 2 branches missed.">                    new Document(text + lineBreak, lineBreak).change(current == null ? Map.of() : current, intended),</span>
-                    lineBreak);
-<span class="nc bnc" id="L85" title="All 2 branches missed.">            if (edited.equals(text)) {</span>
 <span class="nc" id="L86">                return Optional.empty();</span>
+<span class="nc" id="L87">            }</span>
+<span class="nc bnc" id="L88" title="All 2 branches missed.">            if (sameValue(current, intended)) {</span>
+<span class="nc" id="L89">                return Optional.of(text);</span>
             }
-<span class="nc" id="L88">            text = edited;</span>
+<span class="nc" id="L91">            String edited = withoutFinalLineBreak(</span>
+<span class="nc bnc" id="L92" title="All 2 branches missed.">                    new Document(text + lineBreak, lineBreak).change(current == null ? Map.of() : current, intended),</span>
+                    lineBreak);
+<span class="nc bnc" id="L94" title="All 2 branches missed.">            if (edited.equals(text)) {</span>
+<span class="nc" id="L95">                return Optional.empty();</span>
+            }
+<span class="nc" id="L97">            text = edited;</span>
         }
-<span class="nc" id="L90">        return Optional.empty();</span>
+<span class="nc" id="L99">        return Optional.empty();</span>
     }
 
     /// Returns the front matter with the top-level setting `key` replaced by the lines, comments
     /// included, that hold it in `source`. Returns the front matter unchanged when `source` does not
     /// write that setting on lines of its own.
     public static String withSectionFrom(String source, String key, String frontMatter) {
-<span class="nc" id="L97">        String lineBreak = lineBreak(frontMatter);</span>
-<span class="nc" id="L98">        return new Document(source + lineBreak(source), lineBreak)</span>
-<span class="nc" id="L99">                .section(key)</span>
-<span class="nc" id="L100">                .map(section -&gt; withoutFinalLineBreak(</span>
-<span class="nc" id="L101">                        new Document(frontMatter + lineBreak, lineBreak).withSection(key, section), lineBreak))</span>
-<span class="nc" id="L102">                .orElse(frontMatter);</span>
+<span class="nc" id="L106">        String lineBreak = lineBreak(frontMatter);</span>
+<span class="nc" id="L107">        return new Document(source + lineBreak(source), lineBreak)</span>
+<span class="nc" id="L108">                .section(key)</span>
+<span class="nc" id="L109">                .map(section -&gt; withoutFinalLineBreak(</span>
+<span class="nc" id="L110">                        new Document(frontMatter + lineBreak, lineBreak).withSection(key, section), lineBreak))</span>
+<span class="nc" id="L111">                .orElse(frontMatter);</span>
     }
 
     private static String lineBreak(String text) {
-<span class="nc bnc" id="L106" title="All 2 branches missed.">        return text.contains(&quot;\r\n&quot;) ? &quot;\r\n&quot; : &quot;\n&quot;;</span>
+<span class="nc bnc" id="L115" title="All 2 branches missed.">        return text.contains(&quot;\r\n&quot;) ? &quot;\r\n&quot; : &quot;\n&quot;;</span>
     }
 
     private static String withoutFinalLineBreak(String text, String lineBreak) {
-<span class="nc bnc" id="L110" title="All 2 branches missed.">        return text.endsWith(lineBreak) ? text.substring(0, text.length() - lineBreak.length()) : text;</span>
+<span class="nc bnc" id="L119" title="All 2 branches missed.">        return text.endsWith(lineBreak) ? text.substring(0, text.length() - lineBreak.length()) : text;</span>
     }
 
     private static boolean sameValue(@Nullable Object left, @Nullable Object right) {
-<span class="nc bnc" id="L114" title="All 4 branches missed.">        if (left instanceof Map&lt;?, ?&gt; leftMap &amp;&amp; right instanceof Map&lt;?, ?&gt; rightMap) {</span>
-<span class="nc bnc" id="L115" title="All 2 branches missed.">            return leftMap.keySet().equals(rightMap.keySet())</span>
-<span class="nc" id="L116">                    &amp;&amp; leftMap.entrySet().stream()</span>
-<span class="nc bnc" id="L117" title="All 2 branches missed.">                            .allMatch(entry -&gt; sameValue(entry.getValue(), rightMap.get(entry.getKey())));</span>
+<span class="nc bnc" id="L123" title="All 4 branches missed.">        if (left instanceof Map&lt;?, ?&gt; leftMap &amp;&amp; right instanceof Map&lt;?, ?&gt; rightMap) {</span>
+<span class="nc bnc" id="L124" title="All 2 branches missed.">            if (!leftMap.keySet().equals(rightMap.keySet())) {</span>
+<span class="nc" id="L125">                return false;</span>
+            }
+            // A stream needs several stack frames per level, which overflows the stack near the nesting limit.
+<span class="nc bnc" id="L128" title="All 2 branches missed.">            for (Map.Entry&lt;?, ?&gt; entry : leftMap.entrySet()) {</span>
+<span class="nc bnc" id="L129" title="All 2 branches missed.">                if (!sameValue(entry.getValue(), rightMap.get(entry.getKey()))) {</span>
+<span class="nc" id="L130">                    return false;</span>
+                }
+<span class="nc" id="L132">            }</span>
+<span class="nc" id="L133">            return true;</span>
         }
-<span class="nc bnc" id="L119" title="All 4 branches missed.">        if (left instanceof List&lt;?&gt; leftList &amp;&amp; right instanceof List&lt;?&gt; rightList) {</span>
-<span class="nc bnc" id="L120" title="All 4 branches missed.">            return leftList.size() == rightList.size() &amp;&amp; firstDifference(leftList, rightList) == leftList.size();</span>
+<span class="nc bnc" id="L135" title="All 4 branches missed.">        if (left instanceof List&lt;?&gt; leftList &amp;&amp; right instanceof List&lt;?&gt; rightList) {</span>
+<span class="nc bnc" id="L136" title="All 4 branches missed.">            return leftList.size() == rightList.size() &amp;&amp; firstDifference(leftList, rightList) == leftList.size();</span>
         }
         // Binary values are arrays, which compare by identity in equals.
-<span class="nc" id="L123">        return Objects.deepEquals(left, right);</span>
+<span class="nc" id="L139">        return Objects.deepEquals(left, right);</span>
     }
 
     private static int firstDifference(List&lt;?&gt; left, List&lt;?&gt; right) {
-<span class="nc" id="L127">        int index = 0;</span>
-<span class="nc bnc" id="L128" title="All 6 branches missed.">        while (index &lt; left.size() &amp;&amp; index &lt; right.size() &amp;&amp; sameValue(left.get(index), right.get(index))) {</span>
-<span class="nc" id="L129">            index++;</span>
+<span class="nc" id="L143">        int index = 0;</span>
+<span class="nc bnc" id="L144" title="All 6 branches missed.">        while (index &lt; left.size() &amp;&amp; index &lt; right.size() &amp;&amp; sameValue(left.get(index), right.get(index))) {</span>
+<span class="nc" id="L145">            index++;</span>
         }
-<span class="nc" id="L131">        return index;</span>
+<span class="nc" id="L147">        return index;</span>
     }
 
     private static boolean hasContent(@Nullable Object value) {
-<span class="nc bnc" id="L135" title="All 8 branches missed.">        return (value instanceof Map&lt;?, ?&gt; map &amp;&amp; !map.isEmpty()) || (value instanceof List&lt;?&gt; list &amp;&amp; !list.isEmpty());</span>
+<span class="nc bnc" id="L151" title="All 8 branches missed.">        return (value instanceof Map&lt;?, ?&gt; map &amp;&amp; !map.isEmpty()) || (value instanceof List&lt;?&gt; list &amp;&amp; !list.isEmpty());</span>
     }
 
     /// Where a node is written. `end` is the end of its last scalar or closing bracket, because the
@@ -148,20 +164,20 @@ public final class WorkflowFrontMatterEditor {
 
     /// A scalar, an omitted value, or an alias. `headerComment` is the comment after the `|` or `&gt;` of a
     /// block scalar, blanks before it included, because it lies between `start` and `end`.
-<span class="nc" id="L151">    private record Leaf(int start, int end, @Nullable String anchor, String headerComment) implements Node {}</span>
+<span class="nc" id="L167">    private record Leaf(int start, int end, @Nullable String anchor, String headerComment) implements Node {}</span>
 
-<span class="nc" id="L153">    private record Mapping(int start, int end, @Nullable String anchor, boolean flow, List&lt;Entry&gt; entries)</span>
+<span class="nc" id="L169">    private record Mapping(int start, int end, @Nullable String anchor, boolean flow, List&lt;Entry&gt; entries)</span>
             implements Node {
         Optional&lt;Entry&gt; entry(Object key) {
-<span class="nc" id="L156">            return entries.stream().filter(entry -&gt; key.equals(entry.key())).findAny();</span>
+<span class="nc" id="L172">            return entries.stream().filter(entry -&gt; key.equals(entry.key())).findAny();</span>
         }
     }
 
-<span class="nc" id="L160">    private record Sequence(int start, int end, @Nullable String anchor, boolean flow, List&lt;Node&gt; items)</span>
+<span class="nc" id="L176">    private record Sequence(int start, int end, @Nullable String anchor, boolean flow, List&lt;Node&gt; items)</span>
             implements Node {}
 
     /// A mapping entry. The key is `null` when it is not written as a scalar.
-<span class="nc" id="L164">    private record Entry(@Nullable String key, int start, Node value) {}</span>
+<span class="nc" id="L180">    private record Entry(@Nullable String key, int start, Node value) {}</span>
 
     /// Front matter whose last line ends with a line break, with the positions of its nodes. Each
     /// change returns the new text; the positions are then out of date.
@@ -170,285 +186,285 @@ public final class WorkflowFrontMatterEditor {
         private final String lineBreak;
         private final @Nullable Mapping root;
 
-<span class="nc" id="L173">        Document(String text, String lineBreak) {</span>
-<span class="nc" id="L174">            this.text = text;</span>
-<span class="nc" id="L175">            this.lineBreak = lineBreak;</span>
-<span class="nc" id="L176">            this.root = root();</span>
-<span class="nc" id="L177">        }</span>
+<span class="nc" id="L189">        Document(String text, String lineBreak) {</span>
+<span class="nc" id="L190">            this.text = text;</span>
+<span class="nc" id="L191">            this.lineBreak = lineBreak;</span>
+<span class="nc" id="L192">            this.root = root();</span>
+<span class="nc" id="L193">        }</span>
 
         private @Nullable Mapping root() {
-<span class="nc" id="L180">            Iterator&lt;Event&gt; events =</span>
-<span class="nc" id="L181">                    new Parse(LoadSettings.builder().build()).parseString(text).iterator();</span>
-<span class="nc bnc" id="L182" title="All 2 branches missed.">            while (events.hasNext()) {</span>
-<span class="nc bnc" id="L183" title="All 2 branches missed.">                if (events.next() instanceof DocumentStartEvent) {</span>
-<span class="nc bnc" id="L184" title="All 2 branches missed.">                    return node(events.next(), events) instanceof Mapping mapping ? mapping : null;</span>
+<span class="nc" id="L196">            Iterator&lt;Event&gt; events =</span>
+<span class="nc" id="L197">                    new Parse(LoadSettings.builder().build()).parseString(text).iterator();</span>
+<span class="nc bnc" id="L198" title="All 2 branches missed.">            while (events.hasNext()) {</span>
+<span class="nc bnc" id="L199" title="All 2 branches missed.">                if (events.next() instanceof DocumentStartEvent) {</span>
+<span class="nc bnc" id="L200" title="All 2 branches missed.">                    return node(events.next(), events) instanceof Mapping mapping ? mapping : null;</span>
                 }
             }
-<span class="nc" id="L187">            return null;</span>
+<span class="nc" id="L203">            return null;</span>
         }
 
         private Node node(Event event, Iterator&lt;Event&gt; events) {
-<span class="nc" id="L191">            int start = offset(event.getStartMark());</span>
-<span class="nc bnc" id="L192" title="All 4 branches missed.">            String anchor = event instanceof NodeEvent node &amp;&amp; !(event instanceof AliasEvent)</span>
-<span class="nc" id="L193">                    ? node.getAnchor().map(Anchor::getValue).orElse(null)</span>
-<span class="nc" id="L194">                    : null;</span>
-<span class="nc bnc" id="L195" title="All 3 branches missed.">            return switch (event) {</span>
-<span class="nc" id="L196">                case MappingStartEvent mapping -&gt; mapping(start, anchor, mapping.isFlow(), events);</span>
-<span class="nc" id="L197">                case SequenceStartEvent sequence -&gt; sequence(start, anchor, sequence.isFlow(), events);</span>
-<span class="nc" id="L198">                default -&gt; new Leaf(start, offset(event.getEndMark()), anchor, headerComment(event, start));</span>
+<span class="nc" id="L207">            int start = offset(event.getStartMark());</span>
+<span class="nc bnc" id="L208" title="All 4 branches missed.">            String anchor = event instanceof NodeEvent node &amp;&amp; !(event instanceof AliasEvent)</span>
+<span class="nc" id="L209">                    ? node.getAnchor().map(Anchor::getValue).orElse(null)</span>
+<span class="nc" id="L210">                    : null;</span>
+<span class="nc bnc" id="L211" title="All 3 branches missed.">            return switch (event) {</span>
+<span class="nc" id="L212">                case MappingStartEvent mapping -&gt; mapping(start, anchor, mapping.isFlow(), events);</span>
+<span class="nc" id="L213">                case SequenceStartEvent sequence -&gt; sequence(start, anchor, sequence.isFlow(), events);</span>
+<span class="nc" id="L214">                default -&gt; new Leaf(start, offset(event.getEndMark()), anchor, headerComment(event, start));</span>
             };
         }
 
         private String headerComment(Event event, int start) {
-<span class="nc bnc" id="L203" title="All 4 branches missed.">            if (!(event instanceof ScalarEvent scalar) || !BLOCK_SCALAR_STYLES.contains(scalar.getScalarStyle())) {</span>
-<span class="nc" id="L204">                return &quot;&quot;;</span>
+<span class="nc bnc" id="L219" title="All 4 branches missed.">            if (!(event instanceof ScalarEvent scalar) || !BLOCK_SCALAR_STYLES.contains(scalar.getScalarStyle())) {</span>
+<span class="nc" id="L220">                return &quot;&quot;;</span>
             }
-<span class="nc" id="L206">            Matcher header = BLOCK_SCALAR_HEADER.matcher(text).region(start, text.length());</span>
-<span class="nc bnc" id="L207" title="All 2 branches missed.">            return header.lookingAt() ? header.group(&quot;comment&quot;) : &quot;&quot;;</span>
+<span class="nc" id="L222">            Matcher header = BLOCK_SCALAR_HEADER.matcher(text).region(start, text.length());</span>
+<span class="nc bnc" id="L223" title="All 2 branches missed.">            return header.lookingAt() ? header.group(&quot;comment&quot;) : &quot;&quot;;</span>
         }
 
         private Mapping mapping(int start, @Nullable String anchor, boolean flow, Iterator&lt;Event&gt; events) {
-<span class="nc" id="L211">            List&lt;Entry&gt; entries = new ArrayList&lt;&gt;();</span>
-<span class="nc" id="L212">            int end = start;</span>
-<span class="nc" id="L213">            Event event = events.next();</span>
-<span class="nc bnc" id="L214" title="All 2 branches missed.">            while (event.getEventId() != Event.ID.MappingEnd) {</span>
-<span class="nc" id="L215">                Node key = node(event, events);</span>
-<span class="nc" id="L216">                Node value = node(events.next(), events);</span>
-<span class="nc" id="L217">                entries.add(</span>
-<span class="nc bnc" id="L218" title="All 2 branches missed.">                        new Entry(event instanceof ScalarEvent scalar ? scalar.getValue() : null, key.start(), value));</span>
-<span class="nc" id="L219">                end = value.end();</span>
-<span class="nc" id="L220">                event = events.next();</span>
-<span class="nc" id="L221">            }</span>
-<span class="nc bnc" id="L222" title="All 2 branches missed.">            return new Mapping(start, flow ? offset(event.getEndMark()) : end, anchor, flow, List.copyOf(entries));</span>
+<span class="nc" id="L227">            List&lt;Entry&gt; entries = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L228">            int end = start;</span>
+<span class="nc" id="L229">            Event event = events.next();</span>
+<span class="nc bnc" id="L230" title="All 2 branches missed.">            while (event.getEventId() != Event.ID.MappingEnd) {</span>
+<span class="nc" id="L231">                Node key = node(event, events);</span>
+<span class="nc" id="L232">                Node value = node(events.next(), events);</span>
+<span class="nc" id="L233">                entries.add(</span>
+<span class="nc bnc" id="L234" title="All 2 branches missed.">                        new Entry(event instanceof ScalarEvent scalar ? scalar.getValue() : null, key.start(), value));</span>
+<span class="nc" id="L235">                end = value.end();</span>
+<span class="nc" id="L236">                event = events.next();</span>
+<span class="nc" id="L237">            }</span>
+<span class="nc bnc" id="L238" title="All 2 branches missed.">            return new Mapping(start, flow ? offset(event.getEndMark()) : end, anchor, flow, List.copyOf(entries));</span>
         }
 
         private Sequence sequence(int start, @Nullable String anchor, boolean flow, Iterator&lt;Event&gt; events) {
-<span class="nc" id="L226">            List&lt;Node&gt; items = new ArrayList&lt;&gt;();</span>
-<span class="nc" id="L227">            int end = start;</span>
-<span class="nc" id="L228">            Event event = events.next();</span>
-<span class="nc bnc" id="L229" title="All 2 branches missed.">            while (event.getEventId() != Event.ID.SequenceEnd) {</span>
-<span class="nc" id="L230">                Node item = node(event, events);</span>
-<span class="nc" id="L231">                items.add(item);</span>
-<span class="nc" id="L232">                end = item.end();</span>
-<span class="nc" id="L233">                event = events.next();</span>
-<span class="nc" id="L234">            }</span>
-<span class="nc bnc" id="L235" title="All 2 branches missed.">            return new Sequence(start, flow ? offset(event.getEndMark()) : end, anchor, flow, List.copyOf(items));</span>
+<span class="nc" id="L242">            List&lt;Node&gt; items = new ArrayList&lt;&gt;();</span>
+<span class="nc" id="L243">            int end = start;</span>
+<span class="nc" id="L244">            Event event = events.next();</span>
+<span class="nc bnc" id="L245" title="All 2 branches missed.">            while (event.getEventId() != Event.ID.SequenceEnd) {</span>
+<span class="nc" id="L246">                Node item = node(event, events);</span>
+<span class="nc" id="L247">                items.add(item);</span>
+<span class="nc" id="L248">                end = item.end();</span>
+<span class="nc" id="L249">                event = events.next();</span>
+<span class="nc" id="L250">            }</span>
+<span class="nc bnc" id="L251" title="All 2 branches missed.">            return new Sequence(start, flow ? offset(event.getEndMark()) : end, anchor, flow, List.copyOf(items));</span>
         }
 
         private int offset(Optional&lt;Mark&gt; mark) {
-<span class="nc" id="L239">            return text.offsetByCodePoints(0, mark.orElseThrow().getIndex());</span>
+<span class="nc" id="L255">            return text.offsetByCodePoints(0, mark.orElseThrow().getIndex());</span>
         }
 
         /// Changes the first setting whose current value differs from the intended one. Returns the
         /// text unchanged when that setting cannot be located.
         String change(Map&lt;?, ?&gt; current, Map&lt;?, ?&gt; intended) {
-<span class="nc bnc" id="L245" title="All 2 branches missed.">            if (root == null) {</span>
-<span class="nc" id="L246">                return text + block(intended, 0);</span>
+<span class="nc bnc" id="L261" title="All 2 branches missed.">            if (root == null) {</span>
+<span class="nc" id="L262">                return text + block(intended, 0);</span>
             }
-<span class="nc" id="L248">            return change(root, current, intended, false, 0);</span>
+<span class="nc" id="L264">            return change(root, current, intended, false, 0);</span>
         }
 
         private String change(
                 Node node, @Nullable Object current, @Nullable Object intended, boolean insideFlow, int parentColumn) {
-<span class="nc bnc" id="L253" title="All 4 branches missed.">            if (current instanceof Map&lt;?, ?&gt; currentMap</span>
-<span class="nc" id="L254">                    &amp;&amp; intended instanceof Map&lt;?, ?&gt; intendedMap</span>
-<span class="nc bnc" id="L255" title="All 4 branches missed.">                    &amp;&amp; !intendedMap.isEmpty()</span>
-<span class="nc" id="L256">                    &amp;&amp; node instanceof Mapping mapping</span>
-<span class="nc bnc" id="L257" title="All 4 branches missed.">                    &amp;&amp; (!mapping.flow() || intendedMap.keySet().containsAll(currentMap.keySet()))) {</span>
-<span class="nc bnc" id="L258" title="All 4 branches missed.">                return changeMapping(mapping, currentMap, intendedMap, insideFlow || mapping.flow());</span>
+<span class="nc bnc" id="L269" title="All 4 branches missed.">            if (current instanceof Map&lt;?, ?&gt; currentMap</span>
+<span class="nc" id="L270">                    &amp;&amp; intended instanceof Map&lt;?, ?&gt; intendedMap</span>
+<span class="nc bnc" id="L271" title="All 4 branches missed.">                    &amp;&amp; !intendedMap.isEmpty()</span>
+<span class="nc" id="L272">                    &amp;&amp; node instanceof Mapping mapping</span>
+<span class="nc bnc" id="L273" title="All 4 branches missed.">                    &amp;&amp; (!mapping.flow() || intendedMap.keySet().containsAll(currentMap.keySet()))) {</span>
+<span class="nc bnc" id="L274" title="All 4 branches missed.">                return changeMapping(mapping, currentMap, intendedMap, insideFlow || mapping.flow());</span>
             }
-<span class="nc bnc" id="L260" title="All 4 branches missed.">            if (current instanceof List&lt;?&gt; currentList</span>
-<span class="nc" id="L261">                    &amp;&amp; intended instanceof List&lt;?&gt; intendedList</span>
-<span class="nc bnc" id="L262" title="All 4 branches missed.">                    &amp;&amp; !intendedList.isEmpty()</span>
-<span class="nc" id="L263">                    &amp;&amp; node instanceof Sequence sequence</span>
-<span class="nc bnc" id="L264" title="All 2 branches missed.">                    &amp;&amp; !sequence.flow()) {</span>
-<span class="nc" id="L265">                return changeSequence(sequence, currentList, intendedList);</span>
+<span class="nc bnc" id="L276" title="All 4 branches missed.">            if (current instanceof List&lt;?&gt; currentList</span>
+<span class="nc" id="L277">                    &amp;&amp; intended instanceof List&lt;?&gt; intendedList</span>
+<span class="nc bnc" id="L278" title="All 4 branches missed.">                    &amp;&amp; !intendedList.isEmpty()</span>
+<span class="nc" id="L279">                    &amp;&amp; node instanceof Sequence sequence</span>
+<span class="nc bnc" id="L280" title="All 2 branches missed.">                    &amp;&amp; !sequence.flow()) {</span>
+<span class="nc" id="L281">                return changeSequence(sequence, currentList, intendedList);</span>
             }
-<span class="nc" id="L267">            return replaceValue(node, intended, insideFlow, parentColumn);</span>
+<span class="nc" id="L283">            return replaceValue(node, intended, insideFlow, parentColumn);</span>
         }
 
         private String changeMapping(Mapping mapping, Map&lt;?, ?&gt; current, Map&lt;?, ?&gt; intended, boolean insideFlow) {
-<span class="nc bnc" id="L271" title="All 2 branches missed.">            for (Map.Entry&lt;?, ?&gt; setting : intended.entrySet()) {</span>
-<span class="nc" id="L272">                Object key = setting.getKey();</span>
-<span class="nc bnc" id="L273" title="All 2 branches missed.">                if (!current.containsKey(key)) {</span>
-<span class="nc" id="L274">                    return insertEntry(mapping, String.valueOf(key), setting.getValue());</span>
+<span class="nc bnc" id="L287" title="All 2 branches missed.">            for (Map.Entry&lt;?, ?&gt; setting : intended.entrySet()) {</span>
+<span class="nc" id="L288">                Object key = setting.getKey();</span>
+<span class="nc bnc" id="L289" title="All 2 branches missed.">                if (!current.containsKey(key)) {</span>
+<span class="nc" id="L290">                    return insertEntry(mapping, String.valueOf(key), setting.getValue());</span>
                 }
-<span class="nc bnc" id="L276" title="All 2 branches missed.">                if (!sameValue(current.get(key), setting.getValue())) {</span>
-<span class="nc" id="L277">                    int column = column(mapping.entries().getFirst().start());</span>
-<span class="nc" id="L278">                    return mapping.entry(key)</span>
-<span class="nc" id="L279">                            .map(entry -&gt;</span>
-<span class="nc" id="L280">                                    change(entry.value(), current.get(key), setting.getValue(), insideFlow, column))</span>
-<span class="nc" id="L281">                            .orElse(text);</span>
+<span class="nc bnc" id="L292" title="All 2 branches missed.">                if (!sameValue(current.get(key), setting.getValue())) {</span>
+<span class="nc" id="L293">                    int column = column(mapping.entries().getFirst().start());</span>
+<span class="nc" id="L294">                    return mapping.entry(key)</span>
+<span class="nc" id="L295">                            .map(entry -&gt;</span>
+<span class="nc" id="L296">                                    change(entry.value(), current.get(key), setting.getValue(), insideFlow, column))</span>
+<span class="nc" id="L297">                            .orElse(text);</span>
                 }
-<span class="nc" id="L283">            }</span>
-<span class="nc" id="L284">            return mapping.entries().stream()</span>
-<span class="nc bnc" id="L285" title="All 4 branches missed.">                    .filter(entry -&gt; entry.key() != null &amp;&amp; !intended.containsKey(entry.key()))</span>
-<span class="nc" id="L286">                    .findAny()</span>
-<span class="nc" id="L287">                    .map(entry -&gt; removeLines(entry.start(), entry.value().end()))</span>
-<span class="nc" id="L288">                    .orElse(text);</span>
+<span class="nc" id="L299">            }</span>
+<span class="nc" id="L300">            return mapping.entries().stream()</span>
+<span class="nc bnc" id="L301" title="All 4 branches missed.">                    .filter(entry -&gt; entry.key() != null &amp;&amp; !intended.containsKey(entry.key()))</span>
+<span class="nc" id="L302">                    .findAny()</span>
+<span class="nc" id="L303">                    .map(entry -&gt; removeLines(entry.start(), entry.value().end()))</span>
+<span class="nc" id="L304">                    .orElse(text);</span>
         }
 
         private String changeSequence(Sequence sequence, List&lt;?&gt; current, List&lt;?&gt; intended) {
-<span class="nc" id="L292">            int index = firstDifference(current, intended);</span>
-<span class="nc bnc" id="L293" title="All 2 branches missed.">            if (index == current.size()) {</span>
-<span class="nc" id="L294">                Node first = sequence.items().getFirst();</span>
-<span class="nc" id="L295">                String line = &quot; &quot;.repeat(indentation(lineStart(first.start()))) + &quot;- &quot; + flow(intended.get(index));</span>
-<span class="nc" id="L296">                return insertLines(nextLine(sequence.end()), line + lineBreak);</span>
+<span class="nc" id="L308">            int index = firstDifference(current, intended);</span>
+<span class="nc bnc" id="L309" title="All 2 branches missed.">            if (index == current.size()) {</span>
+<span class="nc" id="L310">                Node first = sequence.items().getFirst();</span>
+<span class="nc" id="L311">                String line = &quot; &quot;.repeat(indentation(lineStart(first.start()))) + &quot;- &quot; + flow(intended.get(index));</span>
+<span class="nc" id="L312">                return insertLines(nextLine(sequence.end()), line + lineBreak);</span>
             }
-<span class="nc" id="L298">            Node item = sequence.items().get(index);</span>
-<span class="nc bnc" id="L299" title="All 2 branches missed.">            return current.size() &gt; intended.size()</span>
-<span class="nc" id="L300">                    ? removeLines(item.start(), item.end())</span>
-<span class="nc" id="L301">                    : change(item, current.get(index), intended.get(index), true, 0);</span>
+<span class="nc" id="L314">            Node item = sequence.items().get(index);</span>
+<span class="nc bnc" id="L315" title="All 2 branches missed.">            return current.size() &gt; intended.size()</span>
+<span class="nc" id="L316">                    ? removeLines(item.start(), item.end())</span>
+<span class="nc" id="L317">                    : change(item, current.get(index), intended.get(index), true, 0);</span>
         }
 
         private String insertEntry(Mapping mapping, String key, @Nullable Object value) {
-<span class="nc" id="L305">            List&lt;Entry&gt; entries = mapping.entries();</span>
-<span class="nc bnc" id="L306" title="All 2 branches missed.">            if (mapping.flow()) {</span>
-<span class="nc" id="L307">                String entry = flow(key) + &quot;: &quot; + flow(value);</span>
-<span class="nc bnc" id="L308" title="All 2 branches missed.">                return entries.isEmpty()</span>
-<span class="nc" id="L309">                        ? replace(mapping.end() - 1, mapping.end() - 1, entry)</span>
-<span class="nc" id="L310">                        : replace(</span>
-<span class="nc" id="L311">                                entries.getLast().value().end(),</span>
-<span class="nc" id="L312">                                entries.getLast().value().end(),</span>
+<span class="nc" id="L321">            List&lt;Entry&gt; entries = mapping.entries();</span>
+<span class="nc bnc" id="L322" title="All 2 branches missed.">            if (mapping.flow()) {</span>
+<span class="nc" id="L323">                String entry = flow(key) + &quot;: &quot; + flow(value);</span>
+<span class="nc bnc" id="L324" title="All 2 branches missed.">                return entries.isEmpty()</span>
+<span class="nc" id="L325">                        ? replace(mapping.end() - 1, mapping.end() - 1, entry)</span>
+<span class="nc" id="L326">                        : replace(</span>
+<span class="nc" id="L327">                                entries.getLast().value().end(),</span>
+<span class="nc" id="L328">                                entries.getLast().value().end(),</span>
                                 &quot;, &quot; + entry);
             }
-<span class="nc" id="L315">            int column = column(entries.getFirst().start());</span>
+<span class="nc" id="L331">            int column = column(entries.getFirst().start());</span>
             // Map.of would reject the null value that a setting such as `default_url: null` has.
-<span class="nc" id="L317">            Map&lt;String, @Nullable Object&gt; entry = new HashMap&lt;&gt;();</span>
-<span class="nc" id="L318">            entry.put(key, value);</span>
-<span class="nc" id="L319">            return insertLines(insertionPoint(mapping, column), block(entry, column));</span>
+<span class="nc" id="L333">            Map&lt;String, @Nullable Object&gt; entry = new HashMap&lt;&gt;();</span>
+<span class="nc" id="L334">            entry.put(key, value);</span>
+<span class="nc" id="L335">            return insertLines(insertionPoint(mapping, column), block(entry, column));</span>
         }
 
         /// New entries go after the comments that end the mapping. A block scalar that ends the front
         /// matter has no final line break, and a line after it would add one to its value, so the new
         /// entry goes before that scalar's entry and the comments directly above it.
         private int insertionPoint(Mapping mapping, int column) {
-<span class="nc bnc" id="L326" title="All 2 branches missed.">            if (mapping.end() &lt; text.length()) {</span>
-<span class="nc" id="L327">                return afterTrailingComments(mapping.end(), column);</span>
+<span class="nc bnc" id="L342" title="All 2 branches missed.">            if (mapping.end() &lt; text.length()) {</span>
+<span class="nc" id="L343">                return afterTrailingComments(mapping.end(), column);</span>
             }
-<span class="nc" id="L329">            int point = lineStart(mapping.entries().getLast().start());</span>
-<span class="nc bnc" id="L330" title="All 4 branches missed.">            while (point &gt; 0 &amp;&amp; isComment(lineStart(point - 1), column)) {</span>
-<span class="nc" id="L331">                point = lineStart(point - 1);</span>
+<span class="nc" id="L345">            int point = lineStart(mapping.entries().getLast().start());</span>
+<span class="nc bnc" id="L346" title="All 4 branches missed.">            while (point &gt; 0 &amp;&amp; isComment(lineStart(point - 1), column)) {</span>
+<span class="nc" id="L347">                point = lineStart(point - 1);</span>
             }
-<span class="nc" id="L333">            return point;</span>
+<span class="nc" id="L349">            return point;</span>
         }
 
         private String replaceValue(Node node, @Nullable Object value, boolean insideFlow, int parentColumn) {
-<span class="nc bnc" id="L337" title="All 2 branches missed.">            String anchor = node.anchor() == null ? &quot;&quot; : &quot;&amp;&quot; + node.anchor() + &quot; &quot;;</span>
-<span class="nc" id="L338">            String before = text.substring(0, node.start());</span>
-<span class="nc" id="L339">            int nextLine = nextLine(node.end());</span>
-<span class="nc bnc" id="L340" title="All 2 branches missed.">            String headerComment = node instanceof Leaf leaf ? leaf.headerComment() : &quot;&quot;;</span>
-<span class="nc" id="L341">            String restOfLine =</span>
-<span class="nc bnc" id="L342" title="All 2 branches missed.">                    headerComment + (nextLine == node.end() ? lineBreak : text.substring(node.end(), nextLine));</span>
-<span class="nc" id="L343">            String after = text.substring(nextLine);</span>
-<span class="nc bnc" id="L344" title="All 4 branches missed.">            if (!insideFlow &amp;&amp; hasContent(value)) {</span>
-<span class="nc" id="L345">                return SPACES.trimTrailingFrom(before + &quot; &quot; + anchor)</span>
+<span class="nc bnc" id="L353" title="All 2 branches missed.">            String anchor = node.anchor() == null ? &quot;&quot; : &quot;&amp;&quot; + node.anchor() + &quot; &quot;;</span>
+<span class="nc" id="L354">            String before = text.substring(0, node.start());</span>
+<span class="nc" id="L355">            int nextLine = nextLine(node.end());</span>
+<span class="nc bnc" id="L356" title="All 2 branches missed.">            String headerComment = node instanceof Leaf leaf ? leaf.headerComment() : &quot;&quot;;</span>
+<span class="nc" id="L357">            String restOfLine =</span>
+<span class="nc bnc" id="L358" title="All 2 branches missed.">                    headerComment + (nextLine == node.end() ? lineBreak : text.substring(node.end(), nextLine));</span>
+<span class="nc" id="L359">            String after = text.substring(nextLine);</span>
+<span class="nc bnc" id="L360" title="All 4 branches missed.">            if (!insideFlow &amp;&amp; hasContent(value)) {</span>
+<span class="nc" id="L361">                return SPACES.trimTrailingFrom(before + &quot; &quot; + anchor)</span>
                         + restOfLine
-<span class="nc" id="L347">                        + block(value, parentColumn + NESTED_INDENT)</span>
+<span class="nc" id="L363">                        + block(value, parentColumn + NESTED_INDENT)</span>
                         + after;
             }
-<span class="nc bnc" id="L350" title="All 2 branches missed.">            boolean omitted = node.start() == node.end();</span>
-<span class="nc bnc" id="L351" title="All 2 branches missed.">            return before + (omitted ? &quot; &quot; : &quot;&quot;) + anchor + flow(value) + restOfLine + after;</span>
+<span class="nc bnc" id="L366" title="All 2 branches missed.">            boolean omitted = node.start() == node.end();</span>
+<span class="nc bnc" id="L367" title="All 2 branches missed.">            return before + (omitted ? &quot; &quot; : &quot;&quot;) + anchor + flow(value) + restOfLine + after;</span>
         }
 
         Optional&lt;String&gt; section(String key) {
-<span class="nc" id="L355">            return blockEntry(key)</span>
-<span class="nc" id="L356">                    .map(entry -&gt; text.substring(lineStart(entry.start()), sectionEnd(entry))</span>
-<span class="nc" id="L357">                            .lines()</span>
-<span class="nc" id="L358">                            .map(line -&gt; line + lineBreak)</span>
-<span class="nc" id="L359">                            .collect(Collectors.joining()));</span>
+<span class="nc" id="L371">            return blockEntry(key)</span>
+<span class="nc" id="L372">                    .map(entry -&gt; text.substring(lineStart(entry.start()), sectionEnd(entry))</span>
+<span class="nc" id="L373">                            .lines()</span>
+<span class="nc" id="L374">                            .map(line -&gt; line + lineBreak)</span>
+<span class="nc" id="L375">                            .collect(Collectors.joining()));</span>
         }
 
         /// Writes the lines of a top-level setting, in place of the setting with the same key if there
         /// is one. Without top-level settings on lines of their own the text stays unchanged.
         String withSection(String key, String section) {
-<span class="nc" id="L365">            return blockEntry(key)</span>
-<span class="nc" id="L366">                    .map(entry -&gt; replace(lineStart(entry.start()), sectionEnd(entry), section))</span>
-<span class="nc bnc" id="L367" title="All 6 branches missed.">                    .orElseGet(() -&gt; root == null || root.flow() || column(root.start()) &gt; 0</span>
-<span class="nc" id="L368">                            ? text</span>
-<span class="nc" id="L369">                            : insertLines(insertionPoint(root, 0), section));</span>
+<span class="nc" id="L381">            return blockEntry(key)</span>
+<span class="nc" id="L382">                    .map(entry -&gt; replace(lineStart(entry.start()), sectionEnd(entry), section))</span>
+<span class="nc bnc" id="L383" title="All 6 branches missed.">                    .orElseGet(() -&gt; root == null || root.flow() || column(root.start()) &gt; 0</span>
+<span class="nc" id="L384">                            ? text</span>
+<span class="nc" id="L385">                            : insertLines(insertionPoint(root, 0), section));</span>
         }
 
         /// The entry of a top-level setting that starts in the first column.
         private Optional&lt;Entry&gt; blockEntry(String key) {
-<span class="nc" id="L374">            return Optional.ofNullable(root)</span>
-<span class="nc bnc" id="L375" title="All 4 branches missed.">                    .filter(mapping -&gt; !mapping.flow() &amp;&amp; column(mapping.start()) == 0)</span>
-<span class="nc" id="L376">                    .flatMap(mapping -&gt; mapping.entry(key));</span>
+<span class="nc" id="L390">            return Optional.ofNullable(root)</span>
+<span class="nc bnc" id="L391" title="All 4 branches missed.">                    .filter(mapping -&gt; !mapping.flow() &amp;&amp; column(mapping.start()) == 0)</span>
+<span class="nc" id="L392">                    .flatMap(mapping -&gt; mapping.entry(key));</span>
         }
 
         /// A section includes the comments after its last setting that are indented below its key.
         private int sectionEnd(Entry entry) {
-<span class="nc" id="L381">            return afterTrailingComments(entry.value().end(), column(entry.start()) + 1);</span>
+<span class="nc" id="L397">            return afterTrailingComments(entry.value().end(), column(entry.start()) + 1);</span>
         }
 
         private int afterTrailingComments(int contentEnd, int minimumColumn) {
-<span class="nc" id="L385">            int end = nextLine(contentEnd);</span>
-<span class="nc" id="L386">            int line = end;</span>
-<span class="nc bnc" id="L387" title="All 6 branches missed.">            while (line &lt; text.length() &amp;&amp; (isBlank(line) || isComment(line, minimumColumn))) {</span>
-<span class="nc bnc" id="L388" title="All 2 branches missed.">                boolean comment = !isBlank(line);</span>
-<span class="nc" id="L389">                line = lineAfter(line);</span>
-<span class="nc bnc" id="L390" title="All 2 branches missed.">                end = comment ? line : end;</span>
-<span class="nc" id="L391">            }</span>
-<span class="nc" id="L392">            return end;</span>
+<span class="nc" id="L401">            int end = nextLine(contentEnd);</span>
+<span class="nc" id="L402">            int line = end;</span>
+<span class="nc bnc" id="L403" title="All 6 branches missed.">            while (line &lt; text.length() &amp;&amp; (isBlank(line) || isComment(line, minimumColumn))) {</span>
+<span class="nc bnc" id="L404" title="All 2 branches missed.">                boolean comment = !isBlank(line);</span>
+<span class="nc" id="L405">                line = lineAfter(line);</span>
+<span class="nc bnc" id="L406" title="All 2 branches missed.">                end = comment ? line : end;</span>
+<span class="nc" id="L407">            }</span>
+<span class="nc" id="L408">            return end;</span>
         }
 
         private boolean isBlank(int lineStart) {
-<span class="nc" id="L396">            int content = lineStart + indentation(lineStart);</span>
-<span class="nc bnc" id="L397" title="All 4 branches missed.">            return content == text.length() || LINE_BREAKS.matches(text.charAt(content));</span>
+<span class="nc" id="L412">            int content = lineStart + indentation(lineStart);</span>
+<span class="nc bnc" id="L413" title="All 4 branches missed.">            return content == text.length() || LINE_BREAKS.matches(text.charAt(content));</span>
         }
 
         private boolean isComment(int lineStart, int minimumColumn) {
-<span class="nc" id="L401">            int indentation = indentation(lineStart);</span>
-<span class="nc bnc" id="L402" title="All 4 branches missed.">            return indentation &gt;= minimumColumn &amp;&amp; text.startsWith(&quot;#&quot;, lineStart + indentation);</span>
+<span class="nc" id="L417">            int indentation = indentation(lineStart);</span>
+<span class="nc bnc" id="L418" title="All 4 branches missed.">            return indentation &gt;= minimumColumn &amp;&amp; text.startsWith(&quot;#&quot;, lineStart + indentation);</span>
         }
 
         private int indentation(int lineStart) {
-<span class="nc" id="L406">            int content = BLANKS.negate().indexIn(text, lineStart);</span>
-<span class="nc bnc" id="L407" title="All 2 branches missed.">            return (content &lt; 0 ? text.length() : content) - lineStart;</span>
+<span class="nc" id="L422">            int content = BLANKS.negate().indexIn(text, lineStart);</span>
+<span class="nc bnc" id="L423" title="All 2 branches missed.">            return (content &lt; 0 ? text.length() : content) - lineStart;</span>
         }
 
         private int lineStart(int offset) {
-<span class="nc" id="L411">            return text.lastIndexOf('\n', offset - 1) + 1;</span>
+<span class="nc" id="L427">            return text.lastIndexOf('\n', offset - 1) + 1;</span>
         }
 
         /// The start of the line after `offset`, or `offset` itself when a block scalar ended there
         /// and it already starts a line.
         private int nextLine(int offset) {
-<span class="nc bnc" id="L417" title="All 2 branches missed.">            return lineStart(offset) == offset ? offset : lineAfter(offset);</span>
+<span class="nc bnc" id="L433" title="All 2 branches missed.">            return lineStart(offset) == offset ? offset : lineAfter(offset);</span>
         }
 
         private int lineAfter(int offset) {
-<span class="nc" id="L421">            int lineFeed = text.indexOf('\n', offset);</span>
-<span class="nc bnc" id="L422" title="All 2 branches missed.">            return lineFeed &lt; 0 ? text.length() : lineFeed + 1;</span>
+<span class="nc" id="L437">            int lineFeed = text.indexOf('\n', offset);</span>
+<span class="nc bnc" id="L438" title="All 2 branches missed.">            return lineFeed &lt; 0 ? text.length() : lineFeed + 1;</span>
         }
 
         private int column(int offset) {
-<span class="nc" id="L426">            return offset - lineStart(offset);</span>
+<span class="nc" id="L442">            return offset - lineStart(offset);</span>
         }
 
         private String removeLines(int start, int contentEnd) {
-<span class="nc" id="L430">            return replace(lineStart(start), nextLine(contentEnd), &quot;&quot;);</span>
+<span class="nc" id="L446">            return replace(lineStart(start), nextLine(contentEnd), &quot;&quot;);</span>
         }
 
         private String insertLines(int lineStart, String lines) {
-<span class="nc" id="L434">            return replace(lineStart, lineStart, lines);</span>
+<span class="nc" id="L450">            return replace(lineStart, lineStart, lines);</span>
         }
 
         private String replace(int start, int end, String replacement) {
-<span class="nc" id="L438">            return text.substring(0, start) + replacement + text.substring(end);</span>
+<span class="nc" id="L454">            return text.substring(0, start) + replacement + text.substring(end);</span>
         }
 
         /// Renders a map or list with content as lines that start in `column`.
         private String block(@Nullable Object value, int column) {
-<span class="nc" id="L443">            return BLOCK_YAML</span>
-<span class="nc" id="L444">                    .writeValueAsString(value)</span>
-<span class="nc" id="L445">                    .lines()</span>
-<span class="nc" id="L446">                    .map(line -&gt; &quot; &quot;.repeat(column) + line + lineBreak)</span>
-<span class="nc" id="L447">                    .collect(Collectors.joining());</span>
+<span class="nc" id="L459">            return BLOCK_YAML</span>
+<span class="nc" id="L460">                    .writeValueAsString(value)</span>
+<span class="nc" id="L461">                    .lines()</span>
+<span class="nc" id="L462">                    .map(line -&gt; &quot; &quot;.repeat(column) + line + lineBreak)</span>
+<span class="nc" id="L463">                    .collect(Collectors.joining());</span>
         }
 
         private static String flow(@Nullable Object value) {
-<span class="nc" id="L451">            return FLOW_YAML.writeValueAsString(value);</span>
+<span class="nc" id="L467">            return FLOW_YAML.writeValueAsString(value);</span>
         }
     }
 }

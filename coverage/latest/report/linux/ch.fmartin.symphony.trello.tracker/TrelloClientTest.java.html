@@ -1072,175 +1072,284 @@ import tools.jackson.databind.json.JsonMapper;
 <span class="nc" id="L1072">        assertThat(retryAfter).hasValue(RateLimitPressure.MAX_WAIT);</span>
 <span class="nc" id="L1073">    }</span>
 
-    @Test
-    void prepareForDispatchMovesQueueCardToConfiguredInProgressListAndReturnsRefreshedCard() {
+    @MethodSource(&quot;pickupListScenarios&quot;)
+    @ParameterizedTest(name = &quot;{0}&quot;)
+    void prepareForDispatchMovesQueueCardToConfiguredInProgressListAndReturnsRefreshedCard(
+            String scenario, boolean duplicate, boolean duplicateClosed, List&lt;String&gt; activeListIds) {
         // given
-<span class="nc" id="L1078">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1079">        var config = config(</span>
-<span class="nc" id="L1080">                &quot;input&quot;, Map.of(&quot;active_states&quot;, List.of(&quot;Todo&quot;, &quot;In Progress&quot;), &quot;in_progress_state&quot;, &quot;In Progress&quot;));</span>
-<span class="nc" id="L1081">        Card queueCard = card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;Todo&quot;, &quot;list-todo&quot;, null, BigDecimal.ONE);</span>
+<span class="nc bnc" id="L1080" title="All 2 branches missed.">        if (duplicate) {</span>
+<span class="nc" id="L1081">            configurePickupBoardWithDuplicate(duplicateClosed);</span>
+        }
+<span class="nc" id="L1083">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1084">        var config = pickupConfig(activeListIds);</span>
+<span class="nc" id="L1085">        Card queueCard = pickupQueueCard();</span>
 
         // when
-<span class="nc" id="L1084">        Card prepared = client.prepareForDispatch(config, queueCard);</span>
+<span class="nc" id="L1088">        Card prepared = client.prepareForDispatch(config, queueCard);</span>
 
         // then
-<span class="nc" id="L1087">        assertThat(prepared.state()).isEqualTo(&quot;In Progress&quot;);</span>
-<span class="nc" id="L1088">        assertThat(prepared.listId()).isEqualTo(&quot;list-progress&quot;);</span>
-<span class="nc" id="L1089">        assertThat(writeRequests).containsExactly(&quot;PUT /1/cards/000000000000000000000107/idList?value=list-progress&quot;);</span>
-<span class="nc" id="L1090">        assertThat(readRequests)</span>
-<span class="nc" id="L1091">                .anySatisfy(request -&gt; assertThat(request).startsWith(&quot;GET /1/cards/000000000000000000000107?&quot;));</span>
-<span class="nc" id="L1092">    }</span>
+<span class="nc" id="L1091">        assertThat(prepared.state()).isEqualTo(&quot;In Progress&quot;);</span>
+<span class="nc" id="L1092">        assertThat(prepared.listId()).isEqualTo(&quot;list-progress&quot;);</span>
+<span class="nc" id="L1093">        assertThat(writeRequests).containsExactly(&quot;PUT /1/cards/000000000000000000000107/idList?value=list-progress&quot;);</span>
+<span class="nc" id="L1094">        assertThat(readRequests)</span>
+<span class="nc" id="L1095">                .anySatisfy(request -&gt; assertThat(request).startsWith(&quot;GET /1/cards/000000000000000000000107?&quot;));</span>
+<span class="nc" id="L1096">    }</span>
+
+    private static Arguments[] pickupListScenarios() {
+<span class="nc" id="L1099">        return new Arguments[] {</span>
+<span class="nc" id="L1100">            Arguments.of(&quot;unique open match by name&quot;, false, false, List.of()),</span>
+<span class="nc" id="L1101">            Arguments.of(&quot;closed duplicate ignored&quot;, true, true, List.of()),</span>
+<span class="nc" id="L1102">            Arguments.of(&quot;unique open match by ID&quot;, false, false, List.of(&quot;list-todo&quot;, &quot;list-progress&quot;)),</span>
+<span class="nc" id="L1103">            Arguments.of(</span>
+<span class="nc" id="L1104">                    &quot;only one open duplicate matches an active ID&quot;, true, false, List.of(&quot;list-todo&quot;, &quot;list-progress&quot;)),</span>
+<span class="nc" id="L1105">            Arguments.of(</span>
+                    &quot;closed duplicate ID ignored&quot;,
+<span class="nc" id="L1107">                    true,</span>
+<span class="nc" id="L1108">                    true,</span>
+<span class="nc" id="L1109">                    List.of(&quot;list-todo&quot;, &quot;list-progress-copy&quot;, &quot;list-progress&quot;))</span>
+        };
+    }
+
+    @MethodSource(&quot;ambiguousPickupListScenarios&quot;)
+    @ParameterizedTest(name = &quot;{0}&quot;)
+    void prepareForDispatchRejectsAmbiguousInProgressListWithoutMovingCard(
+            String scenario, List&lt;String&gt; activeListIds) {
+        // given
+<span class="nc" id="L1118">        configurePickupBoardWithDuplicate(false);</span>
+<span class="nc" id="L1119">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1120">        var config = pickupConfig(activeListIds);</span>
+<span class="nc" id="L1121">        Card queueCard = pickupQueueCard();</span>
+
+        // when
+<span class="nc" id="L1124">        Throwable failure = catchThrowable(() -&gt; client.prepareForDispatch(config, queueCard));</span>
+
+        // then
+<span class="nc" id="L1127">        assertThat(writeRequests).isEmpty();</span>
+<span class="nc" id="L1128">        assertThat(failure)</span>
+<span class="nc" id="L1129">                .isInstanceOfSatisfying(</span>
+                        TrelloException.class,
+<span class="nc" id="L1131">                        exception -&gt; assertThat(exception)</span>
+<span class="nc" id="L1132">                                .returns(&quot;trello_in_progress_list_ambiguous&quot;, TrelloException::code)</span>
+<span class="nc" id="L1133">                                .hasMessageContaining(&quot;In Progress&quot;)</span>
+<span class="nc" id="L1134">                                .hasMessageContaining(&quot;multiple open Trello lists&quot;));</span>
+<span class="nc" id="L1135">    }</span>
+
+    private static Arguments[] ambiguousPickupListScenarios() {
+<span class="nc" id="L1138">        return new Arguments[] {</span>
+<span class="nc" id="L1139">            Arguments.of(&quot;no active list IDs&quot;, List.of()),</span>
+<span class="nc" id="L1140">            Arguments.of(&quot;both matching IDs active&quot;, List.of(&quot;list-todo&quot;, &quot;list-progress-copy&quot;, &quot;list-progress&quot;))</span>
+        };
+    }
+
+    @MethodSource(&quot;cardsWithoutPickupMove&quot;)
+    @ParameterizedTest(name = &quot;{0}&quot;)
+    void prepareForDispatchLeavesCardThatNeedsNoPickupMove(
+            String scenario, boolean duplicate, Card card, List&lt;String&gt; activeListIds) {
+        // given
+<span class="nc bnc" id="L1149" title="All 2 branches missed.">        if (duplicate) {</span>
+<span class="nc" id="L1150">            configurePickupBoardWithDuplicate(false);</span>
+        }
+<span class="nc" id="L1152">        var client = new TrelloClient(new JsonMapper());</span>
+
+        // when
+<span class="nc" id="L1155">        Card prepared = client.prepareForDispatch(pickupConfig(activeListIds), card);</span>
+
+        // then
+<span class="nc" id="L1158">        assertThat(prepared).isSameAs(card);</span>
+<span class="nc" id="L1159">        assertThat(writeRequests).isEmpty();</span>
+<span class="nc" id="L1160">    }</span>
+
+    private static Arguments[] cardsWithoutPickupMove() {
+<span class="nc" id="L1163">        Card laterCard =</span>
+<span class="nc" id="L1164">                card(&quot;000000000000000000000108&quot;, &quot;TRELLO-later&quot;, &quot;Merging&quot;, &quot;list-merging&quot;, null, BigDecimal.ONE);</span>
+<span class="nc" id="L1165">        return new Arguments[] {</span>
+<span class="nc" id="L1166">            Arguments.of(&quot;unique list not active by ID&quot;, false, pickupQueueCard(), List.of(&quot;list-todo&quot;)),</span>
+<span class="nc" id="L1167">            Arguments.of(&quot;neither duplicate active by ID&quot;, true, pickupQueueCard(), List.of(&quot;list-todo&quot;)),</span>
+<span class="nc" id="L1168">            Arguments.of(&quot;card past the duplicates by name&quot;, true, laterCard, List.of()),</span>
+<span class="nc" id="L1169">            Arguments.of(</span>
+                    &quot;card past the duplicates by ID&quot;,
+<span class="nc" id="L1171">                    true,</span>
+                    laterCard,
+<span class="nc" id="L1173">                    List.of(&quot;list-todo&quot;, &quot;list-progress-copy&quot;, &quot;list-progress&quot;, &quot;list-merging&quot;))</span>
+        };
+    }
+
+    private void configurePickupBoardWithDuplicate(boolean duplicateClosed) {
+<span class="nc" id="L1178">        replaceRoute(</span>
+                &quot;/1/boards/board-1/lists&quot;,
+                200,
+<span class="nc" id="L1181">                listsJson(</span>
+<span class="nc" id="L1182">                        trelloList(&quot;list-todo&quot;, &quot;Todo&quot;, 1),</span>
+<span class="nc" id="L1183">                        trelloList(&quot;list-progress-copy&quot;, &quot;In Progress&quot;, duplicateClosed, 2),</span>
+<span class="nc" id="L1184">                        trelloList(&quot;list-progress&quot;, &quot;In Progress&quot;, 3)));</span>
+<span class="nc" id="L1185">    }</span>
+
+    private EffectiveConfig pickupConfig(List&lt;String&gt; activeListIds) {
+<span class="nc" id="L1188">        return config(</span>
+                &quot;input&quot;,
+<span class="nc" id="L1190">                Map.of(</span>
+                        &quot;active_states&quot;,
+<span class="nc" id="L1192">                        List.of(&quot;Todo&quot;, &quot;In Progress&quot;, &quot;Merging&quot;),</span>
+                        &quot;active_list_ids&quot;,
+                        activeListIds,
+                        &quot;in_progress_state&quot;,
+                        &quot;In Progress&quot;));
+    }
+
+    private static Card pickupQueueCard() {
+<span class="nc" id="L1200">        return card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;Todo&quot;, &quot;list-todo&quot;, null, BigDecimal.ONE);</span>
+    }
 
     @Test
     void releaseFromDispatchMovesInProgressCardBackToPreviousActiveList() {
         // given
-<span class="nc" id="L1097">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1098">        var config = config(</span>
-<span class="nc" id="L1099">                &quot;input&quot;, Map.of(&quot;active_states&quot;, List.of(&quot;Todo&quot;, &quot;In Progress&quot;), &quot;in_progress_state&quot;, &quot;In Progress&quot;));</span>
-<span class="nc" id="L1100">        Card inProgressCard =</span>
-<span class="nc" id="L1101">                card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;In Progress&quot;, &quot;list-progress&quot;, null, BigDecimal.ONE);</span>
+<span class="nc" id="L1206">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1207">        var config = config(</span>
+<span class="nc" id="L1208">                &quot;input&quot;, Map.of(&quot;active_states&quot;, List.of(&quot;Todo&quot;, &quot;In Progress&quot;), &quot;in_progress_state&quot;, &quot;In Progress&quot;));</span>
+<span class="nc" id="L1209">        Card inProgressCard =</span>
+<span class="nc" id="L1210">                card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;In Progress&quot;, &quot;list-progress&quot;, null, BigDecimal.ONE);</span>
 
         // when
-<span class="nc" id="L1104">        client.releaseFromDispatch(config, inProgressCard);</span>
+<span class="nc" id="L1213">        client.releaseFromDispatch(config, inProgressCard);</span>
 
         // then
-<span class="nc" id="L1107">        assertThat(writeRequests).containsExactly(&quot;PUT /1/cards/000000000000000000000107/idList?value=list-todo&quot;);</span>
-<span class="nc" id="L1108">    }</span>
+<span class="nc" id="L1216">        assertThat(writeRequests).containsExactly(&quot;PUT /1/cards/000000000000000000000107/idList?value=list-todo&quot;);</span>
+<span class="nc" id="L1217">    }</span>
 
     @Test
     void releaseFromDispatchReturnsToSourceStateListWhenSeveralQueuesPrecedeInProgress() {
         // given
-<span class="nc" id="L1113">        configureMultiQueueBoard();</span>
-<span class="nc" id="L1114">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1115">        var config = config(</span>
+<span class="nc" id="L1222">        configureMultiQueueBoard();</span>
+<span class="nc" id="L1223">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1224">        var config = config(</span>
                 &quot;input&quot;,
-<span class="nc" id="L1117">                Map.of(</span>
+<span class="nc" id="L1226">                Map.of(</span>
                         &quot;active_states&quot;,
-<span class="nc" id="L1119">                        List.of(&quot;Normal Queue&quot;, &quot;Priority Queue&quot;, &quot;In Progress&quot;),</span>
+<span class="nc" id="L1228">                        List.of(&quot;Normal Queue&quot;, &quot;Priority Queue&quot;, &quot;In Progress&quot;),</span>
                         &quot;in_progress_state&quot;,
                         &quot;In Progress&quot;));
-<span class="nc" id="L1122">        Card sourceCard =</span>
-<span class="nc" id="L1123">                card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;Normal Queue&quot;, &quot;list-normal&quot;, null, BigDecimal.ONE);</span>
-<span class="nc" id="L1124">        Card inProgressCard =</span>
-<span class="nc" id="L1125">                card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;In Progress&quot;, &quot;list-progress&quot;, null, BigDecimal.ONE);</span>
+<span class="nc" id="L1231">        Card sourceCard =</span>
+<span class="nc" id="L1232">                card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;Normal Queue&quot;, &quot;list-normal&quot;, null, BigDecimal.ONE);</span>
+<span class="nc" id="L1233">        Card inProgressCard =</span>
+<span class="nc" id="L1234">                card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;In Progress&quot;, &quot;list-progress&quot;, null, BigDecimal.ONE);</span>
 
         // when
-<span class="nc" id="L1128">        client.releaseFromDispatch(config, inProgressCard, sourceCard);</span>
+<span class="nc" id="L1237">        client.releaseFromDispatch(config, inProgressCard, sourceCard);</span>
 
         // then
-<span class="nc" id="L1131">        assertThat(writeRequests).containsExactly(&quot;PUT /1/cards/000000000000000000000107/idList?value=list-normal&quot;);</span>
-<span class="nc" id="L1132">    }</span>
+<span class="nc" id="L1240">        assertThat(writeRequests).containsExactly(&quot;PUT /1/cards/000000000000000000000107/idList?value=list-normal&quot;);</span>
+<span class="nc" id="L1241">    }</span>
 
     @Test
     void releaseFromDispatchReturnsToSourceListIdWhenSeveralConfiguredListsPrecedeInProgress() {
         // given
-<span class="nc" id="L1137">        configureMultiQueueBoard();</span>
-<span class="nc" id="L1138">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1139">        var config = config(</span>
+<span class="nc" id="L1246">        configureMultiQueueBoard();</span>
+<span class="nc" id="L1247">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1248">        var config = config(</span>
                 &quot;input&quot;,
-<span class="nc" id="L1141">                Map.of(</span>
+<span class="nc" id="L1250">                Map.of(</span>
                         &quot;active_states&quot;,
-<span class="nc" id="L1143">                        List.of(&quot;Normal Queue&quot;, &quot;Priority Queue&quot;, &quot;In Progress&quot;),</span>
+<span class="nc" id="L1252">                        List.of(&quot;Normal Queue&quot;, &quot;Priority Queue&quot;, &quot;In Progress&quot;),</span>
                         &quot;active_list_ids&quot;,
-<span class="nc" id="L1145">                        List.of(&quot;list-normal&quot;, &quot;list-priority&quot;, &quot;list-progress&quot;),</span>
+<span class="nc" id="L1254">                        List.of(&quot;list-normal&quot;, &quot;list-priority&quot;, &quot;list-progress&quot;),</span>
                         &quot;in_progress_state&quot;,
                         &quot;In Progress&quot;));
-<span class="nc" id="L1148">        Card sourceCard =</span>
-<span class="nc" id="L1149">                card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;Normal Queue&quot;, &quot;list-normal&quot;, null, BigDecimal.ONE);</span>
-<span class="nc" id="L1150">        Card inProgressCard =</span>
-<span class="nc" id="L1151">                card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;In Progress&quot;, &quot;list-progress&quot;, null, BigDecimal.ONE);</span>
+<span class="nc" id="L1257">        Card sourceCard =</span>
+<span class="nc" id="L1258">                card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;Normal Queue&quot;, &quot;list-normal&quot;, null, BigDecimal.ONE);</span>
+<span class="nc" id="L1259">        Card inProgressCard =</span>
+<span class="nc" id="L1260">                card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;In Progress&quot;, &quot;list-progress&quot;, null, BigDecimal.ONE);</span>
 
         // when
-<span class="nc" id="L1154">        client.releaseFromDispatch(config, inProgressCard, sourceCard);</span>
+<span class="nc" id="L1263">        client.releaseFromDispatch(config, inProgressCard, sourceCard);</span>
 
         // then
-<span class="nc" id="L1157">        assertThat(writeRequests).containsExactly(&quot;PUT /1/cards/000000000000000000000107/idList?value=list-normal&quot;);</span>
-<span class="nc" id="L1158">    }</span>
+<span class="nc" id="L1266">        assertThat(writeRequests).containsExactly(&quot;PUT /1/cards/000000000000000000000107/idList?value=list-normal&quot;);</span>
+<span class="nc" id="L1267">    }</span>
 
     @Test
     void releaseFromDispatchDoesNotPromoteWhenSourceListCannotBeResolved() {
         // given
-<span class="nc" id="L1163">        configureMultiQueueBoardWithoutNormalQueue();</span>
-<span class="nc" id="L1164">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1165">        var config = config(</span>
+<span class="nc" id="L1272">        configureMultiQueueBoardWithoutNormalQueue();</span>
+<span class="nc" id="L1273">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1274">        var config = config(</span>
                 &quot;input&quot;,
-<span class="nc" id="L1167">                Map.of(</span>
+<span class="nc" id="L1276">                Map.of(</span>
                         &quot;active_states&quot;,
-<span class="nc" id="L1169">                        List.of(&quot;Normal Queue&quot;, &quot;Priority Queue&quot;, &quot;In Progress&quot;),</span>
+<span class="nc" id="L1278">                        List.of(&quot;Normal Queue&quot;, &quot;Priority Queue&quot;, &quot;In Progress&quot;),</span>
                         &quot;in_progress_state&quot;,
                         &quot;In Progress&quot;));
-<span class="nc" id="L1172">        Card sourceCard =</span>
-<span class="nc" id="L1173">                card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;Normal Queue&quot;, &quot;list-normal&quot;, null, BigDecimal.ONE);</span>
-<span class="nc" id="L1174">        Card inProgressCard =</span>
-<span class="nc" id="L1175">                card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;In Progress&quot;, &quot;list-progress&quot;, null, BigDecimal.ONE);</span>
+<span class="nc" id="L1281">        Card sourceCard =</span>
+<span class="nc" id="L1282">                card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;Normal Queue&quot;, &quot;list-normal&quot;, null, BigDecimal.ONE);</span>
+<span class="nc" id="L1283">        Card inProgressCard =</span>
+<span class="nc" id="L1284">                card(&quot;000000000000000000000107&quot;, &quot;TRELLO-pickup&quot;, &quot;In Progress&quot;, &quot;list-progress&quot;, null, BigDecimal.ONE);</span>
 
         // when
-<span class="nc" id="L1178">        client.releaseFromDispatch(config, inProgressCard, sourceCard);</span>
+<span class="nc" id="L1287">        client.releaseFromDispatch(config, inProgressCard, sourceCard);</span>
 
         // then
-<span class="nc" id="L1181">        assertThat(writeRequests).isEmpty();</span>
-<span class="nc" id="L1182">    }</span>
+<span class="nc" id="L1290">        assertThat(writeRequests).isEmpty();</span>
+<span class="nc" id="L1291">    }</span>
 
     @Test
     void fetchCandidateCardsPopulatesBlockersFromPrerequisiteChecklistAndWritesOneWaitingComment() {
         // given
-<span class="nc" id="L1187">        configureDependencyBoard(&quot;Todo&quot;);</span>
-<span class="nc" id="L1188">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1189">        var config = config(&quot;dependency-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
-<span class="nc" id="L1190">                .withResolvedBoardId(&quot;dependency-board&quot;);</span>
+<span class="nc" id="L1296">        configureDependencyBoard(&quot;Todo&quot;);</span>
+<span class="nc" id="L1297">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1298">        var config = config(&quot;dependency-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
+<span class="nc" id="L1299">                .withResolvedBoardId(&quot;dependency-board&quot;);</span>
 
         // when
-<span class="nc" id="L1193">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
+<span class="nc" id="L1302">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
 
         // then
-<span class="nc" id="L1196">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
-<span class="nc" id="L1197">            assertThat(card.checklists())</span>
-<span class="nc" id="L1198">                    .containsExactly(new Card.Checklist(</span>
+<span class="nc" id="L1305">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
+<span class="nc" id="L1306">            assertThat(card.checklists())</span>
+<span class="nc" id="L1307">                    .containsExactly(new Card.Checklist(</span>
                             &quot;checklist-1&quot;,
                             &quot;Must finish first&quot;,
-<span class="nc" id="L1201">                            List.of(new Card.ChecklistItem(&quot;item-1&quot;, cardUrl(&quot;PREREQ01&quot;), false))));</span>
-<span class="nc" id="L1202">            assertThat(card.blockedBy()).singleElement().satisfies(blocker -&gt; {</span>
-<span class="nc" id="L1203">                assertThat(blocker.identifier()).isEqualTo(&quot;TRELLO-PREREQ01&quot;);</span>
-<span class="nc" id="L1204">                assertThat(blocker.state()).isEqualTo(&quot;Todo&quot;);</span>
-<span class="nc" id="L1205">            });</span>
-<span class="nc" id="L1206">            assertThat(card.prerequisiteProblems()).isEmpty();</span>
-<span class="nc" id="L1207">        });</span>
-<span class="nc" id="L1208">        assertThat(readRequests)</span>
-<span class="nc" id="L1209">                .filteredOn(request -&gt; request.startsWith(&quot;GET /1/cards/PREREQ01?&quot;))</span>
-<span class="nc" id="L1210">                .hasSize(1);</span>
-<span class="nc" id="L1211">        assertThat(writeRequests)</span>
-<span class="nc" id="L1212">                .singleElement()</span>
-<span class="nc" id="L1213">                .satisfies(request -&gt; assertThat(request)</span>
-<span class="nc" id="L1214">                        .startsWith(&quot;POST /1/cards/waiting-card/actions/comments?&quot;)</span>
-<span class="nc" id="L1215">                        .contains(&quot;Symphony+Prerequisite+Status&quot;)</span>
-<span class="nc" id="L1216">                        .contains(&quot;Status%3A+waiting+for+prerequisites&quot;));</span>
-<span class="nc" id="L1217">        assertThat(queryValue(writeRequests.getFirst(), &quot;text&quot;))</span>
-<span class="nc" id="L1218">                .isEqualTo(withFooter(waitingTextForPrerequisite(&quot;TRELLO-PREREQ01&quot;, &quot;Todo&quot;)));</span>
-<span class="nc" id="L1219">    }</span>
+<span class="nc" id="L1310">                            List.of(new Card.ChecklistItem(&quot;item-1&quot;, cardUrl(&quot;PREREQ01&quot;), false))));</span>
+<span class="nc" id="L1311">            assertThat(card.blockedBy()).singleElement().satisfies(blocker -&gt; {</span>
+<span class="nc" id="L1312">                assertThat(blocker.identifier()).isEqualTo(&quot;TRELLO-PREREQ01&quot;);</span>
+<span class="nc" id="L1313">                assertThat(blocker.state()).isEqualTo(&quot;Todo&quot;);</span>
+<span class="nc" id="L1314">            });</span>
+<span class="nc" id="L1315">            assertThat(card.prerequisiteProblems()).isEmpty();</span>
+<span class="nc" id="L1316">        });</span>
+<span class="nc" id="L1317">        assertThat(readRequests)</span>
+<span class="nc" id="L1318">                .filteredOn(request -&gt; request.startsWith(&quot;GET /1/cards/PREREQ01?&quot;))</span>
+<span class="nc" id="L1319">                .hasSize(1);</span>
+<span class="nc" id="L1320">        assertThat(writeRequests)</span>
+<span class="nc" id="L1321">                .singleElement()</span>
+<span class="nc" id="L1322">                .satisfies(request -&gt; assertThat(request)</span>
+<span class="nc" id="L1323">                        .startsWith(&quot;POST /1/cards/waiting-card/actions/comments?&quot;)</span>
+<span class="nc" id="L1324">                        .contains(&quot;Symphony+Prerequisite+Status&quot;)</span>
+<span class="nc" id="L1325">                        .contains(&quot;Status%3A+waiting+for+prerequisites&quot;));</span>
+<span class="nc" id="L1326">        assertThat(queryValue(writeRequests.getFirst(), &quot;text&quot;))</span>
+<span class="nc" id="L1327">                .isEqualTo(withFooter(waitingTextForPrerequisite(&quot;TRELLO-PREREQ01&quot;, &quot;Todo&quot;)));</span>
+<span class="nc" id="L1328">    }</span>
 
     @MethodSource(&quot;currentWaitingStatuses&quot;)
     @ParameterizedTest(name = &quot;{0}&quot;)
     void fetchCandidateCardsLeavesCurrentPrerequisiteWaitingCommentUnchanged(String scenario, String existingText)
             throws Exception {
         // given
-<span class="nc" id="L1226">        configureDependencyBoard(&quot;Todo&quot;);</span>
-<span class="nc" id="L1227">        configureWaitingCardWithManagedComment(existingText);</span>
+<span class="nc" id="L1335">        configureDependencyBoard(&quot;Todo&quot;);</span>
+<span class="nc" id="L1336">        configureWaitingCardWithManagedComment(existingText);</span>
 
         // when
-<span class="nc" id="L1230">        List&lt;Card&gt; cards = fetchDependencyCandidates();</span>
+<span class="nc" id="L1339">        List&lt;Card&gt; cards = fetchDependencyCandidates();</span>
 
         // then
-<span class="nc" id="L1233">        assertWaitingBlockedWithoutProblems(cards);</span>
-<span class="nc" id="L1234">        assertThat(writeRequests)</span>
-<span class="nc" id="L1235">                .as(&quot;%s: an unchanged status is not rewritten only to add the footer&quot;, scenario)</span>
-<span class="nc" id="L1236">                .isEmpty();</span>
-<span class="nc" id="L1237">    }</span>
+<span class="nc" id="L1342">        assertWaitingBlockedWithoutProblems(cards);</span>
+<span class="nc" id="L1343">        assertThat(writeRequests)</span>
+<span class="nc" id="L1344">                .as(&quot;%s: an unchanged status is not rewritten only to add the footer&quot;, scenario)</span>
+<span class="nc" id="L1345">                .isEmpty();</span>
+<span class="nc" id="L1346">    }</span>
 
     private static Stream&lt;Arguments&gt; currentWaitingStatuses() {
-<span class="nc" id="L1240">        String waitingText = waitingTextForPrerequisite(&quot;TRELLO-PREREQ01&quot;, &quot;Todo&quot;);</span>
-<span class="nc" id="L1241">        return Stream.of(</span>
-<span class="nc" id="L1242">                Arguments.of(&quot;legacy status without footer&quot;, waitingText),</span>
-<span class="nc" id="L1243">                Arguments.of(&quot;status with footer&quot;, withFooter(waitingText)));</span>
+<span class="nc" id="L1349">        String waitingText = waitingTextForPrerequisite(&quot;TRELLO-PREREQ01&quot;, &quot;Todo&quot;);</span>
+<span class="nc" id="L1350">        return Stream.of(</span>
+<span class="nc" id="L1351">                Arguments.of(&quot;legacy status without footer&quot;, waitingText),</span>
+<span class="nc" id="L1352">                Arguments.of(&quot;status with footer&quot;, withFooter(waitingText)));</span>
     }
 
     @ParameterizedTest(name = &quot;{0}&quot;)
@@ -1252,441 +1361,441 @@ import tools.jackson.databind.json.JsonMapper;
             })
     void prerequisiteSyncNeverUpdatesFooteredCommentsOutsideItsFamily(String otherComment) throws Exception {
         // given
-<span class="nc" id="L1255">        configureDependencyBoard(&quot;Todo&quot;);</span>
-<span class="nc" id="L1256">        configureWaitingCardWithManagedComment(otherComment);</span>
-<span class="nc" id="L1257">        trello.on(&quot;/1/actions/waiting-comment/text&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1258">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1259">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment\&quot;}&quot;);</span>
-<span class="nc" id="L1260">        });</span>
+<span class="nc" id="L1364">        configureDependencyBoard(&quot;Todo&quot;);</span>
+<span class="nc" id="L1365">        configureWaitingCardWithManagedComment(otherComment);</span>
+<span class="nc" id="L1366">        trello.on(&quot;/1/actions/waiting-comment/text&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1367">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1368">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment\&quot;}&quot;);</span>
+<span class="nc" id="L1369">        });</span>
 
         // when
-<span class="nc" id="L1263">        List&lt;Card&gt; cards = fetchDependencyCandidates();</span>
+<span class="nc" id="L1372">        List&lt;Card&gt; cards = fetchDependencyCandidates();</span>
 
         // then
-<span class="nc" id="L1266">        assertWaitingBlockedWithoutProblems(cards);</span>
-<span class="nc" id="L1267">        assertThat(writeRequests)</span>
-<span class="nc" id="L1268">                .singleElement()</span>
-<span class="nc" id="L1269">                .satisfies(request -&gt; assertThat(request)</span>
-<span class="nc" id="L1270">                        .as(&quot;a separate managed status is created and the other comment stays unchanged&quot;)</span>
-<span class="nc" id="L1271">                        .startsWith(&quot;POST /1/cards/waiting-card/actions/comments?&quot;));</span>
-<span class="nc" id="L1272">    }</span>
+<span class="nc" id="L1375">        assertWaitingBlockedWithoutProblems(cards);</span>
+<span class="nc" id="L1376">        assertThat(writeRequests)</span>
+<span class="nc" id="L1377">                .singleElement()</span>
+<span class="nc" id="L1378">                .satisfies(request -&gt; assertThat(request)</span>
+<span class="nc" id="L1379">                        .as(&quot;a separate managed status is created and the other comment stays unchanged&quot;)</span>
+<span class="nc" id="L1380">                        .startsWith(&quot;POST /1/cards/waiting-card/actions/comments?&quot;));</span>
+<span class="nc" id="L1381">    }</span>
 
     @Test
     void fetchCandidateCardsDoesNotFetchChecklistsForInactiveOpenCards() {
         // given
-<span class="nc" id="L1277">        trello.remove(&quot;/1/boards/board-1/cards/open&quot;);</span>
-<span class="nc" id="L1278">        trello.on(&quot;/1/boards/board-1/cards/open&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1279">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1280">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1386">        trello.remove(&quot;/1/boards/board-1/cards/open&quot;);</span>
+<span class="nc" id="L1387">        trello.on(&quot;/1/boards/board-1/cards/open&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1388">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1389">            respond(exchange, &quot;&quot;&quot;</span>
                     [
                       {&quot;id&quot;:&quot;inactive-card&quot;,&quot;name&quot;:&quot;Inactive&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;list-progress&quot;,&quot;idBoard&quot;:&quot;board-1&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;inactive&quot;,&quot;shortUrl&quot;:&quot;u&quot;,&quot;url&quot;:&quot;u&quot;,&quot;labels&quot;:[],&quot;badges&quot;:{&quot;checkItems&quot;:1},&quot;pos&quot;:1},
                       {&quot;id&quot;:&quot;active-card&quot;,&quot;name&quot;:&quot;Active&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;list-todo&quot;,&quot;idBoard&quot;:&quot;board-1&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;active&quot;,&quot;shortUrl&quot;:&quot;u&quot;,&quot;url&quot;:&quot;u&quot;,&quot;labels&quot;:[],&quot;badges&quot;:{&quot;checkItems&quot;:0},&quot;pos&quot;:2}
                     ]
                     &quot;&quot;&quot;);
-<span class="nc" id="L1286">        });</span>
-<span class="nc" id="L1287">        trello.on(&quot;/1/cards/inactive-card/checklists&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1288">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1289">            respond(exchange, 500, &quot;{}&quot;);</span>
-<span class="nc" id="L1290">        });</span>
-<span class="nc" id="L1291">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1292">        var config = config(&quot;input&quot;, Map.of(&quot;active_states&quot;, List.of(&quot;Todo&quot;)));</span>
+<span class="nc" id="L1395">        });</span>
+<span class="nc" id="L1396">        trello.on(&quot;/1/cards/inactive-card/checklists&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1397">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1398">            respond(exchange, 500, &quot;{}&quot;);</span>
+<span class="nc" id="L1399">        });</span>
+<span class="nc" id="L1400">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1401">        var config = config(&quot;input&quot;, Map.of(&quot;active_states&quot;, List.of(&quot;Todo&quot;)));</span>
 
         // when
-<span class="nc" id="L1295">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
+<span class="nc" id="L1404">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
 
         // then
-<span class="nc" id="L1298">        assertThat(cards)</span>
-<span class="nc" id="L1299">                .singleElement()</span>
-<span class="nc" id="L1300">                .satisfies(card -&gt; assertThat(card.id()).isEqualTo(&quot;active-card&quot;));</span>
-<span class="nc" id="L1301">        assertThat(readRequests).noneMatch(request -&gt; request.startsWith(&quot;GET /1/cards/inactive-card/checklists&quot;));</span>
-<span class="nc" id="L1302">    }</span>
+<span class="nc" id="L1407">        assertThat(cards)</span>
+<span class="nc" id="L1408">                .singleElement()</span>
+<span class="nc" id="L1409">                .satisfies(card -&gt; assertThat(card.id()).isEqualTo(&quot;active-card&quot;));</span>
+<span class="nc" id="L1410">        assertThat(readRequests).noneMatch(request -&gt; request.startsWith(&quot;GET /1/cards/inactive-card/checklists&quot;));</span>
+<span class="nc" id="L1411">    }</span>
 
     @Test
     void fetchCandidateCardsClearsStaleWaitingMarkerWhenPrerequisiteItemsAreRemoved() {
         // given
-<span class="nc" id="L1307">        trello.remove(&quot;/1/boards/board-1/cards/open&quot;);</span>
-<span class="nc" id="L1308">        trello.on(&quot;/1/boards/board-1/cards/open&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1309">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1310">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1416">        trello.remove(&quot;/1/boards/board-1/cards/open&quot;);</span>
+<span class="nc" id="L1417">        trello.on(&quot;/1/boards/board-1/cards/open&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1418">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1419">            respond(exchange, &quot;&quot;&quot;</span>
                     [
                       {&quot;id&quot;:&quot;no-prereq-card&quot;,&quot;name&quot;:&quot;Ready&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;list-todo&quot;,&quot;idBoard&quot;:&quot;board-1&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;ready&quot;,&quot;shortUrl&quot;:&quot;u&quot;,&quot;url&quot;:&quot;u&quot;,&quot;labels&quot;:[],&quot;badges&quot;:{&quot;checkItems&quot;:0,&quot;comments&quot;:1},&quot;pos&quot;:1}
                     ]
                     &quot;&quot;&quot;);
-<span class="nc" id="L1315">        });</span>
-<span class="nc" id="L1316">        trello.on(&quot;/1/cards/no-prereq-card&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1317">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1318">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1424">        });</span>
+<span class="nc" id="L1425">        trello.on(&quot;/1/cards/no-prereq-card&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1426">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1427">            respond(exchange, &quot;&quot;&quot;</span>
                     {&quot;id&quot;:&quot;no-prereq-card&quot;,&quot;name&quot;:&quot;Ready&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;list-todo&quot;,&quot;idBoard&quot;:&quot;board-1&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;ready&quot;,&quot;labels&quot;:[],&quot;actions&quot;:[{&quot;id&quot;:&quot;waiting-comment&quot;,&quot;date&quot;:&quot;2026-02-25T20:11:12.000Z&quot;,&quot;data&quot;:{&quot;text&quot;:&quot;%s\\n\\nOld waiting text&quot;},&quot;memberCreator&quot;:{&quot;username&quot;:&quot;codex&quot;}}],&quot;badges&quot;:{&quot;checkItems&quot;:0,&quot;comments&quot;:1},&quot;pos&quot;:1}
-<span class="nc" id="L1320">                    &quot;&quot;&quot;.formatted(TrelloClient.WAITING_COMMENT_MARKER));</span>
-<span class="nc" id="L1321">        });</span>
-<span class="nc" id="L1322">        trello.on(&quot;/1/actions/waiting-comment/text&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1323">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1324">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment\&quot;}&quot;);</span>
-<span class="nc" id="L1325">        });</span>
-<span class="nc" id="L1326">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1327">        var config =</span>
-<span class="nc" id="L1328">                config(&quot;input&quot;, Map.of(&quot;active_states&quot;, List.of(&quot;Todo&quot;), &quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)));</span>
+<span class="nc" id="L1429">                    &quot;&quot;&quot;.formatted(TrelloClient.WAITING_COMMENT_MARKER));</span>
+<span class="nc" id="L1430">        });</span>
+<span class="nc" id="L1431">        trello.on(&quot;/1/actions/waiting-comment/text&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1432">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1433">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment\&quot;}&quot;);</span>
+<span class="nc" id="L1434">        });</span>
+<span class="nc" id="L1435">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1436">        var config =</span>
+<span class="nc" id="L1437">                config(&quot;input&quot;, Map.of(&quot;active_states&quot;, List.of(&quot;Todo&quot;), &quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)));</span>
 
         // when
-<span class="nc" id="L1331">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
+<span class="nc" id="L1440">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
 
         // then
-<span class="nc" id="L1334">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
-<span class="nc" id="L1335">            assertThat(card.blockedBy()).isEmpty();</span>
-<span class="nc" id="L1336">            assertThat(card.prerequisiteProblems()).isEmpty();</span>
-<span class="nc" id="L1337">        });</span>
-<span class="nc" id="L1338">        assertThat(readRequests)</span>
-<span class="nc" id="L1339">                .anySatisfy(request -&gt; assertThat(request)</span>
-<span class="nc" id="L1340">                        .startsWith(&quot;GET /1/cards/no-prereq-card?&quot;)</span>
-<span class="nc" id="L1341">                        .contains(&quot;actions_limit=1000&quot;));</span>
-<span class="nc" id="L1342">        assertThat(writeRequests)</span>
-<span class="nc" id="L1343">                .singleElement()</span>
-<span class="nc" id="L1344">                .satisfies(request -&gt; assertThat(request).startsWith(&quot;PUT /1/actions/waiting-comment/text?&quot;));</span>
-<span class="nc" id="L1345">        assertThat(queryValue(writeRequests.getFirst(), &quot;value&quot;))</span>
-<span class="nc" id="L1346">                .contains(&quot;Status: prerequisites resolved&quot;)</span>
-<span class="nc" id="L1347">                .doesNotStartWith(TrelloClient.WAITING_COMMENT_MARKER)</span>
-<span class="nc" id="L1348">                .doesNotContain(TrelloClient.WAITING_COMMENT_MARKER);</span>
-<span class="nc" id="L1349">        assertThat(writeRequests)</span>
-<span class="nc" id="L1350">                .noneMatch(request -&gt; request.startsWith(&quot;POST /1/cards/no-prereq-card/actions/comments&quot;));</span>
-<span class="nc" id="L1351">    }</span>
+<span class="nc" id="L1443">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
+<span class="nc" id="L1444">            assertThat(card.blockedBy()).isEmpty();</span>
+<span class="nc" id="L1445">            assertThat(card.prerequisiteProblems()).isEmpty();</span>
+<span class="nc" id="L1446">        });</span>
+<span class="nc" id="L1447">        assertThat(readRequests)</span>
+<span class="nc" id="L1448">                .anySatisfy(request -&gt; assertThat(request)</span>
+<span class="nc" id="L1449">                        .startsWith(&quot;GET /1/cards/no-prereq-card?&quot;)</span>
+<span class="nc" id="L1450">                        .contains(&quot;actions_limit=1000&quot;));</span>
+<span class="nc" id="L1451">        assertThat(writeRequests)</span>
+<span class="nc" id="L1452">                .singleElement()</span>
+<span class="nc" id="L1453">                .satisfies(request -&gt; assertThat(request).startsWith(&quot;PUT /1/actions/waiting-comment/text?&quot;));</span>
+<span class="nc" id="L1454">        assertThat(queryValue(writeRequests.getFirst(), &quot;value&quot;))</span>
+<span class="nc" id="L1455">                .contains(&quot;Status: prerequisites resolved&quot;)</span>
+<span class="nc" id="L1456">                .doesNotStartWith(TrelloClient.WAITING_COMMENT_MARKER)</span>
+<span class="nc" id="L1457">                .doesNotContain(TrelloClient.WAITING_COMMENT_MARKER);</span>
+<span class="nc" id="L1458">        assertThat(writeRequests)</span>
+<span class="nc" id="L1459">                .noneMatch(request -&gt; request.startsWith(&quot;POST /1/cards/no-prereq-card/actions/comments&quot;));</span>
+<span class="nc" id="L1460">    }</span>
 
     @Test
     void fetchCandidateCardsUpdatesFirstManagedPrerequisiteStatusCommentWhenSeveralExist() {
         // given
-<span class="nc" id="L1356">        trello.remove(&quot;/1/boards/board-1/cards/open&quot;);</span>
-<span class="nc" id="L1357">        trello.on(&quot;/1/boards/board-1/cards/open&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1358">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1359">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1465">        trello.remove(&quot;/1/boards/board-1/cards/open&quot;);</span>
+<span class="nc" id="L1466">        trello.on(&quot;/1/boards/board-1/cards/open&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1467">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1468">            respond(exchange, &quot;&quot;&quot;</span>
                     [
                       {&quot;id&quot;:&quot;no-prereq-card&quot;,&quot;name&quot;:&quot;Ready&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;list-todo&quot;,&quot;idBoard&quot;:&quot;board-1&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;ready&quot;,&quot;shortUrl&quot;:&quot;u&quot;,&quot;url&quot;:&quot;u&quot;,&quot;labels&quot;:[],&quot;badges&quot;:{&quot;checkItems&quot;:0,&quot;comments&quot;:2},&quot;pos&quot;:1}
                     ]
                     &quot;&quot;&quot;);
-<span class="nc" id="L1364">        });</span>
-<span class="nc" id="L1365">        trello.on(&quot;/1/cards/no-prereq-card&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1366">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1367">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1473">        });</span>
+<span class="nc" id="L1474">        trello.on(&quot;/1/cards/no-prereq-card&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1475">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1476">            respond(exchange, &quot;&quot;&quot;</span>
                     {&quot;id&quot;:&quot;no-prereq-card&quot;,&quot;name&quot;:&quot;Ready&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;list-todo&quot;,&quot;idBoard&quot;:&quot;board-1&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;ready&quot;,&quot;labels&quot;:[],&quot;actions&quot;:[
                       {&quot;id&quot;:&quot;waiting-comment-newest&quot;,&quot;date&quot;:&quot;2026-02-25T20:12:12.000Z&quot;,&quot;data&quot;:{&quot;text&quot;:&quot;%s\\n\\nNewest waiting text&quot;},&quot;memberCreator&quot;:{&quot;username&quot;:&quot;codex&quot;}},
                       {&quot;id&quot;:&quot;waiting-comment-older&quot;,&quot;date&quot;:&quot;2026-02-25T20:11:12.000Z&quot;,&quot;data&quot;:{&quot;text&quot;:&quot;%s\\n\\nOlder waiting text&quot;},&quot;memberCreator&quot;:{&quot;username&quot;:&quot;codex&quot;}}
                     ],&quot;badges&quot;:{&quot;checkItems&quot;:0,&quot;comments&quot;:2},&quot;pos&quot;:1}
-<span class="nc" id="L1372">                    &quot;&quot;&quot;.formatted(</span>
+<span class="nc" id="L1481">                    &quot;&quot;&quot;.formatted(</span>
                             TrelloClient.WAITING_COMMENT_MARKER, TrelloClient.PREREQUISITE_STATUS_COMMENT_MARKER));
-<span class="nc" id="L1374">        });</span>
-<span class="nc" id="L1375">        trello.on(&quot;/1/actions/waiting-comment-newest/text&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1376">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1377">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment-newest\&quot;}&quot;);</span>
-<span class="nc" id="L1378">        });</span>
-<span class="nc" id="L1379">        trello.on(&quot;/1/actions/waiting-comment-older/text&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1380">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1381">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment-older\&quot;}&quot;);</span>
-<span class="nc" id="L1382">        });</span>
-<span class="nc" id="L1383">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1384">        var config =</span>
-<span class="nc" id="L1385">                config(&quot;input&quot;, Map.of(&quot;active_states&quot;, List.of(&quot;Todo&quot;), &quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)));</span>
+<span class="nc" id="L1483">        });</span>
+<span class="nc" id="L1484">        trello.on(&quot;/1/actions/waiting-comment-newest/text&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1485">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1486">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment-newest\&quot;}&quot;);</span>
+<span class="nc" id="L1487">        });</span>
+<span class="nc" id="L1488">        trello.on(&quot;/1/actions/waiting-comment-older/text&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1489">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1490">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment-older\&quot;}&quot;);</span>
+<span class="nc" id="L1491">        });</span>
+<span class="nc" id="L1492">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1493">        var config =</span>
+<span class="nc" id="L1494">                config(&quot;input&quot;, Map.of(&quot;active_states&quot;, List.of(&quot;Todo&quot;), &quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)));</span>
 
         // when
-<span class="nc" id="L1388">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
+<span class="nc" id="L1497">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
 
         // then
-<span class="nc" id="L1391">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
-<span class="nc" id="L1392">            assertThat(card.blockedBy()).isEmpty();</span>
-<span class="nc" id="L1393">            assertThat(card.prerequisiteProblems()).isEmpty();</span>
-<span class="nc" id="L1394">        });</span>
-<span class="nc" id="L1395">        assertThat(writeRequests)</span>
-<span class="nc" id="L1396">                .singleElement()</span>
-<span class="nc" id="L1397">                .satisfies(request -&gt; assertThat(request).startsWith(&quot;PUT /1/actions/waiting-comment-newest/text?&quot;));</span>
-<span class="nc" id="L1398">        assertThat(writeRequests).noneMatch(request -&gt; request.startsWith(&quot;PUT /1/actions/waiting-comment-older/text&quot;));</span>
-<span class="nc" id="L1399">    }</span>
+<span class="nc" id="L1500">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
+<span class="nc" id="L1501">            assertThat(card.blockedBy()).isEmpty();</span>
+<span class="nc" id="L1502">            assertThat(card.prerequisiteProblems()).isEmpty();</span>
+<span class="nc" id="L1503">        });</span>
+<span class="nc" id="L1504">        assertThat(writeRequests)</span>
+<span class="nc" id="L1505">                .singleElement()</span>
+<span class="nc" id="L1506">                .satisfies(request -&gt; assertThat(request).startsWith(&quot;PUT /1/actions/waiting-comment-newest/text?&quot;));</span>
+<span class="nc" id="L1507">        assertThat(writeRequests).noneMatch(request -&gt; request.startsWith(&quot;PUT /1/actions/waiting-comment-older/text&quot;));</span>
+<span class="nc" id="L1508">    }</span>
 
     @Test
     void resolvedPrerequisiteStatusCommentIsUpdatedInPlaceWhenCardBecomesBlockedAgain() throws Exception {
         // given
-<span class="nc" id="L1404">        configureDependencyBoard(&quot;Todo&quot;);</span>
-<span class="nc" id="L1405">        String resolvedStatus = String.join(</span>
+<span class="nc" id="L1513">        configureDependencyBoard(&quot;Todo&quot;);</span>
+<span class="nc" id="L1514">        String resolvedStatus = String.join(</span>
                 &quot;\n&quot;,
                 TrelloClient.PREREQUISITE_STATUS_COMMENT_MARKER,
                 &quot;&quot;,
                 &quot;Status: prerequisites resolved.&quot;,
                 &quot;&quot;,
                 &quot;Symphony may start this Trello card when other dispatch rules allow.&quot;);
-<span class="nc" id="L1412">        configureWaitingCardWithManagedComment(resolvedStatus);</span>
-<span class="nc" id="L1413">        trello.on(&quot;/1/actions/waiting-comment/text&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1414">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1415">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment\&quot;}&quot;);</span>
-<span class="nc" id="L1416">        });</span>
+<span class="nc" id="L1521">        configureWaitingCardWithManagedComment(resolvedStatus);</span>
+<span class="nc" id="L1522">        trello.on(&quot;/1/actions/waiting-comment/text&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1523">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1524">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment\&quot;}&quot;);</span>
+<span class="nc" id="L1525">        });</span>
 
         // when
-<span class="nc" id="L1419">        List&lt;Card&gt; cards = fetchDependencyCandidates();</span>
+<span class="nc" id="L1528">        List&lt;Card&gt; cards = fetchDependencyCandidates();</span>
 
         // then
-<span class="nc" id="L1422">        assertWaitingBlockedWithoutProblems(cards);</span>
-<span class="nc" id="L1423">        assertThat(writeRequests)</span>
-<span class="nc" id="L1424">                .singleElement()</span>
-<span class="nc" id="L1425">                .satisfies(request -&gt; assertThat(request).startsWith(&quot;PUT /1/actions/waiting-comment/text?&quot;));</span>
-<span class="nc" id="L1426">        assertThat(queryValue(writeRequests.getFirst(), &quot;value&quot;))</span>
-<span class="nc" id="L1427">                .as(&quot;a legacy status gains the footer when its owning sync changes it&quot;)</span>
-<span class="nc" id="L1428">                .isEqualTo(withFooter(waitingTextForPrerequisite(&quot;TRELLO-PREREQ01&quot;, &quot;Todo&quot;)));</span>
-<span class="nc" id="L1429">        assertThat(writeRequests).noneMatch(request -&gt; request.startsWith(&quot;POST /1/cards/waiting-card&quot;));</span>
-<span class="nc" id="L1430">    }</span>
+<span class="nc" id="L1531">        assertWaitingBlockedWithoutProblems(cards);</span>
+<span class="nc" id="L1532">        assertThat(writeRequests)</span>
+<span class="nc" id="L1533">                .singleElement()</span>
+<span class="nc" id="L1534">                .satisfies(request -&gt; assertThat(request).startsWith(&quot;PUT /1/actions/waiting-comment/text?&quot;));</span>
+<span class="nc" id="L1535">        assertThat(queryValue(writeRequests.getFirst(), &quot;value&quot;))</span>
+<span class="nc" id="L1536">                .as(&quot;a legacy status gains the footer when its owning sync changes it&quot;)</span>
+<span class="nc" id="L1537">                .isEqualTo(withFooter(waitingTextForPrerequisite(&quot;TRELLO-PREREQ01&quot;, &quot;Todo&quot;)));</span>
+<span class="nc" id="L1538">        assertThat(writeRequests).noneMatch(request -&gt; request.startsWith(&quot;POST /1/cards/waiting-card&quot;));</span>
+<span class="nc" id="L1539">    }</span>
 
     @Test
     void duplicatePrerequisiteReferencesAreDeduplicatedForLookupAndBlockerState() {
         // given
-<span class="nc" id="L1435">        configureDependencyBoard(&quot;Todo&quot;);</span>
-<span class="nc" id="L1436">        trello.remove(&quot;/1/cards/waiting-card/checklists&quot;);</span>
-<span class="nc" id="L1437">        trello.on(&quot;/1/cards/waiting-card/checklists&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1438">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1439">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1544">        configureDependencyBoard(&quot;Todo&quot;);</span>
+<span class="nc" id="L1545">        trello.remove(&quot;/1/cards/waiting-card/checklists&quot;);</span>
+<span class="nc" id="L1546">        trello.on(&quot;/1/cards/waiting-card/checklists&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1547">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1548">            respond(exchange, &quot;&quot;&quot;</span>
                     [
                       {&quot;id&quot;:&quot;checklist-1&quot;,&quot;name&quot;:&quot;Must finish first&quot;,&quot;checkItems&quot;:[
                         {&quot;id&quot;:&quot;item-1&quot;,&quot;name&quot;:&quot;%s&quot;,&quot;state&quot;:&quot;incomplete&quot;},
                         {&quot;id&quot;:&quot;item-2&quot;,&quot;name&quot;:&quot;PREREQ01&quot;,&quot;state&quot;:&quot;incomplete&quot;}
                       ]}
                     ]
-<span class="nc" id="L1446">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;PREREQ01&quot;)));</span>
-<span class="nc" id="L1447">        });</span>
-<span class="nc" id="L1448">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1449">        var config = config(&quot;dependency-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
-<span class="nc" id="L1450">                .withResolvedBoardId(&quot;dependency-board&quot;);</span>
+<span class="nc" id="L1555">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;PREREQ01&quot;)));</span>
+<span class="nc" id="L1556">        });</span>
+<span class="nc" id="L1557">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1558">        var config = config(&quot;dependency-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
+<span class="nc" id="L1559">                .withResolvedBoardId(&quot;dependency-board&quot;);</span>
 
         // when
-<span class="nc" id="L1453">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
+<span class="nc" id="L1562">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
 
         // then
-<span class="nc" id="L1456">        assertThat(cards)</span>
-<span class="nc" id="L1457">                .singleElement()</span>
-<span class="nc" id="L1458">                .satisfies(card -&gt; assertThat(card.blockedBy())</span>
-<span class="nc" id="L1459">                        .singleElement()</span>
-<span class="nc" id="L1460">                        .satisfies(blocker -&gt; assertThat(blocker.identifier()).isEqualTo(&quot;TRELLO-PREREQ01&quot;)));</span>
-<span class="nc" id="L1461">        assertThat(readRequests)</span>
-<span class="nc" id="L1462">                .filteredOn(request -&gt; request.startsWith(&quot;GET /1/cards/PREREQ01?&quot;))</span>
-<span class="nc" id="L1463">                .hasSize(1);</span>
-<span class="nc" id="L1464">    }</span>
+<span class="nc" id="L1565">        assertThat(cards)</span>
+<span class="nc" id="L1566">                .singleElement()</span>
+<span class="nc" id="L1567">                .satisfies(card -&gt; assertThat(card.blockedBy())</span>
+<span class="nc" id="L1568">                        .singleElement()</span>
+<span class="nc" id="L1569">                        .satisfies(blocker -&gt; assertThat(blocker.identifier()).isEqualTo(&quot;TRELLO-PREREQ01&quot;)));</span>
+<span class="nc" id="L1570">        assertThat(readRequests)</span>
+<span class="nc" id="L1571">                .filteredOn(request -&gt; request.startsWith(&quot;GET /1/cards/PREREQ01?&quot;))</span>
+<span class="nc" id="L1572">                .hasSize(1);</span>
+<span class="nc" id="L1573">    }</span>
 
     @Test
     void missingPrerequisiteUnchecksCompletedItemAndShowsWaitingGuidance() {
         // given
-<span class="nc" id="L1469">        configureDependencyBoard(&quot;Todo&quot;, &quot;complete&quot;);</span>
-<span class="nc" id="L1470">        trello.remove(&quot;/1/cards/PREREQ01&quot;);</span>
-<span class="nc" id="L1471">        trello.on(&quot;/1/cards/PREREQ01&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1472">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1473">            respond(exchange, 404, &quot;{}&quot;);</span>
-<span class="nc" id="L1474">        });</span>
-<span class="nc" id="L1475">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1476">        var config = config(&quot;dependency-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
-<span class="nc" id="L1477">                .withResolvedBoardId(&quot;dependency-board&quot;);</span>
+<span class="nc" id="L1578">        configureDependencyBoard(&quot;Todo&quot;, &quot;complete&quot;);</span>
+<span class="nc" id="L1579">        trello.remove(&quot;/1/cards/PREREQ01&quot;);</span>
+<span class="nc" id="L1580">        trello.on(&quot;/1/cards/PREREQ01&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1581">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1582">            respond(exchange, 404, &quot;{}&quot;);</span>
+<span class="nc" id="L1583">        });</span>
+<span class="nc" id="L1584">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1585">        var config = config(&quot;dependency-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
+<span class="nc" id="L1586">                .withResolvedBoardId(&quot;dependency-board&quot;);</span>
 
         // when
-<span class="nc" id="L1480">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
+<span class="nc" id="L1589">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
 
         // then
-<span class="nc" id="L1483">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
-<span class="nc" id="L1484">            assertThat(card.blockedBy())</span>
-<span class="nc" id="L1485">                    .singleElement()</span>
-<span class="nc" id="L1486">                    .satisfies(blocker -&gt; assertThat(blocker.identifier()).isEqualTo(&quot;Missing prerequisite&quot;));</span>
-<span class="nc" id="L1487">            assertThat(card.prerequisiteProblems())</span>
-<span class="nc" id="L1488">                    .singleElement()</span>
-<span class="nc" id="L1489">                    .satisfies(problem -&gt; assertThat(problem.code()).isEqualTo(&quot;trello_prerequisite_missing&quot;));</span>
-<span class="nc" id="L1490">        });</span>
-<span class="nc" id="L1491">        assertThat(writeRequests)</span>
-<span class="nc" id="L1492">                .anySatisfy(request -&gt;</span>
-<span class="nc" id="L1493">                        assertThat(request).isEqualTo(&quot;PUT /1/cards/waiting-card/checkItem/item-1?state=incomplete&quot;))</span>
-<span class="nc" id="L1494">                .anySatisfy(request -&gt; assertThat(request)</span>
-<span class="nc" id="L1495">                        .startsWith(&quot;POST /1/cards/waiting-card/actions/comments?&quot;)</span>
-<span class="nc" id="L1496">                        .contains(&quot;Missing+prerequisite&quot;));</span>
-<span class="nc" id="L1497">    }</span>
+<span class="nc" id="L1592">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
+<span class="nc" id="L1593">            assertThat(card.blockedBy())</span>
+<span class="nc" id="L1594">                    .singleElement()</span>
+<span class="nc" id="L1595">                    .satisfies(blocker -&gt; assertThat(blocker.identifier()).isEqualTo(&quot;Missing prerequisite&quot;));</span>
+<span class="nc" id="L1596">            assertThat(card.prerequisiteProblems())</span>
+<span class="nc" id="L1597">                    .singleElement()</span>
+<span class="nc" id="L1598">                    .satisfies(problem -&gt; assertThat(problem.code()).isEqualTo(&quot;trello_prerequisite_missing&quot;));</span>
+<span class="nc" id="L1599">        });</span>
+<span class="nc" id="L1600">        assertThat(writeRequests)</span>
+<span class="nc" id="L1601">                .anySatisfy(request -&gt;</span>
+<span class="nc" id="L1602">                        assertThat(request).isEqualTo(&quot;PUT /1/cards/waiting-card/checkItem/item-1?state=incomplete&quot;))</span>
+<span class="nc" id="L1603">                .anySatisfy(request -&gt; assertThat(request)</span>
+<span class="nc" id="L1604">                        .startsWith(&quot;POST /1/cards/waiting-card/actions/comments?&quot;)</span>
+<span class="nc" id="L1605">                        .contains(&quot;Missing+prerequisite&quot;));</span>
+<span class="nc" id="L1606">    }</span>
 
     @Test
     void selfPrerequisiteBlocksWithVisibleGuidance() {
         // given
-<span class="nc" id="L1502">        configureDependencyBoard(&quot;Todo&quot;);</span>
-<span class="nc" id="L1503">        trello.remove(&quot;/1/cards/waiting-card/checklists&quot;);</span>
-<span class="nc" id="L1504">        trello.on(&quot;/1/cards/waiting-card/checklists&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1505">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1506">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1611">        configureDependencyBoard(&quot;Todo&quot;);</span>
+<span class="nc" id="L1612">        trello.remove(&quot;/1/cards/waiting-card/checklists&quot;);</span>
+<span class="nc" id="L1613">        trello.on(&quot;/1/cards/waiting-card/checklists&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1614">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1615">            respond(exchange, &quot;&quot;&quot;</span>
                     [
                       {&quot;id&quot;:&quot;checklist-1&quot;,&quot;name&quot;:&quot;Must finish first&quot;,&quot;checkItems&quot;:[{&quot;id&quot;:&quot;item-1&quot;,&quot;name&quot;:&quot;%s&quot;,&quot;state&quot;:&quot;incomplete&quot;}]}
                     ]
-<span class="nc" id="L1510">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;WAITING1&quot;)));</span>
-<span class="nc" id="L1511">        });</span>
-<span class="nc" id="L1512">        trello.on(&quot;/1/cards/WAITING1&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1513">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1514">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1619">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;WAITING1&quot;)));</span>
+<span class="nc" id="L1620">        });</span>
+<span class="nc" id="L1621">        trello.on(&quot;/1/cards/WAITING1&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1622">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1623">            respond(exchange, &quot;&quot;&quot;</span>
                     {&quot;id&quot;:&quot;waiting-card&quot;,&quot;name&quot;:&quot;Waiting&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;dep-todo&quot;,&quot;idBoard&quot;:&quot;dependency-board&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;WAITING1&quot;,&quot;shortUrl&quot;:&quot;%s&quot;,&quot;url&quot;:&quot;%s&quot;,&quot;labels&quot;:[],&quot;actions&quot;:[],&quot;badges&quot;:{&quot;checkItems&quot;:1},&quot;pos&quot;:1}
-<span class="nc" id="L1516">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;WAITING1&quot;), cardUrl(&quot;WAITING1&quot;)));</span>
-<span class="nc" id="L1517">        });</span>
-<span class="nc" id="L1518">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1519">        var config = config(&quot;dependency-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
-<span class="nc" id="L1520">                .withResolvedBoardId(&quot;dependency-board&quot;);</span>
+<span class="nc" id="L1625">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;WAITING1&quot;), cardUrl(&quot;WAITING1&quot;)));</span>
+<span class="nc" id="L1626">        });</span>
+<span class="nc" id="L1627">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1628">        var config = config(&quot;dependency-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
+<span class="nc" id="L1629">                .withResolvedBoardId(&quot;dependency-board&quot;);</span>
 
         // when
-<span class="nc" id="L1523">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
+<span class="nc" id="L1632">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
 
         // then
-<span class="nc" id="L1526">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
-<span class="nc" id="L1527">            assertThat(card.blockedBy())</span>
-<span class="nc" id="L1528">                    .singleElement()</span>
-<span class="nc" id="L1529">                    .satisfies(blocker -&gt; assertThat(blocker.identifier()).isEqualTo(&quot;Self prerequisite&quot;));</span>
-<span class="nc" id="L1530">            assertThat(card.prerequisiteProblems())</span>
-<span class="nc" id="L1531">                    .singleElement()</span>
-<span class="nc" id="L1532">                    .satisfies(problem -&gt; assertThat(problem.code()).isEqualTo(&quot;trello_prerequisite_self_reference&quot;));</span>
-<span class="nc" id="L1533">        });</span>
-<span class="nc" id="L1534">        assertThat(writeRequests)</span>
-<span class="nc" id="L1535">                .singleElement()</span>
-<span class="nc" id="L1536">                .satisfies(request -&gt; assertThat(request)</span>
-<span class="nc" id="L1537">                        .startsWith(&quot;POST /1/cards/waiting-card/actions/comments?&quot;)</span>
-<span class="nc" id="L1538">                        .contains(&quot;cannot+use+itself+as+a+prerequisite&quot;));</span>
-<span class="nc" id="L1539">    }</span>
+<span class="nc" id="L1635">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
+<span class="nc" id="L1636">            assertThat(card.blockedBy())</span>
+<span class="nc" id="L1637">                    .singleElement()</span>
+<span class="nc" id="L1638">                    .satisfies(blocker -&gt; assertThat(blocker.identifier()).isEqualTo(&quot;Self prerequisite&quot;));</span>
+<span class="nc" id="L1639">            assertThat(card.prerequisiteProblems())</span>
+<span class="nc" id="L1640">                    .singleElement()</span>
+<span class="nc" id="L1641">                    .satisfies(problem -&gt; assertThat(problem.code()).isEqualTo(&quot;trello_prerequisite_self_reference&quot;));</span>
+<span class="nc" id="L1642">        });</span>
+<span class="nc" id="L1643">        assertThat(writeRequests)</span>
+<span class="nc" id="L1644">                .singleElement()</span>
+<span class="nc" id="L1645">                .satisfies(request -&gt; assertThat(request)</span>
+<span class="nc" id="L1646">                        .startsWith(&quot;POST /1/cards/waiting-card/actions/comments?&quot;)</span>
+<span class="nc" id="L1647">                        .contains(&quot;cannot+use+itself+as+a+prerequisite&quot;));</span>
+<span class="nc" id="L1648">    }</span>
 
     @Test
     void terminalPrerequisiteSyncsChecklistItemCompleteWithoutBlockingCandidate() {
         // given
-<span class="nc" id="L1544">        configureDependencyBoard(&quot;Done&quot;);</span>
-<span class="nc" id="L1545">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1546">        var config = config(&quot;dependency-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
-<span class="nc" id="L1547">                .withResolvedBoardId(&quot;dependency-board&quot;);</span>
+<span class="nc" id="L1653">        configureDependencyBoard(&quot;Done&quot;);</span>
+<span class="nc" id="L1654">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1655">        var config = config(&quot;dependency-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
+<span class="nc" id="L1656">                .withResolvedBoardId(&quot;dependency-board&quot;);</span>
 
         // when
-<span class="nc" id="L1550">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
+<span class="nc" id="L1659">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
 
         // then
-<span class="nc" id="L1553">        assertDonePrerequisiteWithoutProblems(cards);</span>
-<span class="nc" id="L1554">        assertThat(writeRequests)</span>
-<span class="nc" id="L1555">                .singleElement()</span>
-<span class="nc" id="L1556">                .satisfies(request -&gt;</span>
-<span class="nc" id="L1557">                        assertThat(request).isEqualTo(&quot;PUT /1/cards/waiting-card/checkItem/item-1?state=complete&quot;));</span>
-<span class="nc" id="L1558">    }</span>
+<span class="nc" id="L1662">        assertDonePrerequisiteWithoutProblems(cards);</span>
+<span class="nc" id="L1663">        assertThat(writeRequests)</span>
+<span class="nc" id="L1664">                .singleElement()</span>
+<span class="nc" id="L1665">                .satisfies(request -&gt;</span>
+<span class="nc" id="L1666">                        assertThat(request).isEqualTo(&quot;PUT /1/cards/waiting-card/checkItem/item-1?state=complete&quot;));</span>
+<span class="nc" id="L1667">    }</span>
 
     @Test
     void ambiguousPrerequisiteChecklistBlocksCandidateWithVisibleGuidance() {
         // given
-<span class="nc" id="L1563">        configureAmbiguousPrerequisiteBoard();</span>
-<span class="nc" id="L1564">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1565">        var config = config(&quot;ambiguous-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
-<span class="nc" id="L1566">                .withResolvedBoardId(&quot;ambiguous-board&quot;);</span>
+<span class="nc" id="L1672">        configureAmbiguousPrerequisiteBoard();</span>
+<span class="nc" id="L1673">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1674">        var config = config(&quot;ambiguous-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
+<span class="nc" id="L1675">                .withResolvedBoardId(&quot;ambiguous-board&quot;);</span>
 
         // when
-<span class="nc" id="L1569">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
+<span class="nc" id="L1678">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
 
         // then
-<span class="nc" id="L1572">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
-<span class="nc" id="L1573">            assertThat(card.blockedBy())</span>
-<span class="nc" id="L1574">                    .singleElement()</span>
-<span class="nc" id="L1575">                    .satisfies(</span>
-<span class="nc" id="L1576">                            blocker -&gt; assertThat(blocker.identifier()).isEqualTo(&quot;Ambiguous prerequisite checklist&quot;));</span>
-<span class="nc" id="L1577">            assertThat(card.prerequisiteProblems())</span>
-<span class="nc" id="L1578">                    .singleElement()</span>
-<span class="nc" id="L1579">                    .satisfies(problem -&gt; assertThat(problem.code())</span>
-<span class="nc" id="L1580">                            .isEqualTo(TrelloChecklistClassifier.AMBIGUOUS_PREREQUISITE_CODE));</span>
-<span class="nc" id="L1581">        });</span>
-<span class="nc" id="L1582">        assertThat(readRequests).noneMatch(request -&gt; request.startsWith(&quot;GET /1/cards/AMBIG001?&quot;));</span>
-<span class="nc" id="L1583">        assertThat(writeRequests)</span>
-<span class="nc" id="L1584">                .singleElement()</span>
-<span class="nc" id="L1585">                .satisfies(request -&gt; assertThat(request)</span>
-<span class="nc" id="L1586">                        .startsWith(&quot;POST /1/cards/ambiguous-card/actions/comments?&quot;)</span>
-<span class="nc" id="L1587">                        .contains(&quot;Checklist+contains+a+Trello+card+reference&quot;)</span>
-<span class="nc" id="L1588">                        .contains(&quot;Markdown+links&quot;));</span>
-<span class="nc" id="L1589">    }</span>
+<span class="nc" id="L1681">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
+<span class="nc" id="L1682">            assertThat(card.blockedBy())</span>
+<span class="nc" id="L1683">                    .singleElement()</span>
+<span class="nc" id="L1684">                    .satisfies(</span>
+<span class="nc" id="L1685">                            blocker -&gt; assertThat(blocker.identifier()).isEqualTo(&quot;Ambiguous prerequisite checklist&quot;));</span>
+<span class="nc" id="L1686">            assertThat(card.prerequisiteProblems())</span>
+<span class="nc" id="L1687">                    .singleElement()</span>
+<span class="nc" id="L1688">                    .satisfies(problem -&gt; assertThat(problem.code())</span>
+<span class="nc" id="L1689">                            .isEqualTo(TrelloChecklistClassifier.AMBIGUOUS_PREREQUISITE_CODE));</span>
+<span class="nc" id="L1690">        });</span>
+<span class="nc" id="L1691">        assertThat(readRequests).noneMatch(request -&gt; request.startsWith(&quot;GET /1/cards/AMBIG001?&quot;));</span>
+<span class="nc" id="L1692">        assertThat(writeRequests)</span>
+<span class="nc" id="L1693">                .singleElement()</span>
+<span class="nc" id="L1694">                .satisfies(request -&gt; assertThat(request)</span>
+<span class="nc" id="L1695">                        .startsWith(&quot;POST /1/cards/ambiguous-card/actions/comments?&quot;)</span>
+<span class="nc" id="L1696">                        .contains(&quot;Checklist+contains+a+Trello+card+reference&quot;)</span>
+<span class="nc" id="L1697">                        .contains(&quot;Markdown+links&quot;));</span>
+<span class="nc" id="L1698">    }</span>
 
     @Test
     void mixedExactAndProseChecklistBlocksWithoutResolvingOrSyncingExactItem() {
         // given
-<span class="nc" id="L1594">        configureMixedPrerequisiteBoard(List.of(&quot;&quot;&quot;</span>
+<span class="nc" id="L1703">        configureMixedPrerequisiteBoard(List.of(&quot;&quot;&quot;</span>
                 {&quot;id&quot;:&quot;item-exact&quot;,&quot;name&quot;:&quot;%s&quot;,&quot;state&quot;:&quot;incomplete&quot;}
-<span class="nc" id="L1596">                &quot;&quot;&quot;.formatted(cardUrl(&quot;MIXED01&quot;)), &quot;&quot;&quot;</span>
+<span class="nc" id="L1705">                &quot;&quot;&quot;.formatted(cardUrl(&quot;MIXED01&quot;)), &quot;&quot;&quot;</span>
                 {&quot;id&quot;:&quot;item-note&quot;,&quot;name&quot;:&quot;Update docs&quot;,&quot;state&quot;:&quot;incomplete&quot;}
                 &quot;&quot;&quot;));
-<span class="nc" id="L1599">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1600">        var config = config(&quot;mixed-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
-<span class="nc" id="L1601">                .withResolvedBoardId(&quot;mixed-board&quot;);</span>
+<span class="nc" id="L1708">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1709">        var config = config(&quot;mixed-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
+<span class="nc" id="L1710">                .withResolvedBoardId(&quot;mixed-board&quot;);</span>
 
         // when
-<span class="nc" id="L1604">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
+<span class="nc" id="L1713">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
 
         // then
-<span class="nc" id="L1607">        assertMixedChecklistBlocksWithoutSchedulerLookupOrSync(cards, &quot;MIXED01&quot;);</span>
-<span class="nc" id="L1608">    }</span>
+<span class="nc" id="L1716">        assertMixedChecklistBlocksWithoutSchedulerLookupOrSync(cards, &quot;MIXED01&quot;);</span>
+<span class="nc" id="L1717">    }</span>
 
     @Test
     void mixedExactAndMarkdownChecklistBlocksWithoutResolvingOrSyncingExactItem() {
         // given
-<span class="nc" id="L1613">        configureMixedPrerequisiteBoard(List.of(&quot;&quot;&quot;</span>
+<span class="nc" id="L1722">        configureMixedPrerequisiteBoard(List.of(&quot;&quot;&quot;</span>
                 {&quot;id&quot;:&quot;item-exact&quot;,&quot;name&quot;:&quot;%s&quot;,&quot;state&quot;:&quot;incomplete&quot;}
-<span class="nc" id="L1615">                &quot;&quot;&quot;.formatted(cardUrl(&quot;MIXED02&quot;)), &quot;&quot;&quot;</span>
+<span class="nc" id="L1724">                &quot;&quot;&quot;.formatted(cardUrl(&quot;MIXED02&quot;)), &quot;&quot;&quot;</span>
                 {&quot;id&quot;:&quot;item-markdown&quot;,&quot;name&quot;:&quot;related to [the card](%s)&quot;,&quot;state&quot;:&quot;incomplete&quot;}
-<span class="nc" id="L1617">                &quot;&quot;&quot;.formatted(cardUrl(&quot;CTXMARK2&quot;))));</span>
-<span class="nc" id="L1618">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1619">        var config = config(&quot;mixed-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
-<span class="nc" id="L1620">                .withResolvedBoardId(&quot;mixed-board&quot;);</span>
+<span class="nc" id="L1726">                &quot;&quot;&quot;.formatted(cardUrl(&quot;CTXMARK2&quot;))));</span>
+<span class="nc" id="L1727">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1728">        var config = config(&quot;mixed-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
+<span class="nc" id="L1729">                .withResolvedBoardId(&quot;mixed-board&quot;);</span>
 
         // when
-<span class="nc" id="L1623">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
+<span class="nc" id="L1732">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
 
         // then
-<span class="nc" id="L1626">        assertMixedChecklistBlocksWithoutSchedulerLookupOrSync(cards, &quot;MIXED02&quot;);</span>
-<span class="nc" id="L1627">        assertThat(readRequests).noneMatch(request -&gt; request.startsWith(&quot;GET /1/cards/CTXMARK2?&quot;));</span>
-<span class="nc" id="L1628">    }</span>
+<span class="nc" id="L1735">        assertMixedChecklistBlocksWithoutSchedulerLookupOrSync(cards, &quot;MIXED02&quot;);</span>
+<span class="nc" id="L1736">        assertThat(readRequests).noneMatch(request -&gt; request.startsWith(&quot;GET /1/cards/CTXMARK2?&quot;));</span>
+<span class="nc" id="L1737">    }</span>
 
     @Test
     void prerequisiteChecklistSyncFailureKeepsCardVisibleAsWaiting() {
         // given
-<span class="nc" id="L1633">        configureDependencyBoard(&quot;Done&quot;);</span>
-<span class="nc" id="L1634">        trello.remove(&quot;/1/cards/waiting-card/checkItem/item-1&quot;);</span>
-<span class="nc" id="L1635">        trello.on(&quot;/1/cards/waiting-card/checkItem/item-1&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1636">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1637">            respond(exchange, 500, &quot;{}&quot;);</span>
-<span class="nc" id="L1638">        });</span>
-<span class="nc" id="L1639">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1640">        var config = config(&quot;dependency-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
-<span class="nc" id="L1641">                .withResolvedBoardId(&quot;dependency-board&quot;);</span>
+<span class="nc" id="L1742">        configureDependencyBoard(&quot;Done&quot;);</span>
+<span class="nc" id="L1743">        trello.remove(&quot;/1/cards/waiting-card/checkItem/item-1&quot;);</span>
+<span class="nc" id="L1744">        trello.on(&quot;/1/cards/waiting-card/checkItem/item-1&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1745">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1746">            respond(exchange, 500, &quot;{}&quot;);</span>
+<span class="nc" id="L1747">        });</span>
+<span class="nc" id="L1748">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1749">        var config = config(&quot;dependency-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
+<span class="nc" id="L1750">                .withResolvedBoardId(&quot;dependency-board&quot;);</span>
 
         // when
-<span class="nc" id="L1644">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
+<span class="nc" id="L1753">        List&lt;Card&gt; cards = client.fetchCandidateCards(config);</span>
 
         // then
-<span class="nc" id="L1647">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
-<span class="nc" id="L1648">            assertThat(card.blockedBy())</span>
-<span class="nc" id="L1649">                    .singleElement()</span>
-<span class="nc" id="L1650">                    .satisfies(blocker -&gt; assertThat(blocker.state()).isEqualTo(&quot;Done&quot;));</span>
-<span class="nc" id="L1651">            assertThat(card.prerequisiteProblems())</span>
-<span class="nc" id="L1652">                    .singleElement()</span>
-<span class="nc" id="L1653">                    .satisfies(problem -&gt;</span>
-<span class="nc" id="L1654">                            assertThat(problem.code()).isEqualTo(&quot;trello_prerequisite_checklist_sync_failed&quot;));</span>
-<span class="nc" id="L1655">        });</span>
-<span class="nc" id="L1656">        assertThat(writeRequests)</span>
-<span class="nc" id="L1657">                .anySatisfy(request -&gt;</span>
-<span class="nc" id="L1658">                        assertThat(request).isEqualTo(&quot;PUT /1/cards/waiting-card/checkItem/item-1?state=complete&quot;))</span>
-<span class="nc" id="L1659">                .anySatisfy(request -&gt; assertThat(request)</span>
-<span class="nc" id="L1660">                        .startsWith(&quot;POST /1/cards/waiting-card/actions/comments?&quot;)</span>
-<span class="nc" id="L1661">                        .contains(&quot;Could+not+update+a+prerequisite+checklist+item&quot;));</span>
-<span class="nc" id="L1662">    }</span>
+<span class="nc" id="L1756">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
+<span class="nc" id="L1757">            assertThat(card.blockedBy())</span>
+<span class="nc" id="L1758">                    .singleElement()</span>
+<span class="nc" id="L1759">                    .satisfies(blocker -&gt; assertThat(blocker.state()).isEqualTo(&quot;Done&quot;));</span>
+<span class="nc" id="L1760">            assertThat(card.prerequisiteProblems())</span>
+<span class="nc" id="L1761">                    .singleElement()</span>
+<span class="nc" id="L1762">                    .satisfies(problem -&gt;</span>
+<span class="nc" id="L1763">                            assertThat(problem.code()).isEqualTo(&quot;trello_prerequisite_checklist_sync_failed&quot;));</span>
+<span class="nc" id="L1764">        });</span>
+<span class="nc" id="L1765">        assertThat(writeRequests)</span>
+<span class="nc" id="L1766">                .anySatisfy(request -&gt;</span>
+<span class="nc" id="L1767">                        assertThat(request).isEqualTo(&quot;PUT /1/cards/waiting-card/checkItem/item-1?state=complete&quot;))</span>
+<span class="nc" id="L1768">                .anySatisfy(request -&gt; assertThat(request)</span>
+<span class="nc" id="L1769">                        .startsWith(&quot;POST /1/cards/waiting-card/actions/comments?&quot;)</span>
+<span class="nc" id="L1770">                        .contains(&quot;Could+not+update+a+prerequisite+checklist+item&quot;));</span>
+<span class="nc" id="L1771">    }</span>
 
     @Test
     void resolveBoardIdRejectsClosedBoard() {
         // given
-<span class="nc" id="L1667">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1668">        var config = config(&quot;closed-input&quot;, Map.of());</span>
+<span class="nc" id="L1776">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L1777">        var config = config(&quot;closed-input&quot;, Map.of());</span>
 
         // when
-<span class="nc" id="L1671">        Throwable thrown = catchThrowable(() -&gt; client.resolveBoardId(config));</span>
+<span class="nc" id="L1780">        Throwable thrown = catchThrowable(() -&gt; client.resolveBoardId(config));</span>
 
         // then
-<span class="nc" id="L1674">        assertThat(thrown)</span>
-<span class="nc" id="L1675">                .isInstanceOfSatisfying(</span>
+<span class="nc" id="L1783">        assertThat(thrown)</span>
+<span class="nc" id="L1784">                .isInstanceOfSatisfying(</span>
                         TrelloException.class,
-<span class="nc" id="L1677">                        exception -&gt; assertThat(exception.code()).isEqualTo(&quot;trello_board_closed&quot;));</span>
-<span class="nc" id="L1678">    }</span>
+<span class="nc" id="L1786">                        exception -&gt; assertThat(exception.code()).isEqualTo(&quot;trello_board_closed&quot;));</span>
+<span class="nc" id="L1787">    }</span>
 
     @Test
     void activeTerminalAndDispatchOrderingHonorListConfiguration() {
         // given
-<span class="nc" id="L1683">        var config = config(</span>
-<span class="nc" id="L1684">                &quot;board-1&quot;, Map.of(&quot;active_list_ids&quot;, List.of(&quot;ready&quot;, &quot;review&quot;), &quot;terminal_list_ids&quot;, List.of(&quot;done&quot;)));</span>
-<span class="nc" id="L1685">        Card lowPriorityReview = card(&quot;card-3&quot;, &quot;TRELLO-c&quot;, &quot;Review&quot;, &quot;review&quot;, 2, BigDecimal.ONE);</span>
-<span class="nc" id="L1686">        Card highPriorityReview = card(&quot;card-1&quot;, &quot;TRELLO-a&quot;, &quot;Review&quot;, &quot;review&quot;, 1, BigDecimal.TEN);</span>
-<span class="nc" id="L1687">        Card highPriorityReady = card(&quot;card-2&quot;, &quot;TRELLO-b&quot;, &quot;Ready&quot;, &quot;ready&quot;, 1, BigDecimal.ZERO);</span>
-<span class="nc" id="L1688">        Card done = card(&quot;card-4&quot;, &quot;TRELLO-d&quot;, &quot;Done&quot;, &quot;done&quot;, null, BigDecimal.ONE);</span>
-<span class="nc" id="L1689">        var outOfScope = new Card(</span>
+<span class="nc" id="L1792">        var config = config(</span>
+<span class="nc" id="L1793">                &quot;board-1&quot;, Map.of(&quot;active_list_ids&quot;, List.of(&quot;ready&quot;, &quot;review&quot;), &quot;terminal_list_ids&quot;, List.of(&quot;done&quot;)));</span>
+<span class="nc" id="L1794">        Card lowPriorityReview = card(&quot;card-3&quot;, &quot;TRELLO-c&quot;, &quot;Review&quot;, &quot;review&quot;, 2, BigDecimal.ONE);</span>
+<span class="nc" id="L1795">        Card highPriorityReview = card(&quot;card-1&quot;, &quot;TRELLO-a&quot;, &quot;Review&quot;, &quot;review&quot;, 1, BigDecimal.TEN);</span>
+<span class="nc" id="L1796">        Card highPriorityReady = card(&quot;card-2&quot;, &quot;TRELLO-b&quot;, &quot;Ready&quot;, &quot;ready&quot;, 1, BigDecimal.ZERO);</span>
+<span class="nc" id="L1797">        Card done = card(&quot;card-4&quot;, &quot;TRELLO-d&quot;, &quot;Done&quot;, &quot;done&quot;, null, BigDecimal.ONE);</span>
+<span class="nc" id="L1798">        var outOfScope = new Card(</span>
                 &quot;card-5&quot;,
                 &quot;TRELLO-e&quot;,
                 &quot;Out of scope&quot;,
@@ -1696,342 +1805,342 @@ import tools.jackson.databind.json.JsonMapper;
                 &quot;list&quot;,
                 &quot;ready&quot;,
                 &quot;Ready&quot;,
-<span class="nc" id="L1699">                false,</span>
+<span class="nc" id="L1808">                false,</span>
                 &quot;other-board&quot;,
-<span class="nc" id="L1701">                false,</span>
+<span class="nc" id="L1810">                false,</span>
                 false,
                 null,
                 &quot;e&quot;,
                 null,
                 null,
                 null,
-<span class="nc" id="L1708">                List.of(),</span>
-<span class="nc" id="L1709">                List.of(),</span>
-<span class="nc" id="L1710">                List.of(),</span>
-<span class="nc" id="L1711">                List.of(),</span>
-<span class="nc" id="L1712">                List.of(),</span>
-<span class="nc" id="L1713">                List.of(),</span>
-<span class="nc" id="L1714">                List.of(),</span>
-<span class="nc" id="L1715">                List.of(),</span>
-<span class="nc" id="L1716">                List.of(),</span>
-<span class="nc" id="L1717">                Instant.parse(&quot;2026-01-04T00:00:00Z&quot;),</span>
-<span class="nc" id="L1718">                Instant.parse(&quot;2026-01-04T00:00:00Z&quot;),</span>
+<span class="nc" id="L1817">                List.of(),</span>
+<span class="nc" id="L1818">                List.of(),</span>
+<span class="nc" id="L1819">                List.of(),</span>
+<span class="nc" id="L1820">                List.of(),</span>
+<span class="nc" id="L1821">                List.of(),</span>
+<span class="nc" id="L1822">                List.of(),</span>
+<span class="nc" id="L1823">                List.of(),</span>
+<span class="nc" id="L1824">                List.of(),</span>
+<span class="nc" id="L1825">                List.of(),</span>
+<span class="nc" id="L1826">                Instant.parse(&quot;2026-01-04T00:00:00Z&quot;),</span>
+<span class="nc" id="L1827">                Instant.parse(&quot;2026-01-04T00:00:00Z&quot;),</span>
                 null,
                 null,
                 BigDecimal.ONE);
 
         // when
-<span class="nc" id="L1724">        List&lt;Card&gt; sorted = List.of(lowPriorityReview, highPriorityReady, highPriorityReview).stream()</span>
-<span class="nc" id="L1725">                .sorted(TrelloClient.dispatchComparator(config))</span>
-<span class="nc" id="L1726">                .toList();</span>
+<span class="nc" id="L1833">        List&lt;Card&gt; sorted = List.of(lowPriorityReview, highPriorityReady, highPriorityReview).stream()</span>
+<span class="nc" id="L1834">                .sorted(TrelloClient.dispatchComparator(config))</span>
+<span class="nc" id="L1835">                .toList();</span>
 
         // then
-<span class="nc" id="L1729">        assertThat(TrelloClient.isActive(highPriorityReady, config))</span>
-<span class="nc" id="L1730">                .as(&quot;the high-priority ready card is active&quot;)</span>
-<span class="nc" id="L1731">                .isTrue();</span>
-<span class="nc" id="L1732">        assertThat(TrelloClient.isTerminal(done, config))</span>
-<span class="nc" id="L1733">                .as(&quot;the done card is terminal&quot;)</span>
-<span class="nc" id="L1734">                .isTrue();</span>
-<span class="nc" id="L1735">        assertThat(TrelloClient.isActive(done, config))</span>
-<span class="nc" id="L1736">                .as(&quot;the done card is not active&quot;)</span>
-<span class="nc" id="L1737">                .isFalse();</span>
-<span class="nc" id="L1738">        assertThat(TrelloClient.isActive(outOfScope, config))</span>
-<span class="nc" id="L1739">                .as(&quot;the out-of-scope card is not active&quot;)</span>
-<span class="nc" id="L1740">                .isFalse();</span>
-<span class="nc" id="L1741">        assertThat(sorted).extracting(Card::identifier).containsExactly(&quot;TRELLO-a&quot;, &quot;TRELLO-c&quot;, &quot;TRELLO-b&quot;);</span>
-<span class="nc" id="L1742">    }</span>
+<span class="nc" id="L1838">        assertThat(TrelloClient.isActive(highPriorityReady, config))</span>
+<span class="nc" id="L1839">                .as(&quot;the high-priority ready card is active&quot;)</span>
+<span class="nc" id="L1840">                .isTrue();</span>
+<span class="nc" id="L1841">        assertThat(TrelloClient.isTerminal(done, config))</span>
+<span class="nc" id="L1842">                .as(&quot;the done card is terminal&quot;)</span>
+<span class="nc" id="L1843">                .isTrue();</span>
+<span class="nc" id="L1844">        assertThat(TrelloClient.isActive(done, config))</span>
+<span class="nc" id="L1845">                .as(&quot;the done card is not active&quot;)</span>
+<span class="nc" id="L1846">                .isFalse();</span>
+<span class="nc" id="L1847">        assertThat(TrelloClient.isActive(outOfScope, config))</span>
+<span class="nc" id="L1848">                .as(&quot;the out-of-scope card is not active&quot;)</span>
+<span class="nc" id="L1849">                .isFalse();</span>
+<span class="nc" id="L1850">        assertThat(sorted).extracting(Card::identifier).containsExactly(&quot;TRELLO-a&quot;, &quot;TRELLO-c&quot;, &quot;TRELLO-b&quot;);</span>
+<span class="nc" id="L1851">    }</span>
 
     @Test
     void dispatchOrderingPrioritizesLaterConfiguredActiveStatesBeforePriority() {
         // given
-<span class="nc" id="L1747">        var config = config(&quot;board-1&quot;, Map.of(&quot;active_states&quot;, List.of(&quot;Ready for Codex&quot;, &quot;In Progress&quot;, &quot;Merging&quot;)));</span>
-<span class="nc" id="L1748">        Card highPriorityReady = card(&quot;card-1&quot;, &quot;TRELLO-a&quot;, &quot;Ready for Codex&quot;, null, 1, BigDecimal.ZERO);</span>
-<span class="nc" id="L1749">        Card lowPriorityMerging = card(&quot;card-2&quot;, &quot;TRELLO-b&quot;, &quot;Merging&quot;, null, 3, BigDecimal.TEN);</span>
-<span class="nc" id="L1750">        Card inProgress = card(&quot;card-3&quot;, &quot;TRELLO-c&quot;, &quot;In Progress&quot;, null, 2, BigDecimal.ONE);</span>
-<span class="nc" id="L1751">        Card sameLaneHigherPriority = card(&quot;card-4&quot;, &quot;TRELLO-d&quot;, &quot;Merging&quot;, null, 1, BigDecimal.TEN);</span>
+<span class="nc" id="L1856">        var config = config(&quot;board-1&quot;, Map.of(&quot;active_states&quot;, List.of(&quot;Ready for Codex&quot;, &quot;In Progress&quot;, &quot;Merging&quot;)));</span>
+<span class="nc" id="L1857">        Card highPriorityReady = card(&quot;card-1&quot;, &quot;TRELLO-a&quot;, &quot;Ready for Codex&quot;, null, 1, BigDecimal.ZERO);</span>
+<span class="nc" id="L1858">        Card lowPriorityMerging = card(&quot;card-2&quot;, &quot;TRELLO-b&quot;, &quot;Merging&quot;, null, 3, BigDecimal.TEN);</span>
+<span class="nc" id="L1859">        Card inProgress = card(&quot;card-3&quot;, &quot;TRELLO-c&quot;, &quot;In Progress&quot;, null, 2, BigDecimal.ONE);</span>
+<span class="nc" id="L1860">        Card sameLaneHigherPriority = card(&quot;card-4&quot;, &quot;TRELLO-d&quot;, &quot;Merging&quot;, null, 1, BigDecimal.TEN);</span>
 
         // when
-<span class="nc" id="L1754">        List&lt;Card&gt; sorted = List.of(highPriorityReady, lowPriorityMerging, inProgress, sameLaneHigherPriority).stream()</span>
-<span class="nc" id="L1755">                .sorted(TrelloClient.dispatchComparator(config))</span>
-<span class="nc" id="L1756">                .toList();</span>
+<span class="nc" id="L1863">        List&lt;Card&gt; sorted = List.of(highPriorityReady, lowPriorityMerging, inProgress, sameLaneHigherPriority).stream()</span>
+<span class="nc" id="L1864">                .sorted(TrelloClient.dispatchComparator(config))</span>
+<span class="nc" id="L1865">                .toList();</span>
 
         // then
-<span class="nc" id="L1759">        assertThat(sorted).extracting(Card::identifier).containsExactly(&quot;TRELLO-d&quot;, &quot;TRELLO-b&quot;, &quot;TRELLO-c&quot;, &quot;TRELLO-a&quot;);</span>
-<span class="nc" id="L1760">    }</span>
+<span class="nc" id="L1868">        assertThat(sorted).extracting(Card::identifier).containsExactly(&quot;TRELLO-d&quot;, &quot;TRELLO-b&quot;, &quot;TRELLO-c&quot;, &quot;TRELLO-a&quot;);</span>
+<span class="nc" id="L1869">    }</span>
 
     @MethodSource(&quot;specialTerminalCards&quot;)
     @ParameterizedTest(name = &quot;{0} remains terminal even with terminal list IDs configured&quot;)
     void terminalListIdsDoNotOverrideSpecialTerminalStates(String displayName, Card card) {
         // given
-<span class="nc" id="L1766">        var config = config(&quot;board-1&quot;, Map.of(&quot;terminal_list_ids&quot;, List.of(&quot;done&quot;)));</span>
+<span class="nc" id="L1875">        var config = config(&quot;board-1&quot;, Map.of(&quot;terminal_list_ids&quot;, List.of(&quot;done&quot;)));</span>
 
         // when
-<span class="nc" id="L1769">        boolean terminal = TrelloClient.isTerminal(card, config);</span>
+<span class="nc" id="L1878">        boolean terminal = TrelloClient.isTerminal(card, config);</span>
 
         // then
-<span class="nc" id="L1772">        assertThat(terminal).as(displayName).isTrue();</span>
-<span class="nc" id="L1773">    }</span>
+<span class="nc" id="L1881">        assertThat(terminal).as(displayName).isTrue();</span>
+<span class="nc" id="L1882">    }</span>
 
     private EffectiveConfig config(String boardId, Map&lt;String, Object&gt; trackerOverrides) {
-<span class="nc" id="L1776">        Map&lt;String, Object&gt; tracker = new HashMap&lt;&gt;(Map.of(</span>
-<span class="nc" id="L1777">                &quot;active_states&quot;, List.of(&quot;Todo&quot;, &quot;Review&quot;, &quot;Ready&quot;),</span>
-<span class="nc" id="L1778">                &quot;terminal_states&quot;, List.of(&quot;Done&quot;, &quot;Archived&quot;, &quot;ArchivedList&quot;, &quot;ArchivedBoard&quot;, &quot;Deleted&quot;),</span>
-<span class="nc" id="L1779">                &quot;priority_labels&quot;, Map.of(&quot;P1&quot;, 1, &quot;P2&quot;, 2)));</span>
-<span class="nc" id="L1780">        tracker.putAll(trackerOverrides);</span>
-<span class="nc" id="L1781">        return TrelloTestConfigs.trackerConfig(tempDir.resolve(&quot;WORKFLOW.md&quot;), trello.endpoint(), boardId, tracker)</span>
-<span class="nc bnc" id="L1782" title="All 2 branches missed.">                .withResolvedBoardId(boardId.equals(&quot;input&quot;) ? &quot;board-1&quot; : boardId);</span>
+<span class="nc" id="L1885">        Map&lt;String, Object&gt; tracker = new HashMap&lt;&gt;(Map.of(</span>
+<span class="nc" id="L1886">                &quot;active_states&quot;, List.of(&quot;Todo&quot;, &quot;Review&quot;, &quot;Ready&quot;),</span>
+<span class="nc" id="L1887">                &quot;terminal_states&quot;, List.of(&quot;Done&quot;, &quot;Archived&quot;, &quot;ArchivedList&quot;, &quot;ArchivedBoard&quot;, &quot;Deleted&quot;),</span>
+<span class="nc" id="L1888">                &quot;priority_labels&quot;, Map.of(&quot;P1&quot;, 1, &quot;P2&quot;, 2)));</span>
+<span class="nc" id="L1889">        tracker.putAll(trackerOverrides);</span>
+<span class="nc" id="L1890">        return TrelloTestConfigs.trackerConfig(tempDir.resolve(&quot;WORKFLOW.md&quot;), trello.endpoint(), boardId, tracker)</span>
+<span class="nc bnc" id="L1891" title="All 2 branches missed.">                .withResolvedBoardId(boardId.equals(&quot;input&quot;) ? &quot;board-1&quot; : boardId);</span>
     }
 
     private void replaceRoute(String path, int status, String body) {
-<span class="nc" id="L1786">        trello.remove(path);</span>
-<span class="nc" id="L1787">        trello.on(path, exchange -&gt; respond(exchange, status, body));</span>
-<span class="nc" id="L1788">    }</span>
+<span class="nc" id="L1895">        trello.remove(path);</span>
+<span class="nc" id="L1896">        trello.on(path, exchange -&gt; respond(exchange, status, body));</span>
+<span class="nc" id="L1897">    }</span>
 
     private void configureMultiQueueBoard() {
-<span class="nc" id="L1791">        trello.remove(&quot;/1/boards/board-1/lists&quot;);</span>
-<span class="nc" id="L1792">        trello.on(</span>
+<span class="nc" id="L1900">        trello.remove(&quot;/1/boards/board-1/lists&quot;);</span>
+<span class="nc" id="L1901">        trello.on(</span>
                 &quot;/1/boards/board-1/lists&quot;,
-<span class="nc" id="L1794">                exchange -&gt; respond(</span>
+<span class="nc" id="L1903">                exchange -&gt; respond(</span>
                         exchange,
-<span class="nc" id="L1796">                        listsJson(</span>
-<span class="nc" id="L1797">                                trelloList(&quot;list-normal&quot;, &quot;Normal Queue&quot;, 1),</span>
-<span class="nc" id="L1798">                                trelloList(&quot;list-priority&quot;, &quot;Priority Queue&quot;, 2),</span>
-<span class="nc" id="L1799">                                trelloList(&quot;list-progress&quot;, &quot;In Progress&quot;, 3))));</span>
-<span class="nc" id="L1800">    }</span>
+<span class="nc" id="L1905">                        listsJson(</span>
+<span class="nc" id="L1906">                                trelloList(&quot;list-normal&quot;, &quot;Normal Queue&quot;, 1),</span>
+<span class="nc" id="L1907">                                trelloList(&quot;list-priority&quot;, &quot;Priority Queue&quot;, 2),</span>
+<span class="nc" id="L1908">                                trelloList(&quot;list-progress&quot;, &quot;In Progress&quot;, 3))));</span>
+<span class="nc" id="L1909">    }</span>
 
     private void configureMultiQueueBoardWithoutNormalQueue() {
-<span class="nc" id="L1803">        trello.remove(&quot;/1/boards/board-1/lists&quot;);</span>
-<span class="nc" id="L1804">        trello.on(</span>
+<span class="nc" id="L1912">        trello.remove(&quot;/1/boards/board-1/lists&quot;);</span>
+<span class="nc" id="L1913">        trello.on(</span>
                 &quot;/1/boards/board-1/lists&quot;,
-<span class="nc" id="L1806">                exchange -&gt; respond(</span>
+<span class="nc" id="L1915">                exchange -&gt; respond(</span>
                         exchange,
-<span class="nc" id="L1808">                        listsJson(</span>
-<span class="nc" id="L1809">                                trelloList(&quot;list-priority&quot;, &quot;Priority Queue&quot;, 2),</span>
-<span class="nc" id="L1810">                                trelloList(&quot;list-progress&quot;, &quot;In Progress&quot;, 3))));</span>
-<span class="nc" id="L1811">    }</span>
+<span class="nc" id="L1917">                        listsJson(</span>
+<span class="nc" id="L1918">                                trelloList(&quot;list-priority&quot;, &quot;Priority Queue&quot;, 2),</span>
+<span class="nc" id="L1919">                                trelloList(&quot;list-progress&quot;, &quot;In Progress&quot;, 3))));</span>
+<span class="nc" id="L1920">    }</span>
 
     private void configureDependencyBoard(String prerequisiteState) {
-<span class="nc" id="L1814">        configureDependencyBoard(prerequisiteState, &quot;incomplete&quot;);</span>
-<span class="nc" id="L1815">    }</span>
+<span class="nc" id="L1923">        configureDependencyBoard(prerequisiteState, &quot;incomplete&quot;);</span>
+<span class="nc" id="L1924">    }</span>
 
     private void configureDependencyBoard(String prerequisiteState, String checkItemState) {
-<span class="nc bnc" id="L1818" title="All 2 branches missed.">        String prerequisiteList = &quot;Done&quot;.equals(prerequisiteState) ? &quot;dep-done&quot; : &quot;dep-todo&quot;;</span>
-<span class="nc" id="L1819">        trello.on(</span>
+<span class="nc bnc" id="L1927" title="All 2 branches missed.">        String prerequisiteList = &quot;Done&quot;.equals(prerequisiteState) ? &quot;dep-done&quot; : &quot;dep-todo&quot;;</span>
+<span class="nc" id="L1928">        trello.on(</span>
                 &quot;/1/boards/dependency-input&quot;,
-<span class="nc" id="L1821">                exchange -&gt; respond(exchange, boardJson(&quot;dependency-board&quot;, &quot;Dependency board&quot;, false)));</span>
-<span class="nc" id="L1822">        trello.on(</span>
+<span class="nc" id="L1930">                exchange -&gt; respond(exchange, boardJson(&quot;dependency-board&quot;, &quot;Dependency board&quot;, false)));</span>
+<span class="nc" id="L1931">        trello.on(</span>
                 &quot;/1/boards/dependency-board/lists&quot;,
-<span class="nc" id="L1824">                exchange -&gt; respond(</span>
-<span class="nc" id="L1825">                        exchange, listsJson(trelloList(&quot;dep-todo&quot;, &quot;Todo&quot;, 1), trelloList(&quot;dep-done&quot;, &quot;Done&quot;, 2))));</span>
-<span class="nc" id="L1826">        trello.on(&quot;/1/boards/dependency-board/cards/open&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1827">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1828">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1933">                exchange -&gt; respond(</span>
+<span class="nc" id="L1934">                        exchange, listsJson(trelloList(&quot;dep-todo&quot;, &quot;Todo&quot;, 1), trelloList(&quot;dep-done&quot;, &quot;Done&quot;, 2))));</span>
+<span class="nc" id="L1935">        trello.on(&quot;/1/boards/dependency-board/cards/open&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1936">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1937">            respond(exchange, &quot;&quot;&quot;</span>
                     [
                       {&quot;id&quot;:&quot;waiting-card&quot;,&quot;name&quot;:&quot;Waiting&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;dep-todo&quot;,&quot;idBoard&quot;:&quot;dependency-board&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;WAITING1&quot;,&quot;shortUrl&quot;:&quot;%s&quot;,&quot;url&quot;:&quot;%s&quot;,&quot;labels&quot;:[],&quot;badges&quot;:{&quot;checkItems&quot;:1},&quot;pos&quot;:1}
                     ]
-<span class="nc" id="L1832">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;WAITING1&quot;), cardUrl(&quot;WAITING1&quot;)));</span>
-<span class="nc" id="L1833">        });</span>
-<span class="nc" id="L1834">        trello.on(&quot;/1/cards/waiting-card/checklists&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1835">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1836">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1941">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;WAITING1&quot;), cardUrl(&quot;WAITING1&quot;)));</span>
+<span class="nc" id="L1942">        });</span>
+<span class="nc" id="L1943">        trello.on(&quot;/1/cards/waiting-card/checklists&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1944">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1945">            respond(exchange, &quot;&quot;&quot;</span>
                     [
                       {&quot;id&quot;:&quot;checklist-1&quot;,&quot;name&quot;:&quot;Must finish first&quot;,&quot;checkItems&quot;:[{&quot;id&quot;:&quot;item-1&quot;,&quot;name&quot;:&quot;%s&quot;,&quot;state&quot;:&quot;%s&quot;}]}
                     ]
-<span class="nc" id="L1840">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;PREREQ01&quot;), checkItemState));</span>
-<span class="nc" id="L1841">        });</span>
-<span class="nc" id="L1842">        trello.on(&quot;/1/cards/PREREQ01&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1843">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1844">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1949">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;PREREQ01&quot;), checkItemState));</span>
+<span class="nc" id="L1950">        });</span>
+<span class="nc" id="L1951">        trello.on(&quot;/1/cards/PREREQ01&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1952">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1953">            respond(exchange, &quot;&quot;&quot;</span>
                     {&quot;id&quot;:&quot;prereq-card&quot;,&quot;name&quot;:&quot;Prerequisite&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;%s&quot;,&quot;idBoard&quot;:&quot;dependency-board&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;PREREQ01&quot;,&quot;shortUrl&quot;:&quot;%s&quot;,&quot;url&quot;:&quot;%s&quot;,&quot;labels&quot;:[],&quot;actions&quot;:[],&quot;badges&quot;:{&quot;checkItems&quot;:0},&quot;pos&quot;:2}
-<span class="nc" id="L1846">                    &quot;&quot;&quot;.formatted(prerequisiteList, cardUrl(&quot;PREREQ01&quot;), cardUrl(&quot;PREREQ01&quot;)));</span>
-<span class="nc" id="L1847">        });</span>
-<span class="nc" id="L1848">        trello.on(&quot;/1/cards/waiting-card&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1849">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1850">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1955">                    &quot;&quot;&quot;.formatted(prerequisiteList, cardUrl(&quot;PREREQ01&quot;), cardUrl(&quot;PREREQ01&quot;)));</span>
+<span class="nc" id="L1956">        });</span>
+<span class="nc" id="L1957">        trello.on(&quot;/1/cards/waiting-card&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1958">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1959">            respond(exchange, &quot;&quot;&quot;</span>
                     {&quot;id&quot;:&quot;waiting-card&quot;,&quot;name&quot;:&quot;Waiting&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;dep-todo&quot;,&quot;idBoard&quot;:&quot;dependency-board&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;WAITING1&quot;,&quot;shortUrl&quot;:&quot;%s&quot;,&quot;url&quot;:&quot;%s&quot;,&quot;labels&quot;:[],&quot;actions&quot;:[],&quot;badges&quot;:{&quot;checkItems&quot;:1},&quot;pos&quot;:1}
-<span class="nc" id="L1852">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;WAITING1&quot;), cardUrl(&quot;WAITING1&quot;)));</span>
-<span class="nc" id="L1853">        });</span>
-<span class="nc" id="L1854">        trello.on(&quot;/1/cards/waiting-card/actions/comments&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1855">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1856">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment\&quot;}&quot;);</span>
-<span class="nc" id="L1857">        });</span>
-<span class="nc" id="L1858">        trello.on(&quot;/1/cards/waiting-card/checkItem/item-1&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1859">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1860">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;item-1\&quot;}&quot;);</span>
-<span class="nc" id="L1861">        });</span>
-<span class="nc" id="L1862">    }</span>
+<span class="nc" id="L1961">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;WAITING1&quot;), cardUrl(&quot;WAITING1&quot;)));</span>
+<span class="nc" id="L1962">        });</span>
+<span class="nc" id="L1963">        trello.on(&quot;/1/cards/waiting-card/actions/comments&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1964">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1965">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment\&quot;}&quot;);</span>
+<span class="nc" id="L1966">        });</span>
+<span class="nc" id="L1967">        trello.on(&quot;/1/cards/waiting-card/checkItem/item-1&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1968">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1969">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;item-1\&quot;}&quot;);</span>
+<span class="nc" id="L1970">        });</span>
+<span class="nc" id="L1971">    }</span>
 
     private void configureAmbiguousPrerequisiteBoard() {
-<span class="nc" id="L1865">        trello.on(</span>
+<span class="nc" id="L1974">        trello.on(</span>
                 &quot;/1/boards/ambiguous-input&quot;,
-<span class="nc" id="L1867">                exchange -&gt; respond(exchange, boardJson(&quot;ambiguous-board&quot;, &quot;Ambiguous board&quot;, false)));</span>
-<span class="nc" id="L1868">        trello.on(</span>
+<span class="nc" id="L1976">                exchange -&gt; respond(exchange, boardJson(&quot;ambiguous-board&quot;, &quot;Ambiguous board&quot;, false)));</span>
+<span class="nc" id="L1977">        trello.on(</span>
                 &quot;/1/boards/ambiguous-board/lists&quot;,
-<span class="nc" id="L1870">                exchange -&gt; respond(</span>
+<span class="nc" id="L1979">                exchange -&gt; respond(</span>
                         exchange,
-<span class="nc" id="L1872">                        listsJson(trelloList(&quot;ambiguous-todo&quot;, &quot;Todo&quot;, 1), trelloList(&quot;ambiguous-done&quot;, &quot;Done&quot;, 2))));</span>
-<span class="nc" id="L1873">        trello.on(&quot;/1/boards/ambiguous-board/cards/open&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1874">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1875">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1981">                        listsJson(trelloList(&quot;ambiguous-todo&quot;, &quot;Todo&quot;, 1), trelloList(&quot;ambiguous-done&quot;, &quot;Done&quot;, 2))));</span>
+<span class="nc" id="L1982">        trello.on(&quot;/1/boards/ambiguous-board/cards/open&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1983">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1984">            respond(exchange, &quot;&quot;&quot;</span>
                     [
                       {&quot;id&quot;:&quot;ambiguous-card&quot;,&quot;name&quot;:&quot;Ambiguous&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;ambiguous-todo&quot;,&quot;idBoard&quot;:&quot;ambiguous-board&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;AMBIGWAIT&quot;,&quot;shortUrl&quot;:&quot;%s&quot;,&quot;url&quot;:&quot;%s&quot;,&quot;labels&quot;:[],&quot;badges&quot;:{&quot;checkItems&quot;:1},&quot;pos&quot;:1}
                     ]
-<span class="nc" id="L1879">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;AMBIGWAIT&quot;), cardUrl(&quot;AMBIGWAIT&quot;)));</span>
-<span class="nc" id="L1880">        });</span>
-<span class="nc" id="L1881">        trello.on(&quot;/1/cards/ambiguous-card/checklists&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1882">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1883">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1988">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;AMBIGWAIT&quot;), cardUrl(&quot;AMBIGWAIT&quot;)));</span>
+<span class="nc" id="L1989">        });</span>
+<span class="nc" id="L1990">        trello.on(&quot;/1/cards/ambiguous-card/checklists&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1991">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L1992">            respond(exchange, &quot;&quot;&quot;</span>
                     [
                       {&quot;id&quot;:&quot;ambiguous-checklist&quot;,&quot;name&quot;:&quot;Must finish first&quot;,&quot;checkItems&quot;:[{&quot;id&quot;:&quot;ambiguous-item&quot;,&quot;name&quot;:&quot;Wait for %s&quot;,&quot;state&quot;:&quot;incomplete&quot;}]}
                     ]
-<span class="nc" id="L1887">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;AMBIG001&quot;)));</span>
-<span class="nc" id="L1888">        });</span>
-<span class="nc" id="L1889">        trello.on(&quot;/1/cards/ambiguous-card&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1890">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1891">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L1996">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;AMBIG001&quot;)));</span>
+<span class="nc" id="L1997">        });</span>
+<span class="nc" id="L1998">        trello.on(&quot;/1/cards/ambiguous-card&quot;, exchange -&gt; {</span>
+<span class="nc" id="L1999">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L2000">            respond(exchange, &quot;&quot;&quot;</span>
                     {&quot;id&quot;:&quot;ambiguous-card&quot;,&quot;name&quot;:&quot;Ambiguous&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;ambiguous-todo&quot;,&quot;idBoard&quot;:&quot;ambiguous-board&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;AMBIGWAIT&quot;,&quot;shortUrl&quot;:&quot;%s&quot;,&quot;url&quot;:&quot;%s&quot;,&quot;labels&quot;:[],&quot;actions&quot;:[],&quot;badges&quot;:{&quot;checkItems&quot;:1},&quot;pos&quot;:1}
-<span class="nc" id="L1893">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;AMBIGWAIT&quot;), cardUrl(&quot;AMBIGWAIT&quot;)));</span>
-<span class="nc" id="L1894">        });</span>
-<span class="nc" id="L1895">        trello.on(&quot;/1/cards/ambiguous-card/actions/comments&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1896">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1897">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment\&quot;}&quot;);</span>
-<span class="nc" id="L1898">        });</span>
-<span class="nc" id="L1899">    }</span>
+<span class="nc" id="L2002">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;AMBIGWAIT&quot;), cardUrl(&quot;AMBIGWAIT&quot;)));</span>
+<span class="nc" id="L2003">        });</span>
+<span class="nc" id="L2004">        trello.on(&quot;/1/cards/ambiguous-card/actions/comments&quot;, exchange -&gt; {</span>
+<span class="nc" id="L2005">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L2006">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment\&quot;}&quot;);</span>
+<span class="nc" id="L2007">        });</span>
+<span class="nc" id="L2008">    }</span>
 
     private void configureMixedPrerequisiteBoard(List&lt;String&gt; checkItems) {
-<span class="nc" id="L1902">        trello.on(</span>
-<span class="nc" id="L1903">                &quot;/1/boards/mixed-input&quot;, exchange -&gt; respond(exchange, boardJson(&quot;mixed-board&quot;, &quot;Mixed board&quot;, false)));</span>
-<span class="nc" id="L1904">        trello.on(</span>
+<span class="nc" id="L2011">        trello.on(</span>
+<span class="nc" id="L2012">                &quot;/1/boards/mixed-input&quot;, exchange -&gt; respond(exchange, boardJson(&quot;mixed-board&quot;, &quot;Mixed board&quot;, false)));</span>
+<span class="nc" id="L2013">        trello.on(</span>
                 &quot;/1/boards/mixed-board/lists&quot;,
-<span class="nc" id="L1906">                exchange -&gt; respond(</span>
-<span class="nc" id="L1907">                        exchange, listsJson(trelloList(&quot;mixed-todo&quot;, &quot;Todo&quot;, 1), trelloList(&quot;mixed-done&quot;, &quot;Done&quot;, 2))));</span>
-<span class="nc" id="L1908">        trello.on(&quot;/1/boards/mixed-board/cards/open&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1909">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1910">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L2015">                exchange -&gt; respond(</span>
+<span class="nc" id="L2016">                        exchange, listsJson(trelloList(&quot;mixed-todo&quot;, &quot;Todo&quot;, 1), trelloList(&quot;mixed-done&quot;, &quot;Done&quot;, 2))));</span>
+<span class="nc" id="L2017">        trello.on(&quot;/1/boards/mixed-board/cards/open&quot;, exchange -&gt; {</span>
+<span class="nc" id="L2018">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L2019">            respond(exchange, &quot;&quot;&quot;</span>
                     [
                       {&quot;id&quot;:&quot;mixed-card&quot;,&quot;name&quot;:&quot;Mixed&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;mixed-todo&quot;,&quot;idBoard&quot;:&quot;mixed-board&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;MIXWAIT&quot;,&quot;shortUrl&quot;:&quot;%s&quot;,&quot;url&quot;:&quot;%s&quot;,&quot;labels&quot;:[],&quot;badges&quot;:{&quot;checkItems&quot;:2},&quot;pos&quot;:1}
                     ]
-<span class="nc" id="L1914">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;MIXWAIT&quot;), cardUrl(&quot;MIXWAIT&quot;)));</span>
-<span class="nc" id="L1915">        });</span>
-<span class="nc" id="L1916">        trello.on(&quot;/1/cards/mixed-card/checklists&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1917">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1918">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L2023">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;MIXWAIT&quot;), cardUrl(&quot;MIXWAIT&quot;)));</span>
+<span class="nc" id="L2024">        });</span>
+<span class="nc" id="L2025">        trello.on(&quot;/1/cards/mixed-card/checklists&quot;, exchange -&gt; {</span>
+<span class="nc" id="L2026">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L2027">            respond(exchange, &quot;&quot;&quot;</span>
                     [
                       {&quot;id&quot;:&quot;mixed-checklist&quot;,&quot;name&quot;:&quot;Must finish first&quot;,&quot;checkItems&quot;:[%s]}
                     ]
-<span class="nc" id="L1922">                    &quot;&quot;&quot;.formatted(String.join(&quot;,&quot;, checkItems)));</span>
-<span class="nc" id="L1923">        });</span>
-<span class="nc" id="L1924">        trello.on(&quot;/1/cards/MIXED01&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1925">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1926">            respond(exchange, 500, &quot;{}&quot;);</span>
-<span class="nc" id="L1927">        });</span>
-<span class="nc" id="L1928">        trello.on(&quot;/1/cards/MIXED02&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1929">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1930">            respond(exchange, 500, &quot;{}&quot;);</span>
-<span class="nc" id="L1931">        });</span>
-<span class="nc" id="L1932">        trello.on(&quot;/1/cards/CTXMARK2&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1933">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1934">            respond(exchange, 500, &quot;{}&quot;);</span>
-<span class="nc" id="L1935">        });</span>
-<span class="nc" id="L1936">        trello.on(&quot;/1/cards/mixed-card&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1937">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1938">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L2031">                    &quot;&quot;&quot;.formatted(String.join(&quot;,&quot;, checkItems)));</span>
+<span class="nc" id="L2032">        });</span>
+<span class="nc" id="L2033">        trello.on(&quot;/1/cards/MIXED01&quot;, exchange -&gt; {</span>
+<span class="nc" id="L2034">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L2035">            respond(exchange, 500, &quot;{}&quot;);</span>
+<span class="nc" id="L2036">        });</span>
+<span class="nc" id="L2037">        trello.on(&quot;/1/cards/MIXED02&quot;, exchange -&gt; {</span>
+<span class="nc" id="L2038">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L2039">            respond(exchange, 500, &quot;{}&quot;);</span>
+<span class="nc" id="L2040">        });</span>
+<span class="nc" id="L2041">        trello.on(&quot;/1/cards/CTXMARK2&quot;, exchange -&gt; {</span>
+<span class="nc" id="L2042">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L2043">            respond(exchange, 500, &quot;{}&quot;);</span>
+<span class="nc" id="L2044">        });</span>
+<span class="nc" id="L2045">        trello.on(&quot;/1/cards/mixed-card&quot;, exchange -&gt; {</span>
+<span class="nc" id="L2046">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L2047">            respond(exchange, &quot;&quot;&quot;</span>
                     {&quot;id&quot;:&quot;mixed-card&quot;,&quot;name&quot;:&quot;Mixed&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;mixed-todo&quot;,&quot;idBoard&quot;:&quot;mixed-board&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;MIXWAIT&quot;,&quot;shortUrl&quot;:&quot;%s&quot;,&quot;url&quot;:&quot;%s&quot;,&quot;labels&quot;:[],&quot;actions&quot;:[],&quot;badges&quot;:{&quot;checkItems&quot;:2},&quot;pos&quot;:1}
-<span class="nc" id="L1940">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;MIXWAIT&quot;), cardUrl(&quot;MIXWAIT&quot;)));</span>
-<span class="nc" id="L1941">        });</span>
-<span class="nc" id="L1942">        trello.on(&quot;/1/cards/mixed-card/actions/comments&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1943">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1944">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment\&quot;}&quot;);</span>
-<span class="nc" id="L1945">        });</span>
-<span class="nc" id="L1946">        trello.on(&quot;/1/cards/mixed-card/checkItem/item-exact&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1947">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1948">            respond(exchange, 500, &quot;{}&quot;);</span>
-<span class="nc" id="L1949">        });</span>
-<span class="nc" id="L1950">    }</span>
+<span class="nc" id="L2049">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;MIXWAIT&quot;), cardUrl(&quot;MIXWAIT&quot;)));</span>
+<span class="nc" id="L2050">        });</span>
+<span class="nc" id="L2051">        trello.on(&quot;/1/cards/mixed-card/actions/comments&quot;, exchange -&gt; {</span>
+<span class="nc" id="L2052">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L2053">            respond(exchange, &quot;{\&quot;id\&quot;:\&quot;waiting-comment\&quot;}&quot;);</span>
+<span class="nc" id="L2054">        });</span>
+<span class="nc" id="L2055">        trello.on(&quot;/1/cards/mixed-card/checkItem/item-exact&quot;, exchange -&gt; {</span>
+<span class="nc" id="L2056">            writeRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L2057">            respond(exchange, 500, &quot;{}&quot;);</span>
+<span class="nc" id="L2058">        });</span>
+<span class="nc" id="L2059">    }</span>
 
     private static void assertDonePrerequisiteWithoutProblems(List&lt;Card&gt; cards) {
-<span class="nc" id="L1953">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
-<span class="nc" id="L1954">            assertThat(card.blockedBy())</span>
-<span class="nc" id="L1955">                    .singleElement()</span>
-<span class="nc" id="L1956">                    .satisfies(blocker -&gt; assertThat(blocker.state()).isEqualTo(&quot;Done&quot;));</span>
-<span class="nc" id="L1957">            assertThat(card.prerequisiteProblems()).isEmpty();</span>
-<span class="nc" id="L1958">        });</span>
-<span class="nc" id="L1959">    }</span>
+<span class="nc" id="L2062">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
+<span class="nc" id="L2063">            assertThat(card.blockedBy())</span>
+<span class="nc" id="L2064">                    .singleElement()</span>
+<span class="nc" id="L2065">                    .satisfies(blocker -&gt; assertThat(blocker.state()).isEqualTo(&quot;Done&quot;));</span>
+<span class="nc" id="L2066">            assertThat(card.prerequisiteProblems()).isEmpty();</span>
+<span class="nc" id="L2067">        });</span>
+<span class="nc" id="L2068">    }</span>
 
     private static HttpResponse&lt;String&gt; responseWithRetryAfter(String value) {
-<span class="nc" id="L1962">        HttpResponse&lt;String&gt; response = mock();</span>
-<span class="nc" id="L1963">        when(response.headers())</span>
-<span class="nc" id="L1964">                .thenReturn(HttpHeaders.of(Map.of(&quot;Retry-After&quot;, List.of(value)), (name, headerValue) -&gt; true));</span>
-<span class="nc" id="L1965">        return response;</span>
+<span class="nc" id="L2071">        HttpResponse&lt;String&gt; response = mock();</span>
+<span class="nc" id="L2072">        when(response.headers())</span>
+<span class="nc" id="L2073">                .thenReturn(HttpHeaders.of(Map.of(&quot;Retry-After&quot;, List.of(value)), (name, headerValue) -&gt; true));</span>
+<span class="nc" id="L2074">        return response;</span>
     }
 
     private List&lt;Card&gt; fetchDependencyCandidates() {
-<span class="nc" id="L1969">        var client = new TrelloClient(new JsonMapper());</span>
-<span class="nc" id="L1970">        var config = config(&quot;dependency-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
-<span class="nc" id="L1971">                .withResolvedBoardId(&quot;dependency-board&quot;);</span>
-<span class="nc" id="L1972">        return client.fetchCandidateCards(config);</span>
+<span class="nc" id="L2078">        var client = new TrelloClient(new JsonMapper());</span>
+<span class="nc" id="L2079">        var config = config(&quot;dependency-input&quot;, Map.of(&quot;blocker_enforced_states&quot;, List.of(&quot;Todo&quot;)))</span>
+<span class="nc" id="L2080">                .withResolvedBoardId(&quot;dependency-board&quot;);</span>
+<span class="nc" id="L2081">        return client.fetchCandidateCards(config);</span>
     }
 
     private void configureWaitingCardWithManagedComment(String text) throws Exception {
-<span class="nc" id="L1976">        String textJson = new JsonMapper().writeValueAsString(text);</span>
-<span class="nc" id="L1977">        trello.remove(&quot;/1/cards/waiting-card&quot;);</span>
-<span class="nc" id="L1978">        trello.on(&quot;/1/cards/waiting-card&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1979">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1980">            respond(exchange, &quot;&quot;&quot;</span>
+<span class="nc" id="L2085">        String textJson = new JsonMapper().writeValueAsString(text);</span>
+<span class="nc" id="L2086">        trello.remove(&quot;/1/cards/waiting-card&quot;);</span>
+<span class="nc" id="L2087">        trello.on(&quot;/1/cards/waiting-card&quot;, exchange -&gt; {</span>
+<span class="nc" id="L2088">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L2089">            respond(exchange, &quot;&quot;&quot;</span>
                     {&quot;id&quot;:&quot;waiting-card&quot;,&quot;name&quot;:&quot;Waiting&quot;,&quot;desc&quot;:&quot;&quot;,&quot;idList&quot;:&quot;dep-todo&quot;,&quot;idBoard&quot;:&quot;dependency-board&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;WAITING1&quot;,&quot;shortUrl&quot;:&quot;%s&quot;,&quot;url&quot;:&quot;%s&quot;,&quot;labels&quot;:[],&quot;actions&quot;:[{&quot;id&quot;:&quot;waiting-comment&quot;,&quot;date&quot;:&quot;2026-02-25T20:11:12.000Z&quot;,&quot;data&quot;:{&quot;text&quot;:%s},&quot;memberCreator&quot;:{&quot;username&quot;:&quot;codex&quot;}}],&quot;badges&quot;:{&quot;checkItems&quot;:1},&quot;pos&quot;:1}
-<span class="nc" id="L1982">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;WAITING1&quot;), cardUrl(&quot;WAITING1&quot;), textJson));</span>
-<span class="nc" id="L1983">        });</span>
-<span class="nc" id="L1984">    }</span>
+<span class="nc" id="L2091">                    &quot;&quot;&quot;.formatted(cardUrl(&quot;WAITING1&quot;), cardUrl(&quot;WAITING1&quot;), textJson));</span>
+<span class="nc" id="L2092">        });</span>
+<span class="nc" id="L2093">    }</span>
 
     private void configureWriteCardChecklists(String response) {
-<span class="nc" id="L1987">        trello.remove(&quot;/1/cards/write-card/checklists&quot;);</span>
-<span class="nc" id="L1988">        trello.on(&quot;/1/cards/write-card/checklists&quot;, exchange -&gt; {</span>
-<span class="nc" id="L1989">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
-<span class="nc" id="L1990">            assertThat(exchange.getRequestMethod()).isEqualTo(&quot;GET&quot;);</span>
-<span class="nc" id="L1991">            respond(exchange, response);</span>
-<span class="nc" id="L1992">        });</span>
-<span class="nc" id="L1993">    }</span>
+<span class="nc" id="L2096">        trello.remove(&quot;/1/cards/write-card/checklists&quot;);</span>
+<span class="nc" id="L2097">        trello.on(&quot;/1/cards/write-card/checklists&quot;, exchange -&gt; {</span>
+<span class="nc" id="L2098">            readRequests.add(exchange.getRequestMethod() + &quot; &quot; + exchange.getRequestURI());</span>
+<span class="nc" id="L2099">            assertThat(exchange.getRequestMethod()).isEqualTo(&quot;GET&quot;);</span>
+<span class="nc" id="L2100">            respond(exchange, response);</span>
+<span class="nc" id="L2101">        });</span>
+<span class="nc" id="L2102">    }</span>
 
     private void assertWriteCardChecklistsRead() {
-<span class="nc" id="L1996">        assertThat(readRequests)</span>
-<span class="nc" id="L1997">                .singleElement()</span>
-<span class="nc" id="L1998">                .satisfies(request -&gt; assertThat(request)</span>
-<span class="nc" id="L1999">                        .startsWith(&quot;GET /1/cards/write-card/checklists?&quot;)</span>
-<span class="nc" id="L2000">                        .contains(&quot;fields=id%2Cname&quot;)</span>
-<span class="nc" id="L2001">                        .contains(&quot;checkItem_fields=id%2Cname%2Cstate&quot;));</span>
-<span class="nc" id="L2002">    }</span>
+<span class="nc" id="L2105">        assertThat(readRequests)</span>
+<span class="nc" id="L2106">                .singleElement()</span>
+<span class="nc" id="L2107">                .satisfies(request -&gt; assertThat(request)</span>
+<span class="nc" id="L2108">                        .startsWith(&quot;GET /1/cards/write-card/checklists?&quot;)</span>
+<span class="nc" id="L2109">                        .contains(&quot;fields=id%2Cname&quot;)</span>
+<span class="nc" id="L2110">                        .contains(&quot;checkItem_fields=id%2Cname%2Cstate&quot;));</span>
+<span class="nc" id="L2111">    }</span>
 
     private static void assertWaitingBlockedWithoutProblems(List&lt;Card&gt; cards) {
-<span class="nc" id="L2005">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
-<span class="nc" id="L2006">            assertThat(card.blockedBy())</span>
-<span class="nc" id="L2007">                    .singleElement()</span>
-<span class="nc" id="L2008">                    .satisfies(blocker -&gt; assertThat(blocker.identifier()).isEqualTo(&quot;TRELLO-PREREQ01&quot;));</span>
-<span class="nc" id="L2009">            assertThat(card.prerequisiteProblems()).isEmpty();</span>
-<span class="nc" id="L2010">        });</span>
-<span class="nc" id="L2011">    }</span>
+<span class="nc" id="L2114">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
+<span class="nc" id="L2115">            assertThat(card.blockedBy())</span>
+<span class="nc" id="L2116">                    .singleElement()</span>
+<span class="nc" id="L2117">                    .satisfies(blocker -&gt; assertThat(blocker.identifier()).isEqualTo(&quot;TRELLO-PREREQ01&quot;));</span>
+<span class="nc" id="L2118">            assertThat(card.prerequisiteProblems()).isEmpty();</span>
+<span class="nc" id="L2119">        });</span>
+<span class="nc" id="L2120">    }</span>
 
     private void assertMixedChecklistBlocksWithoutSchedulerLookupOrSync(List&lt;Card&gt; cards, String exactLookupId) {
-<span class="nc" id="L2014">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
-<span class="nc" id="L2015">            assertThat(card.blockedBy())</span>
-<span class="nc" id="L2016">                    .singleElement()</span>
-<span class="nc" id="L2017">                    .satisfies(</span>
-<span class="nc" id="L2018">                            blocker -&gt; assertThat(blocker.identifier()).isEqualTo(&quot;Ambiguous prerequisite checklist&quot;));</span>
-<span class="nc" id="L2019">            assertThat(card.prerequisiteProblems())</span>
-<span class="nc" id="L2020">                    .singleElement()</span>
-<span class="nc" id="L2021">                    .satisfies(problem -&gt;</span>
-<span class="nc" id="L2022">                            assertThat(problem.code()).isEqualTo(TrelloChecklistClassifier.MIXED_PREREQUISITE_CODE));</span>
-<span class="nc" id="L2023">        });</span>
-<span class="nc" id="L2024">        assertThat(readRequests).noneMatch(request -&gt; request.startsWith(&quot;GET /1/cards/&quot; + exactLookupId + &quot;?&quot;));</span>
-<span class="nc" id="L2025">        assertThat(writeRequests)</span>
-<span class="nc" id="L2026">                .singleElement()</span>
-<span class="nc" id="L2027">                .satisfies(request -&gt; assertThat(request)</span>
-<span class="nc" id="L2028">                        .startsWith(&quot;POST /1/cards/mixed-card/actions/comments?&quot;)</span>
-<span class="nc" id="L2029">                        .contains(&quot;Checklist+mixes+prerequisite+references&quot;));</span>
-<span class="nc" id="L2030">        assertThat(writeRequests).noneMatch(request -&gt; request.startsWith(&quot;PUT /1/cards/mixed-card/checkItem/&quot;));</span>
-<span class="nc" id="L2031">    }</span>
+<span class="nc" id="L2123">        assertThat(cards).singleElement().satisfies(card -&gt; {</span>
+<span class="nc" id="L2124">            assertThat(card.blockedBy())</span>
+<span class="nc" id="L2125">                    .singleElement()</span>
+<span class="nc" id="L2126">                    .satisfies(</span>
+<span class="nc" id="L2127">                            blocker -&gt; assertThat(blocker.identifier()).isEqualTo(&quot;Ambiguous prerequisite checklist&quot;));</span>
+<span class="nc" id="L2128">            assertThat(card.prerequisiteProblems())</span>
+<span class="nc" id="L2129">                    .singleElement()</span>
+<span class="nc" id="L2130">                    .satisfies(problem -&gt;</span>
+<span class="nc" id="L2131">                            assertThat(problem.code()).isEqualTo(TrelloChecklistClassifier.MIXED_PREREQUISITE_CODE));</span>
+<span class="nc" id="L2132">        });</span>
+<span class="nc" id="L2133">        assertThat(readRequests).noneMatch(request -&gt; request.startsWith(&quot;GET /1/cards/&quot; + exactLookupId + &quot;?&quot;));</span>
+<span class="nc" id="L2134">        assertThat(writeRequests)</span>
+<span class="nc" id="L2135">                .singleElement()</span>
+<span class="nc" id="L2136">                .satisfies(request -&gt; assertThat(request)</span>
+<span class="nc" id="L2137">                        .startsWith(&quot;POST /1/cards/mixed-card/actions/comments?&quot;)</span>
+<span class="nc" id="L2138">                        .contains(&quot;Checklist+mixes+prerequisite+references&quot;));</span>
+<span class="nc" id="L2139">        assertThat(writeRequests).noneMatch(request -&gt; request.startsWith(&quot;PUT /1/cards/mixed-card/checkItem/&quot;));</span>
+<span class="nc" id="L2140">    }</span>
 
     private static String waitingTextForPrerequisite(String identifier, String state) {
-<span class="nc" id="L2034">        return String.join(</span>
+<span class="nc" id="L2143">        return String.join(</span>
                 &quot;\n&quot;,
                 TrelloClient.PREREQUISITE_STATUS_COMMENT_MARKER,
                 &quot;&quot;,
@@ -2046,30 +2155,30 @@ import tools.jackson.databind.json.JsonMapper;
     }
 
     private static String withFooter(String body) {
-<span class="nc" id="L2049">        return body + SYMPHONY_FOOTER;</span>
+<span class="nc" id="L2158">        return body + SYMPHONY_FOOTER;</span>
     }
 
     private static String cardUrl(String shortLink) {
-<span class="nc" id="L2053">        return TRELLO_CARD_URL_PREFIX + shortLink;</span>
+<span class="nc" id="L2162">        return TRELLO_CARD_URL_PREFIX + shortLink;</span>
     }
 
     private static String queryValue(String request, String name) {
-<span class="nc" id="L2057">        int queryStart = request.indexOf('?');</span>
-<span class="nc" id="L2058">        assertThat(queryStart).as(&quot;request has query&quot;).isNotNegative();</span>
-<span class="nc bnc" id="L2059" title="All 2 branches missed.">        for (String part : Splitter.on('&amp;').split(request.substring(queryStart + 1))) {</span>
-<span class="nc" id="L2060">            int separator = part.indexOf('=');</span>
-<span class="nc bnc" id="L2061" title="All 2 branches missed.">            String key = separator &lt; 0 ? part : part.substring(0, separator);</span>
-<span class="nc bnc" id="L2062" title="All 2 branches missed.">            if (key.equals(name)) {</span>
-<span class="nc bnc" id="L2063" title="All 2 branches missed.">                String value = separator &lt; 0 ? &quot;&quot; : part.substring(separator + 1);</span>
-<span class="nc" id="L2064">                return URLDecoder.decode(value, StandardCharsets.UTF_8);</span>
+<span class="nc" id="L2166">        int queryStart = request.indexOf('?');</span>
+<span class="nc" id="L2167">        assertThat(queryStart).as(&quot;request has query&quot;).isNotNegative();</span>
+<span class="nc bnc" id="L2168" title="All 2 branches missed.">        for (String part : Splitter.on('&amp;').split(request.substring(queryStart + 1))) {</span>
+<span class="nc" id="L2169">            int separator = part.indexOf('=');</span>
+<span class="nc bnc" id="L2170" title="All 2 branches missed.">            String key = separator &lt; 0 ? part : part.substring(0, separator);</span>
+<span class="nc bnc" id="L2171" title="All 2 branches missed.">            if (key.equals(name)) {</span>
+<span class="nc bnc" id="L2172" title="All 2 branches missed.">                String value = separator &lt; 0 ? &quot;&quot; : part.substring(separator + 1);</span>
+<span class="nc" id="L2173">                return URLDecoder.decode(value, StandardCharsets.UTF_8);</span>
             }
-<span class="nc" id="L2066">        }</span>
-<span class="nc" id="L2067">        throw new AssertionError(&quot;Missing query parameter: &quot; + name);</span>
+<span class="nc" id="L2175">        }</span>
+<span class="nc" id="L2176">        throw new AssertionError(&quot;Missing query parameter: &quot; + name);</span>
     }
 
     private static Card card(
             String id, String identifier, String state, String listId, Integer priority, BigDecimal position) {
-<span class="nc" id="L2072">        return new Card(</span>
+<span class="nc" id="L2181">        return new Card(</span>
                 id,
                 identifier,
                 identifier,
@@ -2079,72 +2188,72 @@ import tools.jackson.databind.json.JsonMapper;
                 &quot;list&quot;,
                 listId,
                 state,
-<span class="nc" id="L2082">                false,</span>
+<span class="nc" id="L2191">                false,</span>
                 &quot;board-1&quot;,
-<span class="nc" id="L2084">                false,</span>
+<span class="nc" id="L2193">                false,</span>
                 false,
                 null,
                 identifier,
                 null,
                 null,
                 null,
-<span class="nc" id="L2091">                List.of(),</span>
-<span class="nc" id="L2092">                List.of(),</span>
-<span class="nc" id="L2093">                List.of(),</span>
-<span class="nc" id="L2094">                List.of(),</span>
-<span class="nc" id="L2095">                List.of(),</span>
-<span class="nc" id="L2096">                List.of(),</span>
-<span class="nc" id="L2097">                List.of(),</span>
-<span class="nc" id="L2098">                List.of(),</span>
-<span class="nc" id="L2099">                List.of(),</span>
-<span class="nc" id="L2100">                Instant.parse(&quot;2026-01-0%sT00:00:00Z&quot;.formatted(id.charAt(id.length() - 1))),</span>
-<span class="nc" id="L2101">                Instant.parse(&quot;2026-01-01T00:00:00Z&quot;),</span>
+<span class="nc" id="L2200">                List.of(),</span>
+<span class="nc" id="L2201">                List.of(),</span>
+<span class="nc" id="L2202">                List.of(),</span>
+<span class="nc" id="L2203">                List.of(),</span>
+<span class="nc" id="L2204">                List.of(),</span>
+<span class="nc" id="L2205">                List.of(),</span>
+<span class="nc" id="L2206">                List.of(),</span>
+<span class="nc" id="L2207">                List.of(),</span>
+<span class="nc" id="L2208">                List.of(),</span>
+<span class="nc" id="L2209">                Instant.parse(&quot;2026-01-0%sT00:00:00Z&quot;.formatted(id.charAt(id.length() - 1))),</span>
+<span class="nc" id="L2210">                Instant.parse(&quot;2026-01-01T00:00:00Z&quot;),</span>
                 null,
                 null,
                 position);
     }
 
     private static Stream&lt;Arguments&gt; specialTerminalCards() {
-<span class="nc" id="L2108">        return Stream.of(</span>
-<span class="nc" id="L2109">                Arguments.of(</span>
+<span class="nc" id="L2217">        return Stream.of(</span>
+<span class="nc" id="L2218">                Arguments.of(</span>
                         &quot;archived card&quot;,
-<span class="nc" id="L2111">                        card(</span>
+<span class="nc" id="L2220">                        card(</span>
                                 &quot;card-6&quot;,
                                 &quot;TRELLO-archived&quot;,
                                 &quot;Archived&quot;,
                                 &quot;card_closed&quot;,
                                 &quot;todo&quot;,
                                 &quot;Todo&quot;,
-<span class="nc" id="L2118">                                false,</span>
-<span class="nc" id="L2119">                                false,</span>
+<span class="nc" id="L2227">                                false,</span>
+<span class="nc" id="L2228">                                false,</span>
                                 true)),
-<span class="nc" id="L2121">                Arguments.of(</span>
+<span class="nc" id="L2230">                Arguments.of(</span>
                         &quot;card in archived list&quot;,
-<span class="nc" id="L2123">                        card(</span>
+<span class="nc" id="L2232">                        card(</span>
                                 &quot;card-7&quot;,
                                 &quot;TRELLO-archived-list&quot;,
                                 &quot;ArchivedList&quot;,
                                 &quot;list_closed&quot;,
                                 &quot;todo&quot;,
                                 &quot;Todo&quot;,
-<span class="nc" id="L2130">                                true,</span>
-<span class="nc" id="L2131">                                false,</span>
+<span class="nc" id="L2239">                                true,</span>
+<span class="nc" id="L2240">                                false,</span>
                                 false)),
-<span class="nc" id="L2133">                Arguments.of(</span>
+<span class="nc" id="L2242">                Arguments.of(</span>
                         &quot;card in archived board&quot;,
-<span class="nc" id="L2135">                        card(</span>
+<span class="nc" id="L2244">                        card(</span>
                                 &quot;card-8&quot;,
                                 &quot;TRELLO-archived-board&quot;,
                                 &quot;ArchivedBoard&quot;,
                                 &quot;board_closed&quot;,
                                 &quot;todo&quot;,
                                 &quot;Todo&quot;,
-<span class="nc" id="L2142">                                false,</span>
-<span class="nc" id="L2143">                                true,</span>
+<span class="nc" id="L2251">                                false,</span>
+<span class="nc" id="L2252">                                true,</span>
                                 false)),
-<span class="nc" id="L2145">                Arguments.of(</span>
+<span class="nc" id="L2254">                Arguments.of(</span>
                         &quot;deleted card snapshot&quot;,
-<span class="nc" id="L2147">                        card(&quot;card-9&quot;, &quot;TRELLO-deleted&quot;, &quot;Deleted&quot;, &quot;deleted&quot;, &quot;todo&quot;, &quot;Todo&quot;, false, false, false)));</span>
+<span class="nc" id="L2256">                        card(&quot;card-9&quot;, &quot;TRELLO-deleted&quot;, &quot;Deleted&quot;, &quot;deleted&quot;, &quot;todo&quot;, &quot;Todo&quot;, false, false, false)));</span>
     }
 
     private static Card card(
@@ -2157,7 +2266,7 @@ import tools.jackson.databind.json.JsonMapper;
             Boolean listClosed,
             Boolean boardClosed,
             boolean closed) {
-<span class="nc" id="L2160">        return new Card(</span>
+<span class="nc" id="L2269">        return new Card(</span>
                 id,
                 identifier,
                 identifier,
@@ -2176,44 +2285,44 @@ import tools.jackson.databind.json.JsonMapper;
                 null,
                 null,
                 null,
-<span class="nc" id="L2179">                List.of(),</span>
-<span class="nc" id="L2180">                List.of(),</span>
-<span class="nc" id="L2181">                List.of(),</span>
-<span class="nc" id="L2182">                List.of(),</span>
-<span class="nc" id="L2183">                List.of(),</span>
-<span class="nc" id="L2184">                List.of(),</span>
-<span class="nc" id="L2185">                List.of(),</span>
-<span class="nc" id="L2186">                List.of(),</span>
-<span class="nc" id="L2187">                List.of(),</span>
-<span class="nc" id="L2188">                Instant.parse(&quot;2026-01-01T00:00:00Z&quot;),</span>
-<span class="nc" id="L2189">                Instant.parse(&quot;2026-01-01T00:00:00Z&quot;),</span>
+<span class="nc" id="L2288">                List.of(),</span>
+<span class="nc" id="L2289">                List.of(),</span>
+<span class="nc" id="L2290">                List.of(),</span>
+<span class="nc" id="L2291">                List.of(),</span>
+<span class="nc" id="L2292">                List.of(),</span>
+<span class="nc" id="L2293">                List.of(),</span>
+<span class="nc" id="L2294">                List.of(),</span>
+<span class="nc" id="L2295">                List.of(),</span>
+<span class="nc" id="L2296">                List.of(),</span>
+<span class="nc" id="L2297">                Instant.parse(&quot;2026-01-01T00:00:00Z&quot;),</span>
+<span class="nc" id="L2298">                Instant.parse(&quot;2026-01-01T00:00:00Z&quot;),</span>
                 null,
                 null,
                 BigDecimal.ONE);
     }
 
     private static String cardWithActions(String cardId, String actionsJson) {
-<span class="nc" id="L2196">        return &quot;&quot;&quot;</span>
+<span class="nc" id="L2305">        return &quot;&quot;&quot;</span>
                 {&quot;id&quot;:&quot;%s&quot;,&quot;name&quot;:&quot;Found&quot;,&quot;idList&quot;:&quot;lookup-review&quot;,&quot;idBoard&quot;:&quot;lookup-board&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;found&quot;,&quot;labels&quot;:[],&quot;actions&quot;:%s}
-<span class="nc" id="L2198">                &quot;&quot;&quot;.formatted(cardId, actionsJson);</span>
+<span class="nc" id="L2307">                &quot;&quot;&quot;.formatted(cardId, actionsJson);</span>
     }
 
     private static String cardWithIdShort(String cardId, String idShortToken) {
-<span class="nc" id="L2202">        return &quot;&quot;&quot;</span>
+<span class="nc" id="L2311">        return &quot;&quot;&quot;</span>
                 {&quot;id&quot;:&quot;%s&quot;,&quot;name&quot;:&quot;Found&quot;,&quot;idList&quot;:&quot;lookup-review&quot;,&quot;idBoard&quot;:&quot;lookup-board&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;found&quot;,&quot;idShort&quot;:%s,&quot;labels&quot;:[],&quot;actions&quot;:[]}
-<span class="nc" id="L2204">                &quot;&quot;&quot;.formatted(cardId, idShortToken);</span>
+<span class="nc" id="L2313">                &quot;&quot;&quot;.formatted(cardId, idShortToken);</span>
     }
 
     /// Every request that reads a list of card payloads for a board fetch.
-<span class="nc" id="L2208">    private enum BoardCardFetch {</span>
-<span class="nc" id="L2209">        CANDIDATES(&quot;input&quot;, &quot;/1/boards/board-1/cards/open&quot;, &quot;board-1&quot;, &quot;list-todo&quot;, TrelloClient::fetchCandidateCards),</span>
-<span class="nc" id="L2210">        TERMINAL_BOARD_CARDS(</span>
+<span class="nc" id="L2317">    private enum BoardCardFetch {</span>
+<span class="nc" id="L2318">        CANDIDATES(&quot;input&quot;, &quot;/1/boards/board-1/cards/open&quot;, &quot;board-1&quot;, &quot;list-todo&quot;, TrelloClient::fetchCandidateCards),</span>
+<span class="nc" id="L2319">        TERMINAL_BOARD_CARDS(</span>
                 &quot;terminal-input&quot;,
                 &quot;/1/boards/terminal-board/cards/all&quot;,
                 &quot;terminal-board&quot;,
                 &quot;terminal-done&quot;,
                 TrelloClient::fetchTerminalCards),
-<span class="nc" id="L2216">        TERMINAL_ARCHIVED_LIST_CARDS(</span>
+<span class="nc" id="L2325">        TERMINAL_ARCHIVED_LIST_CARDS(</span>
                 &quot;terminal-input&quot;,
                 &quot;/1/lists/terminal-archived/cards&quot;,
                 &quot;terminal-board&quot;,
@@ -2234,87 +2343,87 @@ import tools.jackson.databind.json.JsonMapper;
                 String path,
                 String boardId,
                 String listId,
-<span class="nc" id="L2237">                BiFunction&lt;TrelloClient, EffectiveConfig, List&lt;Card&gt;&gt; fetch) {</span>
-<span class="nc" id="L2238">            this.board = board;</span>
-<span class="nc" id="L2239">            this.path = path;</span>
-<span class="nc" id="L2240">            this.boardId = boardId;</span>
-<span class="nc" id="L2241">            this.listId = listId;</span>
-<span class="nc" id="L2242">            this.fetch = fetch;</span>
-<span class="nc" id="L2243">        }</span>
+<span class="nc" id="L2346">                BiFunction&lt;TrelloClient, EffectiveConfig, List&lt;Card&gt;&gt; fetch) {</span>
+<span class="nc" id="L2347">            this.board = board;</span>
+<span class="nc" id="L2348">            this.path = path;</span>
+<span class="nc" id="L2349">            this.boardId = boardId;</span>
+<span class="nc" id="L2350">            this.listId = listId;</span>
+<span class="nc" id="L2351">            this.fetch = fetch;</span>
+<span class="nc" id="L2352">        }</span>
 
         List&lt;Card&gt; cards(TrelloClient client, EffectiveConfig config) {
-<span class="nc" id="L2246">            return fetch.apply(client, config);</span>
+<span class="nc" id="L2355">            return fetch.apply(client, config);</span>
         }
 
         String cardJson(String cardId, String extraFields) {
-<span class="nc" id="L2250">            return &quot;&quot;&quot;</span>
+<span class="nc" id="L2359">            return &quot;&quot;&quot;</span>
                     {&quot;id&quot;:&quot;%s&quot;,&quot;name&quot;:&quot;Card&quot;,&quot;idList&quot;:&quot;%s&quot;,&quot;idBoard&quot;:&quot;%s&quot;,&quot;closed&quot;:false,&quot;labels&quot;:[]%s}
-<span class="nc" id="L2252">                    &quot;&quot;&quot;.formatted(cardId, listId, boardId, extraFields);</span>
+<span class="nc" id="L2361">                    &quot;&quot;&quot;.formatted(cardId, listId, boardId, extraFields);</span>
         }
     }
 
     // Trello sets these fields, so a malformed value means Trello sent a payload this client does not
     // understand. Each constant replaces one field of an otherwise valid card.
-<span class="nc" id="L2258">    enum MalformedCardField {</span>
-<span class="nc" id="L2259">        DUE(&quot;\&quot;due\&quot;:\&quot;not-a-date\&quot;&quot;),</span>
-<span class="nc" id="L2260">        DATE_LAST_ACTIVITY(&quot;\&quot;dateLastActivity\&quot;:\&quot;2026-02-24T20:79:12.000Z\&quot;&quot;),</span>
-<span class="nc" id="L2261">        COMMENT_DATE(&quot;\&quot;actions\&quot;:[{\&quot;id\&quot;:\&quot;comment-1\&quot;,\&quot;date\&quot;:\&quot;yesterday\&quot;,\&quot;data\&quot;:{\&quot;text\&quot;:\&quot;Looks good.\&quot;}}]&quot;),</span>
-<span class="nc" id="L2262">        TEXT_POSITION(&quot;\&quot;pos\&quot;:\&quot;top\&quot;&quot;),</span>
+<span class="nc" id="L2367">    enum MalformedCardField {</span>
+<span class="nc" id="L2368">        DUE(&quot;\&quot;due\&quot;:\&quot;not-a-date\&quot;&quot;),</span>
+<span class="nc" id="L2369">        DATE_LAST_ACTIVITY(&quot;\&quot;dateLastActivity\&quot;:\&quot;2026-02-24T20:79:12.000Z\&quot;&quot;),</span>
+<span class="nc" id="L2370">        COMMENT_DATE(&quot;\&quot;actions\&quot;:[{\&quot;id\&quot;:\&quot;comment-1\&quot;,\&quot;date\&quot;:\&quot;yesterday\&quot;,\&quot;data\&quot;:{\&quot;text\&quot;:\&quot;Looks good.\&quot;}}]&quot;),</span>
+<span class="nc" id="L2371">        TEXT_POSITION(&quot;\&quot;pos\&quot;:\&quot;top\&quot;&quot;),</span>
         // Unlike a blank date, a blank position is not read as absent.
-<span class="nc" id="L2264">        BLANK_POSITION(&quot;\&quot;pos\&quot;:\&quot;\&quot;&quot;),</span>
+<span class="nc" id="L2373">        BLANK_POSITION(&quot;\&quot;pos\&quot;:\&quot;\&quot;&quot;),</span>
         // Jackson reads a JSON number beyond the double range as infinity.
-<span class="nc" id="L2266">        OVERFLOWING_POSITION(&quot;\&quot;pos\&quot;:1e400&quot;);</span>
+<span class="nc" id="L2375">        OVERFLOWING_POSITION(&quot;\&quot;pos\&quot;:1e400&quot;);</span>
 
         static final String CARD_ID_PREFIX = &quot;malformed-field-probe-&quot;;
 
         private final String jsonField;
 
-<span class="nc" id="L2272">        MalformedCardField(String jsonField) {</span>
-<span class="nc" id="L2273">            this.jsonField = jsonField;</span>
-<span class="nc" id="L2274">        }</span>
+<span class="nc" id="L2381">        MalformedCardField(String jsonField) {</span>
+<span class="nc" id="L2382">            this.jsonField = jsonField;</span>
+<span class="nc" id="L2383">        }</span>
 
         String cardId() {
-<span class="nc" id="L2277">            return CARD_ID_PREFIX + name();</span>
+<span class="nc" id="L2386">            return CARD_ID_PREFIX + name();</span>
         }
 
         static String cardJson(String cardId) {
-<span class="nc" id="L2281">            MalformedCardField field = valueOf(cardId.substring(CARD_ID_PREFIX.length()));</span>
-<span class="nc" id="L2282">            return &quot;&quot;&quot;</span>
+<span class="nc" id="L2390">            MalformedCardField field = valueOf(cardId.substring(CARD_ID_PREFIX.length()));</span>
+<span class="nc" id="L2391">            return &quot;&quot;&quot;</span>
                     {&quot;id&quot;:&quot;%s&quot;,&quot;name&quot;:&quot;Found&quot;,&quot;idList&quot;:&quot;lookup-review&quot;,&quot;idBoard&quot;:&quot;lookup-board&quot;,&quot;closed&quot;:false,&quot;shortLink&quot;:&quot;found&quot;,&quot;labels&quot;:[],%s}
-<span class="nc" id="L2284">                    &quot;&quot;&quot;.formatted(cardId, field.jsonField);</span>
+<span class="nc" id="L2393">                    &quot;&quot;&quot;.formatted(cardId, field.jsonField);</span>
         }
     }
 
     private static String idShortToken(String scenario) {
         // Raw JSON token for each idShort scenario. Strings are quoted so non-numeric input reaches the
         // client as a JSON string, exactly as a malformed Trello payload would deliver it.
-<span class="nc bnc" id="L2291" title="All 7 branches missed.">        return switch (scenario) {</span>
-<span class="nc" id="L2292">            case &quot;whole&quot; -&gt; &quot;7&quot;;</span>
-<span class="nc" id="L2293">            case &quot;whole-float&quot; -&gt; &quot;7.0&quot;;</span>
-<span class="nc" id="L2294">            case &quot;fractional&quot; -&gt; &quot;7.5&quot;;</span>
-<span class="nc" id="L2295">            case &quot;out-of-range&quot; -&gt; &quot;9999999999&quot;;</span>
-<span class="nc" id="L2296">            case &quot;non-numeric&quot; -&gt; &quot;\&quot;abc\&quot;&quot;;</span>
-<span class="nc" id="L2297">            case &quot;unsafe-text&quot; -&gt; &quot;\&quot;a\\\&quot;b&quot; + RIGHT_TO_LEFT_OVERRIDE + &quot;\&quot;&quot;;</span>
-<span class="nc" id="L2298">            default -&gt; throw new IllegalArgumentException(&quot;Unknown idShort scenario: &quot; + scenario);</span>
+<span class="nc bnc" id="L2400" title="All 7 branches missed.">        return switch (scenario) {</span>
+<span class="nc" id="L2401">            case &quot;whole&quot; -&gt; &quot;7&quot;;</span>
+<span class="nc" id="L2402">            case &quot;whole-float&quot; -&gt; &quot;7.0&quot;;</span>
+<span class="nc" id="L2403">            case &quot;fractional&quot; -&gt; &quot;7.5&quot;;</span>
+<span class="nc" id="L2404">            case &quot;out-of-range&quot; -&gt; &quot;9999999999&quot;;</span>
+<span class="nc" id="L2405">            case &quot;non-numeric&quot; -&gt; &quot;\&quot;abc\&quot;&quot;;</span>
+<span class="nc" id="L2406">            case &quot;unsafe-text&quot; -&gt; &quot;\&quot;a\\\&quot;b&quot; + RIGHT_TO_LEFT_OVERRIDE + &quot;\&quot;&quot;;</span>
+<span class="nc" id="L2407">            default -&gt; throw new IllegalArgumentException(&quot;Unknown idShort scenario: &quot; + scenario);</span>
         };
     }
 
     private static String oldWorkpadActions() {
-<span class="nc" id="L2303">        return &quot;[&quot; + workpadAction() + &quot;,&quot; + regularActions(20).substring(1);</span>
+<span class="nc" id="L2412">        return &quot;[&quot; + workpadAction() + &quot;,&quot; + regularActions(20).substring(1);</span>
     }
 
     private static String workpadAction() {
-<span class="nc" id="L2307">        return &quot;&quot;&quot;</span>
+<span class="nc" id="L2416">        return &quot;&quot;&quot;</span>
                 {&quot;id&quot;:&quot;comment-workpad&quot;,&quot;date&quot;:&quot;2026-02-25T20:00:00.000Z&quot;,&quot;data&quot;:{&quot;text&quot;:&quot;## Codex Workpad\\n\\nOlder plan&quot;},&quot;memberCreator&quot;:{&quot;username&quot;:&quot;codex&quot;}}
                 &quot;&quot;&quot;;
     }
 
     private static String regularActions(int count) {
-<span class="nc" id="L2313">        return IntStream.range(0, count)</span>
-<span class="nc" id="L2314">                .mapToObj(index -&gt; &quot;&quot;&quot;</span>
+<span class="nc" id="L2422">        return IntStream.range(0, count)</span>
+<span class="nc" id="L2423">                .mapToObj(index -&gt; &quot;&quot;&quot;</span>
                         {&quot;id&quot;:&quot;regular-%d&quot;,&quot;date&quot;:&quot;2026-02-25T20:11:12.000Z&quot;,&quot;data&quot;:{&quot;text&quot;:&quot;Regular comment %d&quot;},&quot;memberCreator&quot;:{&quot;username&quot;:&quot;reviewer&quot;}}
-<span class="nc" id="L2316">                        &quot;&quot;&quot;.formatted(index, index))</span>
-<span class="nc" id="L2317">                .collect(Collectors.joining(&quot;,&quot;, &quot;[&quot;, &quot;]&quot;));</span>
+<span class="nc" id="L2425">                        &quot;&quot;&quot;.formatted(index, index))</span>
+<span class="nc" id="L2426">                .collect(Collectors.joining(&quot;,&quot;, &quot;[&quot;, &quot;]&quot;));</span>
     }
 }
 </pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>

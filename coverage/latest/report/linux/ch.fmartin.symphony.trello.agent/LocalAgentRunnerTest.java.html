@@ -1116,283 +1116,316 @@ import tools.jackson.databind.json.JsonMapper;
 <span class="nc" id="L1116">    }</span>
 
     @Test
-    void returnsFailureWhenRequiredHookFailsAndStillRemovesWorkerFromActiveSet() throws Exception {
+    void retriesFailedWorkspaceSetupBeforeRunningCodex() {
         // given
 <span class="nc" id="L1121">        CodexAppServerClient codex = mock();</span>
-<span class="nc" id="L1122">        var runner = runner(codex, CardLookupResult.Found::new);</span>
-<span class="nc" id="L1123">        EffectiveConfig config = config(Map.of(&quot;before_run&quot;, &quot;echo broken &amp;&amp; exit 9&quot;));</span>
+<span class="nc" id="L1122">        when(codex.runSession(any(), any(), any(), any(), any(), any(), any())).thenReturn(AgentRunResult.ok());</span>
+<span class="nc" id="L1123">        var runner = runner(codex, CardLookupResult.Found::new);</span>
+<span class="nc" id="L1124">        EffectiveConfig config = config(Map.of(</span>
+                &quot;after_create&quot;,
+                &quot;if mkdir ../first-attempt 2&gt;/dev/null; then exit 7; fi; printf ready &gt; prepared.txt&quot;,
+                &quot;before_run&quot;,
+                &quot;test -f prepared.txt &amp;&amp; printf before &gt; before.txt&quot;));
+<span class="nc" id="L1129">        Card card = TestCards.card(&quot;card-1&quot;, &quot;TRELLO-setup-retry&quot;, &quot;Ready for Codex&quot;);</span>
+<span class="nc" id="L1130">        var request = new AgentRunner.AgentRunRequest(card, null, &quot;Task&quot;, config, &quot;worker-setup-retry&quot;, event -&gt; {});</span>
+<span class="nc" id="L1131">        Path workspace = config.workspace().root().resolve(card.identifier());</span>
 
         // when
-<span class="nc" id="L1126">        AgentRunResult result = runner.run(new AgentRunner.AgentRunRequest(</span>
-<span class="nc" id="L1127">                TestCards.card(&quot;card-1&quot;, &quot;TRELLO-hook&quot;, &quot;Ready for Codex&quot;),</span>
+<span class="nc" id="L1134">        AgentRunResult failed = runner.run(request);</span>
+
+        // then
+<span class="nc" id="L1137">        assertThat(failed).isEqualTo(AgentRunResult.fail(&quot;Hook after_create failed: exit_code=7 output=&quot;));</span>
+<span class="nc" id="L1138">        assertThat(workspace).doesNotExist();</span>
+<span class="nc" id="L1139">        verifyNoInteractions(codex);</span>
+
+        // when
+<span class="nc" id="L1142">        AgentRunResult retried = runner.run(request);</span>
+
+        // then
+<span class="nc" id="L1145">        assertThat(retried).isEqualTo(AgentRunResult.ok());</span>
+<span class="nc" id="L1146">        assertThat(workspace.resolve(&quot;prepared.txt&quot;)).hasContent(&quot;ready&quot;);</span>
+<span class="nc" id="L1147">        assertThat(workspace.resolve(&quot;before.txt&quot;)).hasContent(&quot;before&quot;);</span>
+<span class="nc" id="L1148">        verify(codex).runSession(any(), any(), eq(workspace), any(), any(), any(), any());</span>
+<span class="nc" id="L1149">    }</span>
+
+    @Test
+    void returnsFailureWhenRequiredHookFailsAndStillRemovesWorkerFromActiveSet() throws Exception {
+        // given
+<span class="nc" id="L1154">        CodexAppServerClient codex = mock();</span>
+<span class="nc" id="L1155">        var runner = runner(codex, CardLookupResult.Found::new);</span>
+<span class="nc" id="L1156">        EffectiveConfig config = config(Map.of(&quot;before_run&quot;, &quot;echo broken &amp;&amp; exit 9&quot;));</span>
+
+        // when
+<span class="nc" id="L1159">        AgentRunResult result = runner.run(new AgentRunner.AgentRunRequest(</span>
+<span class="nc" id="L1160">                TestCards.card(&quot;card-1&quot;, &quot;TRELLO-hook&quot;, &quot;Ready for Codex&quot;),</span>
                 null,
                 &quot;prompt&quot;,
                 config,
                 &quot;worker-failed-hook&quot;,
-<span class="nc" id="L1132">                event -&gt; {}));</span>
-<span class="nc" id="L1133">        runner.cancel(&quot;worker-failed-hook&quot;);</span>
+<span class="nc" id="L1165">                event -&gt; {}));</span>
+<span class="nc" id="L1166">        runner.cancel(&quot;worker-failed-hook&quot;);</span>
 
         // then
-<span class="nc" id="L1136">        assertThat(result).isEqualTo(AgentRunResult.fail(&quot;Hook before_run failed: exit_code=9 output=broken\n&quot;));</span>
-<span class="nc" id="L1137">        verifyNoInteractions(codex);</span>
-<span class="nc" id="L1138">    }</span>
+<span class="nc" id="L1169">        assertThat(result).isEqualTo(AgentRunResult.fail(&quot;Hook before_run failed: exit_code=9 output=broken\n&quot;));</span>
+<span class="nc" id="L1170">        verifyNoInteractions(codex);</span>
+<span class="nc" id="L1171">    }</span>
 
     @Test
     void cancelInterruptsActiveWorkerThread() throws Exception {
         // given
-<span class="nc" id="L1143">        CodexAppServerClient codex = mock();</span>
-<span class="nc" id="L1144">        var entered = new CountDownLatch(1);</span>
-<span class="nc" id="L1145">        var interrupted = new AtomicReference&lt;Boolean&gt;(false);</span>
-<span class="nc" id="L1146">        doAnswer(invocation -&gt; {</span>
-<span class="nc" id="L1147">                    entered.countDown();</span>
+<span class="nc" id="L1176">        CodexAppServerClient codex = mock();</span>
+<span class="nc" id="L1177">        var entered = new CountDownLatch(1);</span>
+<span class="nc" id="L1178">        var interrupted = new AtomicReference&lt;Boolean&gt;(false);</span>
+<span class="nc" id="L1179">        doAnswer(invocation -&gt; {</span>
+<span class="nc" id="L1180">                    entered.countDown();</span>
                     try {
-<span class="nc" id="L1149">                        blockUntilInterruptedOrTimedOut();</span>
-<span class="nc" id="L1150">                        return AgentRunResult.ok();</span>
-<span class="nc" id="L1151">                    } catch (InterruptedException e) {</span>
-<span class="nc" id="L1152">                        Thread.currentThread().interrupt();</span>
-<span class="nc" id="L1153">                        interrupted.set(true);</span>
-<span class="nc" id="L1154">                        return AgentRunResult.fail(&quot;interrupted&quot;);</span>
+<span class="nc" id="L1182">                        blockUntilInterruptedOrTimedOut();</span>
+<span class="nc" id="L1183">                        return AgentRunResult.ok();</span>
+<span class="nc" id="L1184">                    } catch (InterruptedException e) {</span>
+<span class="nc" id="L1185">                        Thread.currentThread().interrupt();</span>
+<span class="nc" id="L1186">                        interrupted.set(true);</span>
+<span class="nc" id="L1187">                        return AgentRunResult.fail(&quot;interrupted&quot;);</span>
                     }
                 })
-<span class="nc" id="L1157">                .when(codex)</span>
-<span class="nc" id="L1158">                .runSession(any(), any(), any(), any(), any(), any(), any());</span>
-<span class="nc" id="L1159">        var runner = runner(codex, CardLookupResult.Found::new);</span>
-<span class="nc" id="L1160">        EffectiveConfig config = config(Map.of());</span>
-<span class="nc" id="L1161">        var result = new AtomicReference&lt;AgentRunResult&gt;();</span>
-<span class="nc" id="L1162">        Thread worker = Thread.ofVirtual()</span>
-<span class="nc" id="L1163">                .start(() -&gt; result.set(runner.run(new AgentRunner.AgentRunRequest(</span>
-<span class="nc" id="L1164">                        TestCards.card(&quot;card-1&quot;, &quot;TRELLO-cancel&quot;, &quot;Ready for Codex&quot;),</span>
+<span class="nc" id="L1190">                .when(codex)</span>
+<span class="nc" id="L1191">                .runSession(any(), any(), any(), any(), any(), any(), any());</span>
+<span class="nc" id="L1192">        var runner = runner(codex, CardLookupResult.Found::new);</span>
+<span class="nc" id="L1193">        EffectiveConfig config = config(Map.of());</span>
+<span class="nc" id="L1194">        var result = new AtomicReference&lt;AgentRunResult&gt;();</span>
+<span class="nc" id="L1195">        Thread worker = Thread.ofVirtual()</span>
+<span class="nc" id="L1196">                .start(() -&gt; result.set(runner.run(new AgentRunner.AgentRunRequest(</span>
+<span class="nc" id="L1197">                        TestCards.card(&quot;card-1&quot;, &quot;TRELLO-cancel&quot;, &quot;Ready for Codex&quot;),</span>
                         null,
                         &quot;prompt&quot;,
                         config,
                         &quot;worker-cancel&quot;,
-<span class="nc" id="L1169">                        event -&gt; {}))));</span>
-<span class="nc" id="L1170">        assertThat(entered.await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L1171">                .as(&quot;the active worker enters its Codex session within 5 seconds&quot;)</span>
-<span class="nc" id="L1172">                .isTrue();</span>
+<span class="nc" id="L1202">                        event -&gt; {}))));</span>
+<span class="nc" id="L1203">        assertThat(entered.await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L1204">                .as(&quot;the active worker enters its Codex session within 5 seconds&quot;)</span>
+<span class="nc" id="L1205">                .isTrue();</span>
 
         // when
-<span class="nc" id="L1175">        runner.cancel(&quot;worker-cancel&quot;);</span>
-<span class="nc" id="L1176">        assertThat(worker.join(Duration.ofSeconds(5)))</span>
-<span class="nc" id="L1177">                .as(&quot;the cancelled worker terminates within 5 seconds&quot;)</span>
-<span class="nc" id="L1178">                .isTrue();</span>
+<span class="nc" id="L1208">        runner.cancel(&quot;worker-cancel&quot;);</span>
+<span class="nc" id="L1209">        assertThat(worker.join(Duration.ofSeconds(5)))</span>
+<span class="nc" id="L1210">                .as(&quot;the cancelled worker terminates within 5 seconds&quot;)</span>
+<span class="nc" id="L1211">                .isTrue();</span>
 
         // then
-<span class="nc" id="L1181">        assertThat(interrupted).hasValue(true);</span>
-<span class="nc" id="L1182">        assertThat(result).hasValue(AgentRunResult.fail(&quot;interrupted&quot;));</span>
-<span class="nc" id="L1183">    }</span>
+<span class="nc" id="L1214">        assertThat(interrupted).hasValue(true);</span>
+<span class="nc" id="L1215">        assertThat(result).hasValue(AgentRunResult.fail(&quot;interrupted&quot;));</span>
+<span class="nc" id="L1216">    }</span>
 
     @Test
     void completedDuplicateIdentityCannotUnregisterNewerActiveWorker() throws Exception {
         // given
-<span class="nc" id="L1188">        CodexAppServerClient codex = mock();</span>
-<span class="nc" id="L1189">        var firstEntered = new CountDownLatch(1);</span>
-<span class="nc" id="L1190">        var secondEntered = new CountDownLatch(1);</span>
-<span class="nc" id="L1191">        var releaseFirst = new CountDownLatch(1);</span>
-<span class="nc" id="L1192">        var secondInterrupted = new AtomicBoolean();</span>
-<span class="nc" id="L1193">        when(codex.runSession(any(), any(), any(), any(), any(), any(), any())).thenAnswer(invocation -&gt; {</span>
-<span class="nc" id="L1194">            Card card = invocation.getArgument(1);</span>
-<span class="nc bnc" id="L1195" title="All 2 branches missed.">            if (card.id().equals(&quot;card-first&quot;)) {</span>
-<span class="nc" id="L1196">                firstEntered.countDown();</span>
-<span class="nc" id="L1197">                assertThat(releaseFirst.await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L1198">                        .as(&quot;the test releases the first duplicate-identity worker within 5 seconds&quot;)</span>
-<span class="nc" id="L1199">                        .isTrue();</span>
-<span class="nc" id="L1200">                return AgentRunResult.ok();</span>
+<span class="nc" id="L1221">        CodexAppServerClient codex = mock();</span>
+<span class="nc" id="L1222">        var firstEntered = new CountDownLatch(1);</span>
+<span class="nc" id="L1223">        var secondEntered = new CountDownLatch(1);</span>
+<span class="nc" id="L1224">        var releaseFirst = new CountDownLatch(1);</span>
+<span class="nc" id="L1225">        var secondInterrupted = new AtomicBoolean();</span>
+<span class="nc" id="L1226">        when(codex.runSession(any(), any(), any(), any(), any(), any(), any())).thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L1227">            Card card = invocation.getArgument(1);</span>
+<span class="nc bnc" id="L1228" title="All 2 branches missed.">            if (card.id().equals(&quot;card-first&quot;)) {</span>
+<span class="nc" id="L1229">                firstEntered.countDown();</span>
+<span class="nc" id="L1230">                assertThat(releaseFirst.await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L1231">                        .as(&quot;the test releases the first duplicate-identity worker within 5 seconds&quot;)</span>
+<span class="nc" id="L1232">                        .isTrue();</span>
+<span class="nc" id="L1233">                return AgentRunResult.ok();</span>
             }
-<span class="nc" id="L1202">            secondEntered.countDown();</span>
+<span class="nc" id="L1235">            secondEntered.countDown();</span>
             try {
-<span class="nc" id="L1204">                blockUntilInterruptedOrTimedOut();</span>
-<span class="nc" id="L1205">                return AgentRunResult.ok();</span>
-<span class="nc" id="L1206">            } catch (InterruptedException e) {</span>
-<span class="nc" id="L1207">                Thread.currentThread().interrupt();</span>
-<span class="nc" id="L1208">                secondInterrupted.set(true);</span>
-<span class="nc" id="L1209">                return AgentRunResult.fail(&quot;interrupted&quot;);</span>
+<span class="nc" id="L1237">                blockUntilInterruptedOrTimedOut();</span>
+<span class="nc" id="L1238">                return AgentRunResult.ok();</span>
+<span class="nc" id="L1239">            } catch (InterruptedException e) {</span>
+<span class="nc" id="L1240">                Thread.currentThread().interrupt();</span>
+<span class="nc" id="L1241">                secondInterrupted.set(true);</span>
+<span class="nc" id="L1242">                return AgentRunResult.fail(&quot;interrupted&quot;);</span>
             }
         });
-<span class="nc" id="L1212">        var runner = runner(codex, CardLookupResult.Found::new);</span>
-<span class="nc" id="L1213">        EffectiveConfig config = config(Map.of());</span>
-<span class="nc" id="L1214">        var firstResult = new AtomicReference&lt;AgentRunResult&gt;();</span>
-<span class="nc" id="L1215">        var secondResult = new AtomicReference&lt;AgentRunResult&gt;();</span>
-<span class="nc" id="L1216">        Thread first = Thread.ofVirtual()</span>
-<span class="nc" id="L1217">                .start(() -&gt; firstResult.set(runner.run(new AgentRunner.AgentRunRequest(</span>
-<span class="nc" id="L1218">                        TestCards.card(&quot;card-first&quot;, &quot;TRELLO-duplicate-first&quot;, &quot;Ready for Codex&quot;),</span>
+<span class="nc" id="L1245">        var runner = runner(codex, CardLookupResult.Found::new);</span>
+<span class="nc" id="L1246">        EffectiveConfig config = config(Map.of());</span>
+<span class="nc" id="L1247">        var firstResult = new AtomicReference&lt;AgentRunResult&gt;();</span>
+<span class="nc" id="L1248">        var secondResult = new AtomicReference&lt;AgentRunResult&gt;();</span>
+<span class="nc" id="L1249">        Thread first = Thread.ofVirtual()</span>
+<span class="nc" id="L1250">                .start(() -&gt; firstResult.set(runner.run(new AgentRunner.AgentRunRequest(</span>
+<span class="nc" id="L1251">                        TestCards.card(&quot;card-first&quot;, &quot;TRELLO-duplicate-first&quot;, &quot;Ready for Codex&quot;),</span>
                         null,
                         &quot;prompt&quot;,
                         config,
                         &quot;worker-duplicate&quot;,
-<span class="nc" id="L1223">                        event -&gt; {}))));</span>
-<span class="nc" id="L1224">        assertThat(firstEntered.await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L1225">                .as(&quot;the first duplicate-identity worker starts within 5 seconds&quot;)</span>
-<span class="nc" id="L1226">                .isTrue();</span>
-<span class="nc" id="L1227">        Thread second = Thread.ofVirtual()</span>
-<span class="nc" id="L1228">                .start(() -&gt; secondResult.set(runner.run(new AgentRunner.AgentRunRequest(</span>
-<span class="nc" id="L1229">                        TestCards.card(&quot;card-second&quot;, &quot;TRELLO-duplicate-second&quot;, &quot;Ready for Codex&quot;),</span>
+<span class="nc" id="L1256">                        event -&gt; {}))));</span>
+<span class="nc" id="L1257">        assertThat(firstEntered.await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L1258">                .as(&quot;the first duplicate-identity worker starts within 5 seconds&quot;)</span>
+<span class="nc" id="L1259">                .isTrue();</span>
+<span class="nc" id="L1260">        Thread second = Thread.ofVirtual()</span>
+<span class="nc" id="L1261">                .start(() -&gt; secondResult.set(runner.run(new AgentRunner.AgentRunRequest(</span>
+<span class="nc" id="L1262">                        TestCards.card(&quot;card-second&quot;, &quot;TRELLO-duplicate-second&quot;, &quot;Ready for Codex&quot;),</span>
                         null,
                         &quot;prompt&quot;,
                         config,
                         &quot;worker-duplicate&quot;,
-<span class="nc" id="L1234">                        event -&gt; {}))));</span>
-<span class="nc" id="L1235">        assertThat(secondEntered.await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L1236">                .as(&quot;the replacement duplicate-identity worker starts within 5 seconds&quot;)</span>
-<span class="nc" id="L1237">                .isTrue();</span>
-<span class="nc" id="L1238">        releaseFirst.countDown();</span>
-<span class="nc" id="L1239">        assertThat(first.join(Duration.ofSeconds(5)))</span>
-<span class="nc" id="L1240">                .as(&quot;the superseded duplicate-identity worker terminates within 5 seconds&quot;)</span>
-<span class="nc" id="L1241">                .isTrue();</span>
+<span class="nc" id="L1267">                        event -&gt; {}))));</span>
+<span class="nc" id="L1268">        assertThat(secondEntered.await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L1269">                .as(&quot;the replacement duplicate-identity worker starts within 5 seconds&quot;)</span>
+<span class="nc" id="L1270">                .isTrue();</span>
+<span class="nc" id="L1271">        releaseFirst.countDown();</span>
+<span class="nc" id="L1272">        assertThat(first.join(Duration.ofSeconds(5)))</span>
+<span class="nc" id="L1273">                .as(&quot;the superseded duplicate-identity worker terminates within 5 seconds&quot;)</span>
+<span class="nc" id="L1274">                .isTrue();</span>
 
         // when
-<span class="nc" id="L1244">        runner.cancel(&quot;worker-duplicate&quot;);</span>
-<span class="nc" id="L1245">        assertThat(second.join(Duration.ofSeconds(5)))</span>
-<span class="nc" id="L1246">                .as(&quot;the cancelled replacement worker terminates within 5 seconds&quot;)</span>
-<span class="nc" id="L1247">                .isTrue();</span>
+<span class="nc" id="L1277">        runner.cancel(&quot;worker-duplicate&quot;);</span>
+<span class="nc" id="L1278">        assertThat(second.join(Duration.ofSeconds(5)))</span>
+<span class="nc" id="L1279">                .as(&quot;the cancelled replacement worker terminates within 5 seconds&quot;)</span>
+<span class="nc" id="L1280">                .isTrue();</span>
 
         // then
-<span class="nc" id="L1250">        assertThat(firstResult).hasValue(AgentRunResult.ok());</span>
-<span class="nc" id="L1251">        assertThat(secondInterrupted)</span>
-<span class="nc" id="L1252">                .as(&quot;cancelling a duplicate identity interrupts the currently registered worker&quot;)</span>
-<span class="nc" id="L1253">                .isTrue();</span>
-<span class="nc" id="L1254">        assertThat(secondResult).hasValue(AgentRunResult.fail(&quot;interrupted&quot;));</span>
-<span class="nc" id="L1255">    }</span>
+<span class="nc" id="L1283">        assertThat(firstResult).hasValue(AgentRunResult.ok());</span>
+<span class="nc" id="L1284">        assertThat(secondInterrupted)</span>
+<span class="nc" id="L1285">                .as(&quot;cancelling a duplicate identity interrupts the currently registered worker&quot;)</span>
+<span class="nc" id="L1286">                .isTrue();</span>
+<span class="nc" id="L1287">        assertThat(secondResult).hasValue(AgentRunResult.fail(&quot;interrupted&quot;));</span>
+<span class="nc" id="L1288">    }</span>
 
     @Test
     void continuesSameSessionWhileCardRemainsActiveAndMaxTurnsAllowsIt() throws Exception {
         // given
-<span class="nc" id="L1260">        CodexAppServerClient codex = mock();</span>
-<span class="nc" id="L1261">        var controller = new AtomicReference&lt;CodexAppServerClient.TurnController&gt;();</span>
-<span class="nc" id="L1262">        when(codex.runSession(any(), any(), any(), any(), any(), any(), any())).thenAnswer(invocation -&gt; {</span>
-<span class="nc" id="L1263">            controller.set(invocation.getArgument(6));</span>
-<span class="nc" id="L1264">            return AgentRunResult.ok();</span>
+<span class="nc" id="L1293">        CodexAppServerClient codex = mock();</span>
+<span class="nc" id="L1294">        var controller = new AtomicReference&lt;CodexAppServerClient.TurnController&gt;();</span>
+<span class="nc" id="L1295">        when(codex.runSession(any(), any(), any(), any(), any(), any(), any())).thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L1296">            controller.set(invocation.getArgument(6));</span>
+<span class="nc" id="L1297">            return AgentRunResult.ok();</span>
         });
-<span class="nc" id="L1266">        var runner = runner(codex, CardLookupResult.Found::new);</span>
-<span class="nc" id="L1267">        EffectiveConfig config = config(Map.of(), Map.of(&quot;max_turns&quot;, 2));</span>
+<span class="nc" id="L1299">        var runner = runner(codex, CardLookupResult.Found::new);</span>
+<span class="nc" id="L1300">        EffectiveConfig config = config(Map.of(), Map.of(&quot;max_turns&quot;, 2));</span>
 
         // when
-<span class="nc" id="L1270">        AgentRunResult result = runner.run(new AgentRunner.AgentRunRequest(</span>
-<span class="nc" id="L1271">                TestCards.card(&quot;card-1&quot;, &quot;TRELLO-active&quot;, &quot;Ready for Codex&quot;),</span>
+<span class="nc" id="L1303">        AgentRunResult result = runner.run(new AgentRunner.AgentRunRequest(</span>
+<span class="nc" id="L1304">                TestCards.card(&quot;card-1&quot;, &quot;TRELLO-active&quot;, &quot;Ready for Codex&quot;),</span>
                 null,
                 &quot;prompt&quot;,
                 config,
                 &quot;worker-multiturn&quot;,
-<span class="nc" id="L1276">                event -&gt; {}));</span>
+<span class="nc" id="L1309">                event -&gt; {}));</span>
 
         // then
-<span class="nc" id="L1279">        assertThat(result).isEqualTo(AgentRunResult.ok());</span>
-<span class="nc" id="L1280">        assertThat(controller.get().afterSuccessfulTurn(1).nextPrompt()).contains(&quot;continuation turn 2 of at most 2&quot;);</span>
-<span class="nc" id="L1281">        assertThat(controller.get().afterSuccessfulTurn(2)).isEqualTo(CodexAppServerClient.TurnDecision.stop());</span>
-<span class="nc" id="L1282">    }</span>
+<span class="nc" id="L1312">        assertThat(result).isEqualTo(AgentRunResult.ok());</span>
+<span class="nc" id="L1313">        assertThat(controller.get().afterSuccessfulTurn(1).nextPrompt()).contains(&quot;continuation turn 2 of at most 2&quot;);</span>
+<span class="nc" id="L1314">        assertThat(controller.get().afterSuccessfulTurn(2)).isEqualTo(CodexAppServerClient.TurnDecision.stop());</span>
+<span class="nc" id="L1315">    }</span>
 
     @Test
     void stopsSameSessionWhenCardLeavesActiveStates() throws Exception {
         // given
-<span class="nc" id="L1287">        CodexAppServerClient codex = mock();</span>
-<span class="nc" id="L1288">        var controller = new AtomicReference&lt;CodexAppServerClient.TurnController&gt;();</span>
-<span class="nc" id="L1289">        when(codex.runSession(any(), any(), any(), any(), any(), any(), any())).thenAnswer(invocation -&gt; {</span>
-<span class="nc" id="L1290">            controller.set(invocation.getArgument(6));</span>
-<span class="nc" id="L1291">            return AgentRunResult.ok();</span>
+<span class="nc" id="L1320">        CodexAppServerClient codex = mock();</span>
+<span class="nc" id="L1321">        var controller = new AtomicReference&lt;CodexAppServerClient.TurnController&gt;();</span>
+<span class="nc" id="L1322">        when(codex.runSession(any(), any(), any(), any(), any(), any(), any())).thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L1323">            controller.set(invocation.getArgument(6));</span>
+<span class="nc" id="L1324">            return AgentRunResult.ok();</span>
         });
-<span class="nc" id="L1293">        var runner = runner(</span>
+<span class="nc" id="L1326">        var runner = runner(</span>
                 codex,
-<span class="nc" id="L1295">                ignored -&gt; new CardLookupResult.Found(TestCards.card(&quot;card-1&quot;, &quot;TRELLO-review&quot;, &quot;Human Review&quot;)));</span>
-<span class="nc" id="L1296">        EffectiveConfig config = config(Map.of(), Map.of(&quot;max_turns&quot;, 2));</span>
+<span class="nc" id="L1328">                ignored -&gt; new CardLookupResult.Found(TestCards.card(&quot;card-1&quot;, &quot;TRELLO-review&quot;, &quot;Human Review&quot;)));</span>
+<span class="nc" id="L1329">        EffectiveConfig config = config(Map.of(), Map.of(&quot;max_turns&quot;, 2));</span>
 
         // when
-<span class="nc" id="L1299">        AgentRunResult result = runner.run(new AgentRunner.AgentRunRequest(</span>
-<span class="nc" id="L1300">                TestCards.card(&quot;card-1&quot;, &quot;TRELLO-review&quot;, &quot;Ready for Codex&quot;),</span>
+<span class="nc" id="L1332">        AgentRunResult result = runner.run(new AgentRunner.AgentRunRequest(</span>
+<span class="nc" id="L1333">                TestCards.card(&quot;card-1&quot;, &quot;TRELLO-review&quot;, &quot;Ready for Codex&quot;),</span>
                 null,
                 &quot;prompt&quot;,
                 config,
                 &quot;worker-stop&quot;,
-<span class="nc" id="L1305">                event -&gt; {}));</span>
+<span class="nc" id="L1338">                event -&gt; {}));</span>
 
         // then
-<span class="nc" id="L1308">        assertThat(result).isEqualTo(AgentRunResult.ok());</span>
-<span class="nc" id="L1309">        assertThat(controller.get().afterSuccessfulTurn(1)).isEqualTo(CodexAppServerClient.TurnDecision.stop());</span>
-<span class="nc" id="L1310">    }</span>
+<span class="nc" id="L1341">        assertThat(result).isEqualTo(AgentRunResult.ok());</span>
+<span class="nc" id="L1342">        assertThat(controller.get().afterSuccessfulTurn(1)).isEqualTo(CodexAppServerClient.TurnDecision.stop());</span>
+<span class="nc" id="L1343">    }</span>
 
     private LocalAgentRunner runner(CodexAppServerClient codex, CardLookup lookup) {
-<span class="nc" id="L1313">        return new LocalAgentRunner(</span>
-<span class="nc" id="L1314">                new WorkspaceManager(new HookRunner(UnaryOperator.identity())),</span>
-<span class="nc" id="L1315">                new HookRunner(UnaryOperator.identity()),</span>
+<span class="nc" id="L1346">        return new LocalAgentRunner(</span>
+<span class="nc" id="L1347">                new WorkspaceManager(new HookRunner(UnaryOperator.identity())),</span>
+<span class="nc" id="L1348">                new HookRunner(UnaryOperator.identity()),</span>
                 codex,
-<span class="nc" id="L1317">                tracker(lookup),</span>
+<span class="nc" id="L1350">                tracker(lookup),</span>
                 new PromptRenderer());
     }
 
     private String promptPassedToCodex(EffectiveConfig config, String renderedPrompt) {
-<span class="nc" id="L1322">        return promptPassedToCodex(config, renderedPrompt, &quot;TRELLO-runtime-prompt&quot;);</span>
+<span class="nc" id="L1355">        return promptPassedToCodex(config, renderedPrompt, &quot;TRELLO-runtime-prompt&quot;);</span>
     }
 
     private String promptPassedToCodex(EffectiveConfig config, String renderedPrompt, String cardIdentifier) {
-<span class="nc" id="L1326">        return promptPassedToCodex(config, renderedPrompt, TestCards.card(&quot;card-1&quot;, cardIdentifier, &quot;Ready for Codex&quot;));</span>
+<span class="nc" id="L1359">        return promptPassedToCodex(config, renderedPrompt, TestCards.card(&quot;card-1&quot;, cardIdentifier, &quot;Ready for Codex&quot;));</span>
     }
 
     private String promptPassedToCodex(EffectiveConfig config, String renderedPrompt, Card card) {
-<span class="nc" id="L1330">        CodexAppServerClient codex = mock();</span>
-<span class="nc" id="L1331">        var prompt = new AtomicReference&lt;String&gt;();</span>
-<span class="nc" id="L1332">        when(codex.runSession(any(), any(), any(), any(), any(), any(), any())).thenAnswer(invocation -&gt; {</span>
-<span class="nc" id="L1333">            prompt.set(invocation.getArgument(3));</span>
-<span class="nc" id="L1334">            return AgentRunResult.ok();</span>
+<span class="nc" id="L1363">        CodexAppServerClient codex = mock();</span>
+<span class="nc" id="L1364">        var prompt = new AtomicReference&lt;String&gt;();</span>
+<span class="nc" id="L1365">        when(codex.runSession(any(), any(), any(), any(), any(), any(), any())).thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L1366">            prompt.set(invocation.getArgument(3));</span>
+<span class="nc" id="L1367">            return AgentRunResult.ok();</span>
         });
-<span class="nc" id="L1336">        var runner = runner(codex, CardLookupResult.Found::new);</span>
+<span class="nc" id="L1369">        var runner = runner(codex, CardLookupResult.Found::new);</span>
 
-<span class="nc" id="L1338">        AgentRunResult result = runner.run(new AgentRunner.AgentRunRequest(</span>
-<span class="nc" id="L1339">                card, null, renderedPrompt, config, &quot;worker-runtime-prompt&quot;, event -&gt; {}));</span>
+<span class="nc" id="L1371">        AgentRunResult result = runner.run(new AgentRunner.AgentRunRequest(</span>
+<span class="nc" id="L1372">                card, null, renderedPrompt, config, &quot;worker-runtime-prompt&quot;, event -&gt; {}));</span>
 
-<span class="nc" id="L1341">        assertThat(result).isEqualTo(AgentRunResult.ok());</span>
-<span class="nc" id="L1342">        assertThat(prompt).hasValueSatisfying(value -&gt; assertThat(value).isNotBlank());</span>
-<span class="nc" id="L1343">        return prompt.get();</span>
+<span class="nc" id="L1374">        assertThat(result).isEqualTo(AgentRunResult.ok());</span>
+<span class="nc" id="L1375">        assertThat(prompt).hasValueSatisfying(value -&gt; assertThat(value).isNotBlank());</span>
+<span class="nc" id="L1376">        return prompt.get();</span>
     }
 
     /// Collapses line wrapping so assertions do not depend on where the prompt text breaks lines.
     private static String reviewSection(String prompt) {
-<span class="nc" id="L1348">        return prompt.substring(prompt.indexOf(CodexReviewPrompt.HEADING)).replaceAll(&quot;\\s+&quot;, &quot; &quot;);</span>
+<span class="nc" id="L1381">        return prompt.substring(prompt.indexOf(CodexReviewPrompt.HEADING)).replaceAll(&quot;\\s+&quot;, &quot; &quot;);</span>
     }
 
     private TrackerClient tracker(CardLookup lookup) {
-<span class="nc" id="L1352">        return new TrackerClient() {</span>
+<span class="nc" id="L1385">        return new TrackerClient() {</span>
             @Override
             public String resolveBoardId(EffectiveConfig config) {
-<span class="nc" id="L1355">                return config.tracker().boardId();</span>
+<span class="nc" id="L1388">                return config.tracker().boardId();</span>
             }
 
             @Override
             public List&lt;Card&gt; fetchCandidateCards(EffectiveConfig config) {
-<span class="nc" id="L1360">                return List.of();</span>
+<span class="nc" id="L1393">                return List.of();</span>
             }
 
             @Override
             public List&lt;Card&gt; fetchTerminalCards(EffectiveConfig config) {
-<span class="nc" id="L1365">                return List.of();</span>
+<span class="nc" id="L1398">                return List.of();</span>
             }
 
             @Override
             public Map&lt;String, CardLookupResult&gt; fetchCardStatesByIds(EffectiveConfig config, List&lt;String&gt; cardIds) {
-<span class="nc" id="L1370">                return Map.of(</span>
-<span class="nc" id="L1371">                        cardIds.getFirst(),</span>
-<span class="nc" id="L1372">                        lookup.lookup(TestCards.card(cardIds.getFirst(), &quot;TRELLO-card&quot;, &quot;Ready for Codex&quot;)));</span>
+<span class="nc" id="L1403">                return Map.of(</span>
+<span class="nc" id="L1404">                        cardIds.getFirst(),</span>
+<span class="nc" id="L1405">                        lookup.lookup(TestCards.card(cardIds.getFirst(), &quot;TRELLO-card&quot;, &quot;Ready for Codex&quot;)));</span>
             }
         };
     }
 
     private EffectiveConfig config(Map&lt;String, String&gt; hooks) {
-<span class="nc" id="L1378">        return config(hooks, Map.of());</span>
+<span class="nc" id="L1411">        return config(hooks, Map.of());</span>
     }
 
     private EffectiveConfig config(Map&lt;String, String&gt; hooks, Map&lt;String, Object&gt; agent) {
-<span class="nc" id="L1382">        return config(hooks, agent, Map.of(), Map.of(), tempDir.resolve(&quot;WORKFLOW.md&quot;));</span>
+<span class="nc" id="L1415">        return config(hooks, agent, Map.of(), Map.of(), tempDir.resolve(&quot;WORKFLOW.md&quot;));</span>
     }
 
     private EffectiveConfig configWithRepository(Map&lt;String, Object&gt; repository) {
-<span class="nc" id="L1386">        return configWithRepository(repository, Map.of());</span>
+<span class="nc" id="L1419">        return configWithRepository(repository, Map.of());</span>
     }
 
     private EffectiveConfig configWithRepository(Map&lt;String, Object&gt; repository, Map&lt;String, String&gt; environment) {
-<span class="nc" id="L1390">        return configWithRepository(tempDir.resolve(&quot;WORKFLOW.md&quot;), repository, environment);</span>
+<span class="nc" id="L1423">        return configWithRepository(tempDir.resolve(&quot;WORKFLOW.md&quot;), repository, environment);</span>
     }
 
     private EffectiveConfig configWithRepository(
             Path workflow, Map&lt;String, Object&gt; repository, Map&lt;String, String&gt; environment) {
-<span class="nc" id="L1395">        return config(Map.of(), Map.of(), repository, environment, workflow);</span>
+<span class="nc" id="L1428">        return config(Map.of(), Map.of(), repository, environment, workflow);</span>
     }
 
     private EffectiveConfig config(
@@ -1401,14 +1434,14 @@ import tools.jackson.databind.json.JsonMapper;
             Map&lt;String, Object&gt; repository,
             Map&lt;String, String&gt; environment,
             Path workflowPath) {
-<span class="nc" id="L1404">        return new ConfigResolver(name -&gt; Optional.ofNullable(environment.get(name)))</span>
-<span class="nc" id="L1405">                .resolve(new WorkflowDefinition(workflowPath, workflowConfig(hooks, agent, repository, Map.of()), &quot;&quot;));</span>
+<span class="nc" id="L1437">        return new ConfigResolver(name -&gt; Optional.ofNullable(environment.get(name)))</span>
+<span class="nc" id="L1438">                .resolve(new WorkflowDefinition(workflowPath, workflowConfig(hooks, agent, repository, Map.of()), &quot;&quot;));</span>
     }
 
     private EffectiveConfig configWithCodex(Map&lt;String, Object&gt; repository, Map&lt;String, Object&gt; codex) {
-<span class="nc" id="L1409">        return new ConfigResolver(ignored -&gt; Optional.empty())</span>
-<span class="nc" id="L1410">                .resolve(new WorkflowDefinition(</span>
-<span class="nc" id="L1411">                        tempDir.resolve(&quot;WORKFLOW.md&quot;), workflowConfig(Map.of(), Map.of(), repository, codex), &quot;&quot;));</span>
+<span class="nc" id="L1442">        return new ConfigResolver(ignored -&gt; Optional.empty())</span>
+<span class="nc" id="L1443">                .resolve(new WorkflowDefinition(</span>
+<span class="nc" id="L1444">                        tempDir.resolve(&quot;WORKFLOW.md&quot;), workflowConfig(Map.of(), Map.of(), repository, codex), &quot;&quot;));</span>
     }
 
     private Map&lt;String, Object&gt; workflowConfig(
@@ -1416,9 +1449,9 @@ import tools.jackson.databind.json.JsonMapper;
             Map&lt;String, Object&gt; agent,
             Map&lt;String, Object&gt; repository,
             Map&lt;String, Object&gt; codex) {
-<span class="nc" id="L1419">        return Map.of(</span>
+<span class="nc" id="L1452">        return Map.of(</span>
                 &quot;tracker&quot;,
-<span class="nc" id="L1421">                Map.of(</span>
+<span class="nc" id="L1454">                Map.of(</span>
                         &quot;kind&quot;,
                         &quot;trello&quot;,
                         &quot;api_key&quot;,
@@ -1428,11 +1461,11 @@ import tools.jackson.databind.json.JsonMapper;
                         &quot;board_id&quot;,
                         &quot;board-1&quot;,
                         &quot;active_states&quot;,
-<span class="nc" id="L1431">                        List.of(&quot;Ready for Codex&quot;, &quot;In Progress&quot;),</span>
+<span class="nc" id="L1464">                        List.of(&quot;Ready for Codex&quot;, &quot;In Progress&quot;),</span>
                         &quot;terminal_states&quot;,
-<span class="nc" id="L1433">                        List.of(&quot;Done&quot;)),</span>
+<span class="nc" id="L1466">                        List.of(&quot;Done&quot;)),</span>
                 &quot;workspace&quot;,
-<span class="nc" id="L1435">                Map.of(&quot;root&quot;, tempDir.resolve(&quot;workspaces&quot;).toString()),</span>
+<span class="nc" id="L1468">                Map.of(&quot;root&quot;, tempDir.resolve(&quot;workspaces&quot;).toString()),</span>
                 &quot;agent&quot;,
                 agent,
                 &quot;hooks&quot;,
@@ -1444,107 +1477,107 @@ import tools.jackson.databind.json.JsonMapper;
     }
 
     private static Stream&lt;Arguments&gt; missingOrBlankUrlDefaults() {
-<span class="nc" id="L1447">        return Stream.of(</span>
-<span class="nc" id="L1448">                Arguments.of(&quot;missing-url-default&quot;, Map.of()),</span>
-<span class="nc" id="L1449">                Arguments.of(&quot;blank-url-default&quot;, Map.of(&quot;REPOSITORY_URL&quot;, &quot;   &quot;)));</span>
+<span class="nc" id="L1480">        return Stream.of(</span>
+<span class="nc" id="L1481">                Arguments.of(&quot;missing-url-default&quot;, Map.of()),</span>
+<span class="nc" id="L1482">                Arguments.of(&quot;blank-url-default&quot;, Map.of(&quot;REPOSITORY_URL&quot;, &quot;   &quot;)));</span>
     }
 
     private static Stream&lt;Arguments&gt; missingOrBlankRepositoryDefaults() {
-<span class="nc" id="L1453">        return Stream.of(</span>
-<span class="nc" id="L1454">                Arguments.of(&quot;missing-defaults&quot;, Map.of()),</span>
-<span class="nc" id="L1455">                Arguments.of(&quot;blank-defaults&quot;, Map.of(&quot;REPOSITORY_URL&quot;, &quot; &quot;, &quot;REPOSITORY_PATH&quot;, &quot;\t&quot;)));</span>
+<span class="nc" id="L1486">        return Stream.of(</span>
+<span class="nc" id="L1487">                Arguments.of(&quot;missing-defaults&quot;, Map.of()),</span>
+<span class="nc" id="L1488">                Arguments.of(&quot;blank-defaults&quot;, Map.of(&quot;REPOSITORY_URL&quot;, &quot; &quot;, &quot;REPOSITORY_PATH&quot;, &quot;\t&quot;)));</span>
     }
 
     private static void assertLocalSourceIdentityPolicy(String prompt) {
-<span class="nc" id="L1459">        assertThat(prompt)</span>
-<span class="nc" id="L1460">                .contains(&quot;Add a status note to #123. Do not change files.&quot;)</span>
-<span class="nc" id="L1461">                .contains(&quot;- Status: selected&quot;)</span>
-<span class="nc" id="L1462">                .contains(&quot;- Type: local path&quot;)</span>
-<span class="nc" id="L1463">                .contains(</span>
+<span class="nc" id="L1492">        assertThat(prompt)</span>
+<span class="nc" id="L1493">                .contains(&quot;Add a status note to #123. Do not change files.&quot;)</span>
+<span class="nc" id="L1494">                .contains(&quot;- Status: selected&quot;)</span>
+<span class="nc" id="L1495">                .contains(&quot;- Type: local path&quot;)</span>
+<span class="nc" id="L1496">                .contains(</span>
                         &quot;use this local source only when read-only inspection finds exactly one explicit, unambiguous compatible remote&quot;)
-<span class="nc" id="L1465">                .contains(&quot;If no such remote supplies identity, block&quot;)</span>
-<span class="nc" id="L1466">                .contains(&quot;Request a fully qualified repository URL together with the issue or pull request number&quot;)</span>
-<span class="nc" id="L1467">                .doesNotContain(&quot;A selected source supplies repository identity for repository-relative references&quot;);</span>
-<span class="nc" id="L1468">    }</span>
+<span class="nc" id="L1498">                .contains(&quot;If no such remote supplies identity, block&quot;)</span>
+<span class="nc" id="L1499">                .contains(&quot;Request a fully qualified repository URL together with the issue or pull request number&quot;)</span>
+<span class="nc" id="L1500">                .doesNotContain(&quot;A selected source supplies repository identity for repository-relative references&quot;);</span>
+<span class="nc" id="L1501">    }</span>
 
     private static Stream&lt;Arguments&gt; repositoryNeedDecisionScenarios() {
-<span class="nc" id="L1471">        Map&lt;String, Object&gt; noDefault = Map.of();</span>
-<span class="nc" id="L1472">        Map&lt;String, Object&gt; validDefault = Map.of(&quot;default_url&quot;, &quot;https://source.example/team/default.git&quot;);</span>
-<span class="nc" id="L1473">        return Stream.of(</span>
-<span class="nc" id="L1474">                Arguments.of(</span>
+<span class="nc" id="L1504">        Map&lt;String, Object&gt; noDefault = Map.of();</span>
+<span class="nc" id="L1505">        Map&lt;String, Object&gt; validDefault = Map.of(&quot;default_url&quot;, &quot;https://source.example/team/default.git&quot;);</span>
+<span class="nc" id="L1506">        return Stream.of(</span>
+<span class="nc" id="L1507">                Arguments.of(</span>
                         &quot;repository-independent task without a default runs&quot;,
                         &quot;Summarize the supplied release schedule. No repository action.&quot;,
                         noDefault,
                         &quot;- Status: no selected source&quot;,
-<span class="nc" id="L1479">                        List.of(</span>
+<span class="nc" id="L1512">                        List.of(</span>
                                 &quot;The absence of a selected repository is not a blocker by itself&quot;,
                                 &quot;Repository-independent work without repository-relative references can run&quot;)),
-<span class="nc" id="L1482">                Arguments.of(</span>
+<span class="nc" id="L1515">                Arguments.of(</span>
                         &quot;fully qualified issue URL without a default stays direct&quot;,
                         &quot;Add a status note to https://github.example/target/project/issues/123. No file changes.&quot;,
                         noDefault,
                         &quot;- Status: no selected source&quot;,
-<span class="nc" id="L1487">                        List.of(</span>
+<span class="nc" id="L1520">                        List.of(</span>
                                 &quot;A fully qualified GitHub issue or pull request URL is a direct external target&quot;,
                                 &quot;do not require a repository checkout for that API action&quot;)),
-<span class="nc" id="L1490">                Arguments.of(</span>
+<span class="nc" id="L1523">                Arguments.of(</span>
                         &quot;bare issue reference without identity blocks&quot;,
                         &quot;Add a status note to #123. Do not change files.&quot;,
                         noDefault,
                         &quot;- Status: no selected source&quot;,
-<span class="nc" id="L1495">                        List.of(</span>
+<span class="nc" id="L1528">                        List.of(</span>
                                 &quot;Block only when the required repository identity is absent&quot;,
                                 &quot;Do not infer repository identity from unrelated checkouts&quot;)),
-<span class="nc" id="L1498">                Arguments.of(</span>
+<span class="nc" id="L1531">                Arguments.of(</span>
                         &quot;bare issue reference uses valid selected identity without checkout&quot;,
                         &quot;Add a status note to #123. Do not change files.&quot;,
                         validDefault,
                         &quot;- Status: selected&quot;,
-<span class="nc" id="L1503">                        List.of(</span>
+<span class="nc" id="L1536">                        List.of(</span>
                                 &quot;- Repository identity: source.example/team/default&quot;,
                                 &quot;This selected remote source supplies repository identity for repository-relative references&quot;,
                                 &quot;Do not create or reuse a task checkout unless the classified task requires repository files&quot;)),
-<span class="nc" id="L1507">                Arguments.of(</span>
+<span class="nc" id="L1540">                Arguments.of(</span>
                         &quot;repository-changing task without an identity blocks&quot;,
                         &quot;Change the requested source file and prepare a pull request.&quot;,
                         noDefault,
                         &quot;- Status: no selected source&quot;,
-<span class="nc" id="L1512">                        List.of(</span>
+<span class="nc" id="L1545">                        List.of(</span>
                                 &quot;Block only when the required repository identity is absent&quot;,
                                 &quot;when the required checkout cannot be prepared&quot;)),
-<span class="nc" id="L1515">                Arguments.of(</span>
+<span class="nc" id="L1548">                Arguments.of(</span>
                         &quot;repository-changing task with an unlabelled full repository URL runs&quot;,
                         &quot;Change README.md in https://github.example/target/project and prepare a pull request.&quot;,
                         noDefault,
                         &quot;- Status: no selected source&quot;,
-<span class="nc" id="L1520">                        List.of(</span>
+<span class="nc" id="L1553">                        List.of(</span>
                                 &quot;A single unambiguous repository identity in the Trello card is sufficient&quot;,
                                 &quot;derive its normal credential-free clone URL&quot;,
                                 &quot;prepare a writable checkout when the requested work needs repository files&quot;)),
-<span class="nc" id="L1524">                Arguments.of(</span>
+<span class="nc" id="L1557">                Arguments.of(</span>
                         &quot;malformed configured default blocks an independent task&quot;,
                         &quot;Summarize the supplied release schedule. No repository action.&quot;,
-<span class="nc" id="L1527">                        Map.of(&quot;default_url&quot;, &quot;ftp://source.example/team/default.git&quot;),</span>
+<span class="nc" id="L1560">                        Map.of(&quot;default_url&quot;, &quot;ftp://source.example/team/default.git&quot;),</span>
                         &quot;- Status: invalid workflow fallback&quot;,
-<span class="nc" id="L1529">                        List.of(</span>
+<span class="nc" id="L1562">                        List.of(</span>
                                 &quot;If the card supplies no repository identity, block unconditionally&quot;,
                                 &quot;even when the task would otherwise be repository-independent&quot;,
                                 &quot;Do not treat it as absent or use a lower-priority fallback&quot;)),
-<span class="nc" id="L1533">                Arguments.of(</span>
+<span class="nc" id="L1566">                Arguments.of(</span>
                         &quot;unambiguous card repository overrides a malformed workflow fallback&quot;,
                         &quot;Change README.md in https://github.example/target/project and prepare a pull request.&quot;,
-<span class="nc" id="L1536">                        Map.of(&quot;default_url&quot;, &quot;ftp://source.example/team/default.git&quot;),</span>
+<span class="nc" id="L1569">                        Map.of(&quot;default_url&quot;, &quot;ftp://source.example/team/default.git&quot;),</span>
                         &quot;- Status: invalid workflow fallback&quot;,
-<span class="nc" id="L1538">                        List.of(</span>
+<span class="nc" id="L1571">                        List.of(</span>
                                 &quot;If card context supplies exactly one repository identity&quot;,
                                 &quot;ignore this unused workflow fallback and use the card repository identity&quot;,
                                 &quot;derive the card repository's normal credential-free clone URL&quot;)),
-<span class="nc" id="L1542">                Arguments.of(</span>
+<span class="nc" id="L1575">                Arguments.of(</span>
                         &quot;valid default keeps independent task independent and guards later unusability&quot;,
                         &quot;Summarize the supplied release schedule. No repository action.&quot;,
                         validDefault,
                         &quot;- Status: selected&quot;,
-<span class="nc" id="L1547">                        List.of(</span>
+<span class="nc" id="L1580">                        List.of(</span>
                                 &quot;does not by itself make the task repository-changing&quot;,
                                 &quot;Do not create or reuse a task checkout unless the classified task requires repository files&quot;,
                                 &quot;If this workflow fallback is actually needed&quot;,
@@ -1552,33 +1585,33 @@ import tools.jackson.databind.json.JsonMapper;
     }
 
     private static Stream&lt;Arguments&gt; directTargetsWithMalformedFallback() {
-<span class="nc" id="L1555">        return Stream.of(</span>
-<span class="nc" id="L1556">                Arguments.of(</span>
+<span class="nc" id="L1588">        return Stream.of(</span>
+<span class="nc" id="L1589">                Arguments.of(</span>
                         &quot;full issue URL remains checkout-free&quot;,
                         &quot;Comment on https://github.example/target/project/issues/123. Do not change files.&quot;),
-<span class="nc" id="L1559">                Arguments.of(</span>
+<span class="nc" id="L1592">                Arguments.of(</span>
                         &quot;full pull-request URL remains checkout-free&quot;,
                         &quot;Comment on https://github.example/target/project/pull/456. Do not change files.&quot;));
     }
 
     private static Stream&lt;Arguments&gt; repositoryChangingIdentityFormsWithMalformedFallback() {
-<span class="nc" id="L1565">        return Stream.of(</span>
-<span class="nc" id="L1566">                Arguments.of(</span>
+<span class="nc" id="L1598">        return Stream.of(</span>
+<span class="nc" id="L1599">                Arguments.of(</span>
                         &quot;full repository URL&quot;,
                         &quot;Change README.md in https://github.example/target/project and prepare a pull request.&quot;),
-<span class="nc" id="L1569">                Arguments.of(</span>
+<span class="nc" id="L1602">                Arguments.of(</span>
                         &quot;full issue URL&quot;,
                         &quot;Fix the code requested by https://github.example/target/project/issues/123.&quot;),
-<span class="nc" id="L1572">                Arguments.of(</span>
+<span class="nc" id="L1605">                Arguments.of(</span>
                         &quot;full pull-request URL&quot;, &quot;Update files for https://github.example/target/project/pull/456.&quot;),
-<span class="nc" id="L1574">                Arguments.of(</span>
+<span class="nc" id="L1607">                Arguments.of(</span>
                         &quot;full repository file URL&quot;, &quot;Edit https://github.example/target/project/blob/main/README.md.&quot;),
-<span class="nc" id="L1576">                Arguments.of(&quot;owner/repository&quot;, &quot;Change README.md in target/project and prepare a pull request.&quot;));</span>
+<span class="nc" id="L1609">                Arguments.of(&quot;owner/repository&quot;, &quot;Change README.md in target/project and prepare a pull request.&quot;));</span>
     }
 
     private static void blockUntilInterruptedOrTimedOut() throws InterruptedException {
-<span class="nc" id="L1580">        new CountDownLatch(1).await(30, TimeUnit.SECONDS);</span>
-<span class="nc" id="L1581">    }</span>
+<span class="nc" id="L1613">        new CountDownLatch(1).await(30, TimeUnit.SECONDS);</span>
+<span class="nc" id="L1614">    }</span>
 
     @FunctionalInterface
     private interface CardLookup {

@@ -1949,12 +1949,18 @@ import tools.jackson.databind.json.JsonMapper;
 <span class="nc" id="L1949">            return AgentRunResult.ok();</span>
         });
 <span class="nc" id="L1951">        SymphonyOrchestrator orchestrator = orchestrator(workflow, tracker, runner);</span>
+        // The continuation retry of TRELLO-first is due after one second. Keep it pending, so that it
+        // cannot start another run or drop its entry before the assertions.
+<span class="nc" id="L1954">        orchestrator.retryTimerWaitingHookForTests = () -&gt; {</span>
+<span class="nc" id="L1955">            throw new IllegalStateException(&quot;the retry stays pending in this test&quot;);</span>
+        };
 
         // when
-<span class="nc" id="L1954">        orchestrator.start();</span>
-<span class="nc bnc" id="L1955" title="All 4 branches missed.">        waitUntil(() -&gt; runs.get() == 1 &amp;&amp; orchestrator.snapshot().counts().retrying() == 1);</span>
-<span class="nc" id="L1956">        int fetchesBeforeUnsafeReload = tracker.candidateFetches.get();</span>
-<span class="nc" id="L1957">        Files.writeString(workflow, &quot;&quot;&quot;</span>
+<span class="nc" id="L1959">        orchestrator.start();</span>
+<span class="nc bnc" id="L1960" title="All 4 branches missed.">        waitUntil(() -&gt; runs.get() == 1 &amp;&amp; orchestrator.snapshot().counts().retrying() == 1);</span>
+        // Only the tick after installing the second candidate should observe the invalid workflow.
+<span class="nc" id="L1962">        orchestrator.stopWorkflowWatcherForTests();</span>
+<span class="nc" id="L1963">        Files.writeString(workflow, &quot;&quot;&quot;</span>
                 ---
                 tracker: []
                 workspace:
@@ -1976,335 +1982,387 @@ import tools.jackson.databind.json.JsonMapper;
 
                 Card URL: {{ card.url }}
                 &quot;&quot;&quot;);
-<span class="nc" id="L1979">        Files.setLastModifiedTime(</span>
+<span class="nc" id="L1985">        Files.setLastModifiedTime(</span>
                 workflow,
-<span class="nc" id="L1981">                FileTime.fromMillis(Files.getLastModifiedTime(workflow).toMillis() + 2_000));</span>
-<span class="nc" id="L1982">        tracker.setCandidates(List.of(TestCards.card(&quot;card-2&quot;, &quot;TRELLO-second&quot;, &quot;Other&quot;)));</span>
-<span class="nc" id="L1983">        orchestrator.requestRefresh();</span>
-<span class="nc bnc" id="L1984" title="All 2 branches missed.">        waitUntil(() -&gt; tracker.candidateFetches.get() &gt; fetchesBeforeUnsafeReload);</span>
-<span class="nc" id="L1985">        RuntimeSnapshot snapshot = orchestrator.snapshot();</span>
-<span class="nc" id="L1986">        orchestrator.stop();</span>
+<span class="nc" id="L1987">                FileTime.fromMillis(Files.getLastModifiedTime(workflow).toMillis() + 2_000));</span>
+<span class="nc" id="L1988">        tracker.setCandidates(List.of(TestCards.card(&quot;card-2&quot;, &quot;TRELLO-second&quot;, &quot;Other&quot;)));</span>
+<span class="nc" id="L1989">        int fetchesBeforeRefresh = tracker.candidateFetches.get();</span>
+<span class="nc" id="L1990">        orchestrator.tickNowForTests();</span>
+<span class="nc" id="L1991">        int fetchesAfterRefresh = tracker.candidateFetches.get();</span>
+<span class="nc" id="L1992">        RuntimeSnapshot snapshot = orchestrator.snapshot();</span>
+<span class="nc" id="L1993">        orchestrator.stop();</span>
 
         // then
-<span class="nc" id="L1989">        assertThat(runs).hasValue(1);</span>
-<span class="nc" id="L1990">        assertThat(snapshot.retrying())</span>
-<span class="nc" id="L1991">                .singleElement()</span>
-<span class="nc" id="L1992">                .satisfies(row -&gt; assertThat(row.cardIdentifier()).isEqualTo(&quot;TRELLO-first&quot;));</span>
-<span class="nc" id="L1993">    }</span>
+<span class="nc" id="L1996">        assertThat(fetchesAfterRefresh)</span>
+<span class="nc" id="L1997">                .as(&quot;candidate fetches after installing TRELLO-second&quot;)</span>
+<span class="nc" id="L1998">                .isGreaterThan(fetchesBeforeRefresh);</span>
+<span class="nc" id="L1999">        assertThat(runs).hasValue(1);</span>
+<span class="nc" id="L2000">        assertThat(snapshot.retrying())</span>
+<span class="nc" id="L2001">                .singleElement()</span>
+<span class="nc" id="L2002">                .satisfies(row -&gt; assertThat(row.cardIdentifier()).isEqualTo(&quot;TRELLO-first&quot;));</span>
+<span class="nc" id="L2003">    }</span>
 
     @Test
     void sameRawCardIdAcrossTargetsRunsIndependentlyWithoutCrossRemoval() throws Exception {
         // given
-<span class="nc" id="L1998">        Path workflow = tempDir.resolve(&quot;WORKFLOW.md&quot;);</span>
-<span class="nc" id="L1999">        String endpoint = &quot;https://api.example.test/1&quot;;</span>
-<span class="nc" id="L2000">        writeWorkflowWithTarget(workflow, endpoint, &quot;board-a&quot;, &quot;token-a&quot;, &quot;same-command&quot;, &quot;work-a&quot;, 60_000, 2);</span>
-<span class="nc" id="L2001">        Card cardA = cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-shared-a&quot;, &quot;Todo&quot;, &quot;board-a&quot;);</span>
-<span class="nc" id="L2002">        Card cardB = cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-shared-b&quot;, &quot;Todo&quot;, &quot;board-b&quot;);</span>
-<span class="nc" id="L2003">        var tracker = new ScopedTracker();</span>
-<span class="nc" id="L2004">        tracker.setCandidates(endpoint, &quot;board-a&quot;, List.of(cardA));</span>
-<span class="nc" id="L2005">        tracker.setCandidates(endpoint, &quot;board-b&quot;, List.of(cardB));</span>
-<span class="nc" id="L2006">        var workerAStarted = new CountDownLatch(1);</span>
-<span class="nc" id="L2007">        var workerBStarted = new CountDownLatch(1);</span>
-<span class="nc" id="L2008">        var releaseWorkerA = new CountDownLatch(1);</span>
-<span class="nc" id="L2009">        var releaseWorkerB = new CountDownLatch(1);</span>
-<span class="nc" id="L2010">        List&lt;AgentRunner.AgentRunRequest&gt; requests = new CopyOnWriteArrayList&lt;&gt;();</span>
-<span class="nc" id="L2011">        AgentRunner runner = mock();</span>
-<span class="nc" id="L2012">        when(runner.run(any())).thenAnswer(invocation -&gt; {</span>
-<span class="nc" id="L2013">            AgentRunner.AgentRunRequest request = invocation.getArgument(0);</span>
-<span class="nc" id="L2014">            requests.add(request);</span>
-<span class="nc" id="L2015">            String boardId = request.config().tracker().resolvedBoardId();</span>
-<span class="nc" id="L2016">            request.listener()</span>
-<span class="nc" id="L2017">                    .onEvent(agentEvent(</span>
+<span class="nc" id="L2008">        Path workflow = tempDir.resolve(&quot;WORKFLOW.md&quot;);</span>
+<span class="nc" id="L2009">        String endpoint = &quot;https://api.example.test/1&quot;;</span>
+<span class="nc" id="L2010">        writeWorkflowWithTarget(workflow, endpoint, &quot;board-a&quot;, &quot;token-a&quot;, &quot;same-command&quot;, &quot;work-a&quot;, 60_000, 2);</span>
+<span class="nc" id="L2011">        Card cardA = cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-shared-a&quot;, &quot;Todo&quot;, &quot;board-a&quot;);</span>
+<span class="nc" id="L2012">        Card cardB = cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-shared-b&quot;, &quot;Todo&quot;, &quot;board-b&quot;);</span>
+<span class="nc" id="L2013">        var tracker = new ScopedTracker();</span>
+<span class="nc" id="L2014">        tracker.setCandidates(endpoint, &quot;board-a&quot;, List.of(cardA));</span>
+<span class="nc" id="L2015">        tracker.setCandidates(endpoint, &quot;board-b&quot;, List.of(cardB));</span>
+<span class="nc" id="L2016">        var workerAStarted = new CountDownLatch(1);</span>
+<span class="nc" id="L2017">        var workerBStarted = new CountDownLatch(1);</span>
+<span class="nc" id="L2018">        var releaseWorkerA = new CountDownLatch(1);</span>
+<span class="nc" id="L2019">        var releaseWorkerB = new CountDownLatch(1);</span>
+<span class="nc" id="L2020">        List&lt;AgentRunner.AgentRunRequest&gt; requests = new CopyOnWriteArrayList&lt;&gt;();</span>
+<span class="nc" id="L2021">        AgentRunner runner = mock();</span>
+<span class="nc" id="L2022">        when(runner.run(any())).thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L2023">            AgentRunner.AgentRunRequest request = invocation.getArgument(0);</span>
+<span class="nc" id="L2024">            requests.add(request);</span>
+<span class="nc" id="L2025">            String boardId = request.config().tracker().resolvedBoardId();</span>
+<span class="nc" id="L2026">            request.listener()</span>
+<span class="nc" id="L2027">                    .onEvent(agentEvent(</span>
                             request,
-<span class="nc bnc" id="L2019" title="All 2 branches missed.">                            boardId.equals(&quot;board-a&quot;) ? &quot;a/running&quot; : &quot;b/running&quot;,</span>
-<span class="nc bnc" id="L2020" title="All 2 branches missed.">                            boardId.equals(&quot;board-a&quot;) ? &quot;from A&quot; : &quot;from B&quot;));</span>
-<span class="nc bnc" id="L2021" title="All 2 branches missed.">            if (boardId.equals(&quot;board-a&quot;)) {</span>
-<span class="nc" id="L2022">                workerAStarted.countDown();</span>
-<span class="nc" id="L2023">                assertThat(releaseWorkerA.await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L2024">                        .as(&quot;the test should release target A's worker within 5 seconds&quot;)</span>
-<span class="nc" id="L2025">                        .isTrue();</span>
-<span class="nc" id="L2026">                return AgentRunResult.fail(&quot;old target failed after reload&quot;);</span>
+<span class="nc bnc" id="L2029" title="All 2 branches missed.">                            boardId.equals(&quot;board-a&quot;) ? &quot;a/running&quot; : &quot;b/running&quot;,</span>
+<span class="nc bnc" id="L2030" title="All 2 branches missed.">                            boardId.equals(&quot;board-a&quot;) ? &quot;from A&quot; : &quot;from B&quot;));</span>
+<span class="nc bnc" id="L2031" title="All 2 branches missed.">            if (boardId.equals(&quot;board-a&quot;)) {</span>
+<span class="nc" id="L2032">                return failBoardARun(workerAStarted, releaseWorkerA);</span>
             }
-<span class="nc" id="L2028">            return finishBoardBRun(tracker, endpoint, workerBStarted, releaseWorkerB, request);</span>
+<span class="nc" id="L2034">            return finishBoardBRun(tracker, endpoint, workerBStarted, releaseWorkerB, request);</span>
         });
-<span class="nc" id="L2030">        SymphonyOrchestrator orchestrator = orchestrator(</span>
-<span class="nc" id="L2031">                workflow, tracker, runner, Clock.fixed(COMMENT_TIME, ZoneOffset.UTC), successfulWorkpadHandler());</span>
+<span class="nc" id="L2036">        SymphonyOrchestrator orchestrator = orchestrator(</span>
+<span class="nc" id="L2037">                workflow, tracker, runner, Clock.fixed(COMMENT_TIME, ZoneOffset.UTC), successfulWorkpadHandler());</span>
 
         // when
-<span class="nc" id="L2034">        orchestrator.start();</span>
-<span class="nc" id="L2035">        assertThat(workerAStarted.await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L2036">                .as(&quot;target A's same-ID worker should start within 5 seconds&quot;)</span>
-<span class="nc" id="L2037">                .isTrue();</span>
-<span class="nc" id="L2038">        orchestrator.stopWorkflowWatcherForTests();</span>
-<span class="nc" id="L2039">        rewriteWorkflowWithTarget(workflow, endpoint, &quot;board-b&quot;, &quot;token-b&quot;, &quot;same-command&quot;, &quot;work-b&quot;, 60_000, 2);</span>
-<span class="nc" id="L2040">        orchestrator.tickNowForTests();</span>
-<span class="nc" id="L2041">        assertThat(workerBStarted.await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L2042">                .as(&quot;target B's same-ID worker should start within 5 seconds after reload&quot;)</span>
+<span class="nc" id="L2040">        orchestrator.start();</span>
+<span class="nc" id="L2041">        assertThat(workerAStarted.await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L2042">                .as(&quot;target A's same-ID worker should start within 5 seconds&quot;)</span>
 <span class="nc" id="L2043">                .isTrue();</span>
-<span class="nc" id="L2044">        AgentRunner.AgentRunRequest requestA = requests.stream()</span>
-<span class="nc" id="L2045">                .filter(request -&gt; request.config().tracker().resolvedBoardId().equals(&quot;board-a&quot;))</span>
-<span class="nc" id="L2046">                .findFirst()</span>
-<span class="nc" id="L2047">                .orElseThrow();</span>
-<span class="nc" id="L2048">        requestA.listener().onEvent(agentEvent(requestA, &quot;a/late-after-reload&quot;, &quot;late from A&quot;));</span>
-<span class="nc" id="L2049">        RuntimeSnapshot whileBothRun = orchestrator.snapshot();</span>
-<span class="nc" id="L2050">        CardDebugDetails detailsB = orchestrator.cardDetails(&quot;TRELLO-shared-b&quot;).orElseThrow();</span>
-<span class="nc" id="L2051">        releaseWorkerA.countDown();</span>
-<span class="nc" id="L2052">        waitUntil(() -&gt;</span>
-<span class="nc bnc" id="L2053" title="All 4 branches missed.">                tracker.releases.size() == 1 &amp;&amp; orchestrator.snapshot().counts().running() == 1);</span>
-<span class="nc" id="L2054">        RuntimeSnapshot afterOldTargetExit = orchestrator.snapshot();</span>
-<span class="nc" id="L2055">        releaseWorkerB.countDown();</span>
-<span class="nc bnc" id="L2056" title="All 2 branches missed.">        waitUntil(() -&gt; orchestrator.snapshot().counts().running() == 0);</span>
-<span class="nc" id="L2057">        RuntimeSnapshot afterBothExit = orchestrator.snapshot();</span>
-<span class="nc" id="L2058">        orchestrator.stop();</span>
+<span class="nc" id="L2044">        orchestrator.stopWorkflowWatcherForTests();</span>
+<span class="nc" id="L2045">        rewriteWorkflowWithTarget(workflow, endpoint, &quot;board-b&quot;, &quot;token-b&quot;, &quot;same-command&quot;, &quot;work-b&quot;, 60_000, 2);</span>
+<span class="nc" id="L2046">        orchestrator.tickNowForTests();</span>
+<span class="nc" id="L2047">        assertThat(workerBStarted.await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L2048">                .as(&quot;target B's same-ID worker should start within 5 seconds after reload&quot;)</span>
+<span class="nc" id="L2049">                .isTrue();</span>
+<span class="nc" id="L2050">        AgentRunner.AgentRunRequest requestA = requests.stream()</span>
+<span class="nc" id="L2051">                .filter(request -&gt; request.config().tracker().resolvedBoardId().equals(&quot;board-a&quot;))</span>
+<span class="nc" id="L2052">                .findFirst()</span>
+<span class="nc" id="L2053">                .orElseThrow();</span>
+<span class="nc" id="L2054">        requestA.listener().onEvent(agentEvent(requestA, &quot;a/late-after-reload&quot;, &quot;late from A&quot;));</span>
+<span class="nc" id="L2055">        RuntimeSnapshot whileBothRun = orchestrator.snapshot();</span>
+<span class="nc" id="L2056">        CardDebugDetails detailsB = orchestrator.cardDetails(&quot;TRELLO-shared-b&quot;).orElseThrow();</span>
+<span class="nc" id="L2057">        releaseWorkerA.countDown();</span>
+<span class="nc" id="L2058">        waitUntil(() -&gt;</span>
+<span class="nc bnc" id="L2059" title="All 4 branches missed.">                tracker.releases.size() == 1 &amp;&amp; orchestrator.snapshot().counts().running() == 1);</span>
+<span class="nc" id="L2060">        RuntimeSnapshot afterOldTargetExit = orchestrator.snapshot();</span>
+<span class="nc" id="L2061">        releaseWorkerB.countDown();</span>
+<span class="nc bnc" id="L2062" title="All 2 branches missed.">        waitUntil(() -&gt; orchestrator.snapshot().counts().running() == 0);</span>
+<span class="nc" id="L2063">        RuntimeSnapshot afterBothExit = orchestrator.snapshot();</span>
+<span class="nc" id="L2064">        orchestrator.stop();</span>
 
         // then
-<span class="nc" id="L2061">        assertThat(whileBothRun.running())</span>
-<span class="nc" id="L2062">                .extracting(RuntimeSnapshot.RunningRow::cardId)</span>
-<span class="nc" id="L2063">                .containsExactly(&quot;shared-card&quot;, &quot;shared-card&quot;);</span>
-<span class="nc" id="L2064">        assertThat(detailsB.workspace().path()).isEqualTo(tempDir.resolve(&quot;work-b/TRELLO-shared-b&quot;));</span>
-<span class="nc" id="L2065">        assertThat(detailsB.recentEvents())</span>
-<span class="nc" id="L2066">                .extracting(CardDebugDetails.EventInfo::event)</span>
-<span class="nc" id="L2067">                .containsExactly(&quot;b/running&quot;);</span>
-<span class="nc" id="L2068">        assertThat(afterOldTargetExit.running())</span>
-<span class="nc" id="L2069">                .singleElement()</span>
-<span class="nc" id="L2070">                .extracting(RuntimeSnapshot.RunningRow::cardIdentifier)</span>
-<span class="nc" id="L2071">                .isEqualTo(&quot;TRELLO-shared-b&quot;);</span>
-<span class="nc" id="L2072">        assertThat(afterOldTargetExit.retrying()).isEmpty();</span>
-<span class="nc" id="L2073">        assertThat(afterBothExit.retrying()).isEmpty();</span>
-<span class="nc" id="L2074">        assertThat(requests).hasSize(2);</span>
-<span class="nc" id="L2075">        verify(runner, never()).cancel(anyString());</span>
-<span class="nc" id="L2076">    }</span>
+<span class="nc" id="L2067">        assertThat(whileBothRun.running())</span>
+<span class="nc" id="L2068">                .extracting(RuntimeSnapshot.RunningRow::cardId)</span>
+<span class="nc" id="L2069">                .containsExactly(&quot;shared-card&quot;, &quot;shared-card&quot;);</span>
+<span class="nc" id="L2070">        assertThat(detailsB.workspace().path()).isEqualTo(tempDir.resolve(&quot;work-b/TRELLO-shared-b&quot;));</span>
+<span class="nc" id="L2071">        assertThat(detailsB.recentEvents())</span>
+<span class="nc" id="L2072">                .extracting(CardDebugDetails.EventInfo::event)</span>
+<span class="nc" id="L2073">                .containsExactly(&quot;b/running&quot;);</span>
+<span class="nc" id="L2074">        assertThat(afterOldTargetExit.running())</span>
+<span class="nc" id="L2075">                .singleElement()</span>
+<span class="nc" id="L2076">                .extracting(RuntimeSnapshot.RunningRow::cardIdentifier)</span>
+<span class="nc" id="L2077">                .isEqualTo(&quot;TRELLO-shared-b&quot;);</span>
+<span class="nc" id="L2078">        assertThat(afterOldTargetExit.retrying()).isEmpty();</span>
+<span class="nc" id="L2079">        assertThat(afterBothExit.retrying()).isEmpty();</span>
+<span class="nc" id="L2080">        assertThat(requests).hasSize(2);</span>
+<span class="nc" id="L2081">        verify(runner, never()).cancel(anyString());</span>
+<span class="nc" id="L2082">    }</span>
+
+    @Test
+    void reloadedTargetWaitsForWorkspaceOfStillRunningOldTargetWorker() throws Exception {
+        // given
+<span class="nc" id="L2087">        Path workflow = tempDir.resolve(&quot;WORKFLOW.md&quot;);</span>
+<span class="nc" id="L2088">        String endpoint = &quot;https://api.example.test/1&quot;;</span>
+<span class="nc" id="L2089">        writeWorkflowWithTarget(workflow, endpoint, &quot;board-a&quot;, &quot;token-a&quot;, &quot;same-command&quot;, &quot;work&quot;, 60_000, 2);</span>
+<span class="nc" id="L2090">        var tracker = new ScopedTracker();</span>
+<span class="nc" id="L2091">        tracker.setCandidates(</span>
+<span class="nc" id="L2092">                endpoint, &quot;board-a&quot;, List.of(cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-shared&quot;, &quot;Todo&quot;, &quot;board-a&quot;)));</span>
+<span class="nc" id="L2093">        tracker.setCandidates(</span>
+<span class="nc" id="L2094">                endpoint, &quot;board-b&quot;, List.of(cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-shared&quot;, &quot;Todo&quot;, &quot;board-b&quot;)));</span>
+<span class="nc" id="L2095">        var workerAStarted = new CountDownLatch(1);</span>
+<span class="nc" id="L2096">        var workerBStarted = new CountDownLatch(1);</span>
+<span class="nc" id="L2097">        var releaseWorkerA = new CountDownLatch(1);</span>
+<span class="nc" id="L2098">        var releaseWorkerB = new CountDownLatch(1);</span>
+<span class="nc" id="L2099">        AgentRunner runner = mock();</span>
+<span class="nc" id="L2100">        when(runner.run(any())).thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L2101">            AgentRunner.AgentRunRequest request = invocation.getArgument(0);</span>
+<span class="nc bnc" id="L2102" title="All 2 branches missed.">            if (request.config().tracker().resolvedBoardId().equals(&quot;board-a&quot;)) {</span>
+<span class="nc" id="L2103">                return failBoardARun(workerAStarted, releaseWorkerA);</span>
+            }
+<span class="nc" id="L2105">            return finishBoardBRun(tracker, endpoint, workerBStarted, releaseWorkerB, request);</span>
+        });
+<span class="nc" id="L2107">        SymphonyOrchestrator orchestrator = orchestrator(</span>
+<span class="nc" id="L2108">                workflow, tracker, runner, Clock.fixed(COMMENT_TIME, ZoneOffset.UTC), successfulWorkpadHandler());</span>
+
+        // when
+<span class="nc" id="L2111">        orchestrator.start();</span>
+<span class="nc" id="L2112">        assertThat(workerAStarted.await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L2113">                .as(&quot;target A's worker should start within 5 seconds&quot;)</span>
+<span class="nc" id="L2114">                .isTrue();</span>
+<span class="nc" id="L2115">        orchestrator.stopWorkflowWatcherForTests();</span>
+<span class="nc" id="L2116">        rewriteWorkflowWithTarget(workflow, endpoint, &quot;board-b&quot;, &quot;token-b&quot;, &quot;same-command&quot;, &quot;work&quot;, 60_000, 2);</span>
+<span class="nc" id="L2117">        orchestrator.tickNowForTests();</span>
+<span class="nc" id="L2118">        RuntimeSnapshot whileOldTargetRuns = orchestrator.snapshot();</span>
+<span class="nc" id="L2119">        releaseWorkerA.countDown();</span>
+<span class="nc bnc" id="L2120" title="All 2 branches missed.">        waitUntil(() -&gt; orchestrator.snapshot().counts().running() == 0);</span>
+<span class="nc" id="L2121">        orchestrator.tickNowForTests();</span>
+<span class="nc" id="L2122">        boolean targetBStarted = workerBStarted.await(5, TimeUnit.SECONDS);</span>
+<span class="nc" id="L2123">        releaseWorkerB.countDown();</span>
+<span class="nc bnc" id="L2124" title="All 2 branches missed.">        waitUntil(() -&gt; orchestrator.snapshot().counts().running() == 0);</span>
+<span class="nc" id="L2125">        orchestrator.stop();</span>
+
+        // then
+<span class="nc" id="L2128">        assertThat(whileOldTargetRuns.running())</span>
+<span class="nc" id="L2129">                .as(&quot;only target A's worker may use the shared workspace&quot;)</span>
+<span class="nc" id="L2130">                .hasSize(1);</span>
+<span class="nc" id="L2131">        assertThat(targetBStarted)</span>
+<span class="nc" id="L2132">                .as(&quot;target B's worker should start within 5 seconds after target A's worker returned&quot;)</span>
+<span class="nc" id="L2133">                .isTrue();</span>
+<span class="nc" id="L2134">    }</span>
 
     @Test
     void staleOldTargetRetryCallbackCannotConsumeSameIdCurrentTargetRunningState() throws Exception {
         // given
-<span class="nc" id="L2081">        Path workflow = tempDir.resolve(&quot;WORKFLOW.md&quot;);</span>
-<span class="nc" id="L2082">        String endpoint = &quot;https://api.example.test/1&quot;;</span>
-<span class="nc" id="L2083">        writeWorkflowWithTarget(workflow, endpoint, &quot;board-a&quot;, &quot;token-a&quot;, &quot;same-command&quot;, &quot;work-a&quot;);</span>
-<span class="nc" id="L2084">        Card cardA = cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-stale-retry-a&quot;, &quot;Todo&quot;, &quot;board-a&quot;);</span>
-<span class="nc" id="L2085">        Card cardB = cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-stale-retry-b&quot;, &quot;Todo&quot;, &quot;board-b&quot;);</span>
-<span class="nc" id="L2086">        var tracker = new ScopedTracker();</span>
-<span class="nc" id="L2087">        tracker.setCandidates(endpoint, &quot;board-a&quot;, List.of(cardA));</span>
-<span class="nc" id="L2088">        tracker.setCandidates(endpoint, &quot;board-b&quot;, List.of(cardB));</span>
-<span class="nc" id="L2089">        var workerBStarted = new CountDownLatch(1);</span>
-<span class="nc" id="L2090">        var releaseWorkerB = new CountDownLatch(1);</span>
-<span class="nc" id="L2091">        List&lt;AgentRunner.AgentRunRequest&gt; requests = new CopyOnWriteArrayList&lt;&gt;();</span>
-<span class="nc" id="L2092">        AgentRunner runner = mock();</span>
-<span class="nc" id="L2093">        when(runner.run(any())).thenAnswer(invocation -&gt; {</span>
-<span class="nc" id="L2094">            AgentRunner.AgentRunRequest request = invocation.getArgument(0);</span>
-<span class="nc" id="L2095">            requests.add(request);</span>
-<span class="nc bnc" id="L2096" title="All 2 branches missed.">            if (request.config().tracker().resolvedBoardId().equals(&quot;board-a&quot;)) {</span>
-<span class="nc" id="L2097">                return AgentRunResult.fail(&quot;queue old-target retry&quot;);</span>
+<span class="nc" id="L2139">        Path workflow = tempDir.resolve(&quot;WORKFLOW.md&quot;);</span>
+<span class="nc" id="L2140">        String endpoint = &quot;https://api.example.test/1&quot;;</span>
+<span class="nc" id="L2141">        writeWorkflowWithTarget(workflow, endpoint, &quot;board-a&quot;, &quot;token-a&quot;, &quot;same-command&quot;, &quot;work-a&quot;);</span>
+<span class="nc" id="L2142">        Card cardA = cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-stale-retry-a&quot;, &quot;Todo&quot;, &quot;board-a&quot;);</span>
+<span class="nc" id="L2143">        Card cardB = cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-stale-retry-b&quot;, &quot;Todo&quot;, &quot;board-b&quot;);</span>
+<span class="nc" id="L2144">        var tracker = new ScopedTracker();</span>
+<span class="nc" id="L2145">        tracker.setCandidates(endpoint, &quot;board-a&quot;, List.of(cardA));</span>
+<span class="nc" id="L2146">        tracker.setCandidates(endpoint, &quot;board-b&quot;, List.of(cardB));</span>
+<span class="nc" id="L2147">        var workerBStarted = new CountDownLatch(1);</span>
+<span class="nc" id="L2148">        var releaseWorkerB = new CountDownLatch(1);</span>
+<span class="nc" id="L2149">        List&lt;AgentRunner.AgentRunRequest&gt; requests = new CopyOnWriteArrayList&lt;&gt;();</span>
+<span class="nc" id="L2150">        AgentRunner runner = mock();</span>
+<span class="nc" id="L2151">        when(runner.run(any())).thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L2152">            AgentRunner.AgentRunRequest request = invocation.getArgument(0);</span>
+<span class="nc" id="L2153">            requests.add(request);</span>
+<span class="nc bnc" id="L2154" title="All 2 branches missed.">            if (request.config().tracker().resolvedBoardId().equals(&quot;board-a&quot;)) {</span>
+<span class="nc" id="L2155">                return AgentRunResult.fail(&quot;queue old-target retry&quot;);</span>
             }
-<span class="nc" id="L2099">            return finishBoardBRun(tracker, endpoint, workerBStarted, releaseWorkerB, request);</span>
+<span class="nc" id="L2157">            return finishBoardBRun(tracker, endpoint, workerBStarted, releaseWorkerB, request);</span>
         });
-<span class="nc" id="L2101">        SymphonyOrchestrator orchestrator = orchestrator(</span>
-<span class="nc" id="L2102">                workflow, tracker, runner, Clock.fixed(COMMENT_TIME, ZoneOffset.UTC), successfulWorkpadHandler());</span>
-<span class="nc" id="L2103">        var staleCallbackEntered = new CountDownLatch(1);</span>
-<span class="nc" id="L2104">        var releaseStaleCallback = new CountDownLatch(1);</span>
-<span class="nc" id="L2105">        orchestrator.retryTimerWaitingHookForTests = () -&gt; {</span>
-<span class="nc" id="L2106">            staleCallbackEntered.countDown();</span>
+<span class="nc" id="L2159">        SymphonyOrchestrator orchestrator = orchestrator(</span>
+<span class="nc" id="L2160">                workflow, tracker, runner, Clock.fixed(COMMENT_TIME, ZoneOffset.UTC), successfulWorkpadHandler());</span>
+<span class="nc" id="L2161">        var staleCallbackEntered = new CountDownLatch(1);</span>
+<span class="nc" id="L2162">        var releaseStaleCallback = new CountDownLatch(1);</span>
+<span class="nc" id="L2163">        orchestrator.retryTimerWaitingHookForTests = () -&gt; {</span>
+<span class="nc" id="L2164">            staleCallbackEntered.countDown();</span>
             try {
-<span class="nc" id="L2108">                assertThat(releaseStaleCallback.await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L2109">                        .as(&quot;the test should release the stale target callback within 5 seconds&quot;)</span>
-<span class="nc" id="L2110">                        .isTrue();</span>
-<span class="nc" id="L2111">            } catch (InterruptedException e) {</span>
-<span class="nc" id="L2112">                Thread.currentThread().interrupt();</span>
-<span class="nc" id="L2113">                throw new AssertionError(e);</span>
-<span class="nc" id="L2114">            }</span>
-<span class="nc" id="L2115">        };</span>
+<span class="nc" id="L2166">                assertThat(releaseStaleCallback.await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L2167">                        .as(&quot;the test should release the stale target callback within 5 seconds&quot;)</span>
+<span class="nc" id="L2168">                        .isTrue();</span>
+<span class="nc" id="L2169">            } catch (InterruptedException e) {</span>
+<span class="nc" id="L2170">                Thread.currentThread().interrupt();</span>
+<span class="nc" id="L2171">                throw new AssertionError(e);</span>
+<span class="nc" id="L2172">            }</span>
+<span class="nc" id="L2173">        };</span>
 
         // when
-<span class="nc" id="L2118">        orchestrator.start();</span>
-<span class="nc bnc" id="L2119" title="All 2 branches missed.">        waitUntil(() -&gt; orchestrator.snapshot().counts().retrying() == 1);</span>
-<span class="nc" id="L2120">        CompletableFuture&lt;Void&gt; staleCallback =</span>
-<span class="nc" id="L2121">                CompletableFuture.runAsync(() -&gt; orchestrator.retryNowForTests(&quot;shared-card&quot;));</span>
-<span class="nc" id="L2122">        assertThat(staleCallbackEntered.await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L2123">                .as(&quot;the stale target retry callback should enter within 5 seconds&quot;)</span>
-<span class="nc" id="L2124">                .isTrue();</span>
-<span class="nc" id="L2125">        rewriteWorkflowWithTarget(workflow, endpoint, &quot;board-b&quot;, &quot;token-b&quot;, &quot;same-command&quot;, &quot;work-b&quot;);</span>
-<span class="nc" id="L2126">        orchestrator.tickNowForTests();</span>
-<span class="nc" id="L2127">        assertThat(workerBStarted.await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L2128">                .as(&quot;the current target worker should start within 5 seconds while the stale callback is blocked&quot;)</span>
-<span class="nc" id="L2129">                .isTrue();</span>
-<span class="nc" id="L2130">        RuntimeSnapshot beforeStaleCallback = orchestrator.snapshot();</span>
-<span class="nc" id="L2131">        releaseStaleCallback.countDown();</span>
-<span class="nc" id="L2132">        staleCallback.get(5, TimeUnit.SECONDS);</span>
-<span class="nc" id="L2133">        RuntimeSnapshot afterStaleCallback = orchestrator.snapshot();</span>
-<span class="nc" id="L2134">        releaseWorkerB.countDown();</span>
-<span class="nc bnc" id="L2135" title="All 2 branches missed.">        waitUntil(() -&gt; orchestrator.snapshot().counts().running() == 0);</span>
-<span class="nc" id="L2136">        orchestrator.stop();</span>
+<span class="nc" id="L2176">        orchestrator.start();</span>
+<span class="nc bnc" id="L2177" title="All 2 branches missed.">        waitUntil(() -&gt; orchestrator.snapshot().counts().retrying() == 1);</span>
+<span class="nc" id="L2178">        CompletableFuture&lt;Void&gt; staleCallback =</span>
+<span class="nc" id="L2179">                CompletableFuture.runAsync(() -&gt; orchestrator.retryNowForTests(&quot;shared-card&quot;));</span>
+<span class="nc" id="L2180">        assertThat(staleCallbackEntered.await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L2181">                .as(&quot;the stale target retry callback should enter within 5 seconds&quot;)</span>
+<span class="nc" id="L2182">                .isTrue();</span>
+<span class="nc" id="L2183">        rewriteWorkflowWithTarget(workflow, endpoint, &quot;board-b&quot;, &quot;token-b&quot;, &quot;same-command&quot;, &quot;work-b&quot;);</span>
+<span class="nc" id="L2184">        orchestrator.tickNowForTests();</span>
+<span class="nc" id="L2185">        assertThat(workerBStarted.await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L2186">                .as(&quot;the current target worker should start within 5 seconds while the stale callback is blocked&quot;)</span>
+<span class="nc" id="L2187">                .isTrue();</span>
+<span class="nc" id="L2188">        RuntimeSnapshot beforeStaleCallback = orchestrator.snapshot();</span>
+<span class="nc" id="L2189">        releaseStaleCallback.countDown();</span>
+<span class="nc" id="L2190">        staleCallback.get(5, TimeUnit.SECONDS);</span>
+<span class="nc" id="L2191">        RuntimeSnapshot afterStaleCallback = orchestrator.snapshot();</span>
+<span class="nc" id="L2192">        releaseWorkerB.countDown();</span>
+<span class="nc bnc" id="L2193" title="All 2 branches missed.">        waitUntil(() -&gt; orchestrator.snapshot().counts().running() == 0);</span>
+<span class="nc" id="L2194">        orchestrator.stop();</span>
 
         // then
-<span class="nc" id="L2139">        assertThat(beforeStaleCallback.running())</span>
-<span class="nc" id="L2140">                .singleElement()</span>
-<span class="nc" id="L2141">                .extracting(RuntimeSnapshot.RunningRow::cardIdentifier)</span>
-<span class="nc" id="L2142">                .isEqualTo(&quot;TRELLO-stale-retry-b&quot;);</span>
-<span class="nc" id="L2143">        assertThat(beforeStaleCallback.retrying()).isEmpty();</span>
-<span class="nc" id="L2144">        assertThat(afterStaleCallback.running()).containsExactlyElementsOf(beforeStaleCallback.running());</span>
-<span class="nc" id="L2145">        assertThat(afterStaleCallback.retrying()).isEmpty();</span>
-<span class="nc" id="L2146">        assertThat(requests).hasSize(2);</span>
-<span class="nc" id="L2147">        assertThat(requests.get(1).attempt()).isNull();</span>
-<span class="nc" id="L2148">    }</span>
+<span class="nc" id="L2197">        assertThat(beforeStaleCallback.running())</span>
+<span class="nc" id="L2198">                .singleElement()</span>
+<span class="nc" id="L2199">                .extracting(RuntimeSnapshot.RunningRow::cardIdentifier)</span>
+<span class="nc" id="L2200">                .isEqualTo(&quot;TRELLO-stale-retry-b&quot;);</span>
+<span class="nc" id="L2201">        assertThat(beforeStaleCallback.retrying()).isEmpty();</span>
+<span class="nc" id="L2202">        assertThat(afterStaleCallback.running()).containsExactlyElementsOf(beforeStaleCallback.running());</span>
+<span class="nc" id="L2203">        assertThat(afterStaleCallback.retrying()).isEmpty();</span>
+<span class="nc" id="L2204">        assertThat(requests).hasSize(2);</span>
+<span class="nc" id="L2205">        assertThat(requests.get(1).attempt()).isNull();</span>
+<span class="nc" id="L2206">    }</span>
 
     @Test
     void sameRawCardIdAcrossTargetsKeepsRecentEventsIsolated() throws Exception {
         // given
-<span class="nc" id="L2153">        Path workflow = tempDir.resolve(&quot;WORKFLOW.md&quot;);</span>
-<span class="nc" id="L2154">        String endpoint = &quot;https://api.example.test/1&quot;;</span>
-<span class="nc" id="L2155">        writeWorkflowWithTarget(workflow, endpoint, &quot;board-a&quot;, &quot;token-a&quot;, &quot;same-command&quot;, &quot;work-a&quot;);</span>
-<span class="nc" id="L2156">        Card cardA = cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-history-a&quot;, &quot;Todo&quot;, &quot;board-a&quot;);</span>
-<span class="nc" id="L2157">        Card cardB = cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-history-b&quot;, &quot;Todo&quot;, &quot;board-b&quot;);</span>
-<span class="nc" id="L2158">        var tracker = new ScopedTracker();</span>
-<span class="nc" id="L2159">        tracker.setCandidates(endpoint, &quot;board-a&quot;, List.of(cardA));</span>
-<span class="nc" id="L2160">        tracker.setCandidates(endpoint, &quot;board-b&quot;, List.of(cardB));</span>
-<span class="nc" id="L2161">        var workerBStarted = new CountDownLatch(1);</span>
-<span class="nc" id="L2162">        var workerACompleted = new CountDownLatch(1);</span>
-<span class="nc" id="L2163">        var releaseWorkerB = new CountDownLatch(1);</span>
-<span class="nc" id="L2164">        AgentRunner runner = mock();</span>
-<span class="nc" id="L2165">        when(runner.run(any())).thenAnswer(invocation -&gt; {</span>
-<span class="nc" id="L2166">            AgentRunner.AgentRunRequest request = invocation.getArgument(0);</span>
-<span class="nc" id="L2167">            String boardId = request.config().tracker().resolvedBoardId();</span>
-<span class="nc" id="L2168">            request.listener()</span>
-<span class="nc" id="L2169">                    .onEvent(agentEvent(</span>
+<span class="nc" id="L2211">        Path workflow = tempDir.resolve(&quot;WORKFLOW.md&quot;);</span>
+<span class="nc" id="L2212">        String endpoint = &quot;https://api.example.test/1&quot;;</span>
+<span class="nc" id="L2213">        writeWorkflowWithTarget(workflow, endpoint, &quot;board-a&quot;, &quot;token-a&quot;, &quot;same-command&quot;, &quot;work-a&quot;);</span>
+<span class="nc" id="L2214">        Card cardA = cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-history-a&quot;, &quot;Todo&quot;, &quot;board-a&quot;);</span>
+<span class="nc" id="L2215">        Card cardB = cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-history-b&quot;, &quot;Todo&quot;, &quot;board-b&quot;);</span>
+<span class="nc" id="L2216">        var tracker = new ScopedTracker();</span>
+<span class="nc" id="L2217">        tracker.setCandidates(endpoint, &quot;board-a&quot;, List.of(cardA));</span>
+<span class="nc" id="L2218">        tracker.setCandidates(endpoint, &quot;board-b&quot;, List.of(cardB));</span>
+<span class="nc" id="L2219">        var workerBStarted = new CountDownLatch(1);</span>
+<span class="nc" id="L2220">        var workerACompleted = new CountDownLatch(1);</span>
+<span class="nc" id="L2221">        var releaseWorkerB = new CountDownLatch(1);</span>
+<span class="nc" id="L2222">        AgentRunner runner = mock();</span>
+<span class="nc" id="L2223">        when(runner.run(any())).thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L2224">            AgentRunner.AgentRunRequest request = invocation.getArgument(0);</span>
+<span class="nc" id="L2225">            String boardId = request.config().tracker().resolvedBoardId();</span>
+<span class="nc" id="L2226">            request.listener()</span>
+<span class="nc" id="L2227">                    .onEvent(agentEvent(</span>
                             request,
-<span class="nc bnc" id="L2171" title="All 2 branches missed.">                            boardId.equals(&quot;board-a&quot;) ? &quot;a/history&quot; : &quot;b/history&quot;,</span>
-<span class="nc bnc" id="L2172" title="All 2 branches missed.">                            boardId.equals(&quot;board-a&quot;) ? &quot;from A&quot; : &quot;from B&quot;));</span>
-<span class="nc bnc" id="L2173" title="All 2 branches missed.">            if (boardId.equals(&quot;board-a&quot;)) {</span>
-<span class="nc" id="L2174">                tracker.setCardState(</span>
+<span class="nc bnc" id="L2229" title="All 2 branches missed.">                            boardId.equals(&quot;board-a&quot;) ? &quot;a/history&quot; : &quot;b/history&quot;,</span>
+<span class="nc bnc" id="L2230" title="All 2 branches missed.">                            boardId.equals(&quot;board-a&quot;) ? &quot;from A&quot; : &quot;from B&quot;));</span>
+<span class="nc bnc" id="L2231" title="All 2 branches missed.">            if (boardId.equals(&quot;board-a&quot;)) {</span>
+<span class="nc" id="L2232">                tracker.setCardState(</span>
                         endpoint,
                         &quot;board-a&quot;,
-<span class="nc" id="L2177">                        cardOnBoard(request.card().id(), request.card().identifier(), &quot;Human Review&quot;, &quot;board-a&quot;));</span>
-<span class="nc" id="L2178">                workerACompleted.countDown();</span>
-<span class="nc" id="L2179">                return AgentRunResult.ok();</span>
+<span class="nc" id="L2235">                        cardOnBoard(request.card().id(), request.card().identifier(), &quot;Human Review&quot;, &quot;board-a&quot;));</span>
+<span class="nc" id="L2236">                workerACompleted.countDown();</span>
+<span class="nc" id="L2237">                return AgentRunResult.ok();</span>
             }
-<span class="nc" id="L2181">            return finishBoardBRun(tracker, endpoint, workerBStarted, releaseWorkerB, request);</span>
+<span class="nc" id="L2239">            return finishBoardBRun(tracker, endpoint, workerBStarted, releaseWorkerB, request);</span>
         });
-<span class="nc" id="L2183">        SymphonyOrchestrator orchestrator = orchestrator(</span>
-<span class="nc" id="L2184">                workflow, tracker, runner, Clock.fixed(COMMENT_TIME, ZoneOffset.UTC), successfulWorkpadHandler());</span>
+<span class="nc" id="L2241">        SymphonyOrchestrator orchestrator = orchestrator(</span>
+<span class="nc" id="L2242">                workflow, tracker, runner, Clock.fixed(COMMENT_TIME, ZoneOffset.UTC), successfulWorkpadHandler());</span>
 
         // when
-<span class="nc" id="L2187">        orchestrator.start();</span>
-<span class="nc" id="L2188">        assertThat(workerACompleted.await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L2189">                .as(&quot;target A's same-ID worker should complete within 5 seconds&quot;)</span>
-<span class="nc" id="L2190">                .isTrue();</span>
-<span class="nc bnc" id="L2191" title="All 2 branches missed.">        waitUntil(() -&gt; orchestrator.snapshot().counts().running() == 0);</span>
-<span class="nc" id="L2192">        rewriteWorkflowWithTarget(workflow, endpoint, &quot;board-b&quot;, &quot;token-b&quot;, &quot;same-command&quot;, &quot;work-b&quot;);</span>
-<span class="nc" id="L2193">        orchestrator.tickNowForTests();</span>
-<span class="nc" id="L2194">        assertThat(workerBStarted.await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L2195">                .as(&quot;target B's same-ID worker should start within 5 seconds after reload&quot;)</span>
-<span class="nc" id="L2196">                .isTrue();</span>
-<span class="nc" id="L2197">        CardDebugDetails details = orchestrator.cardDetails(&quot;TRELLO-history-b&quot;).orElseThrow();</span>
-<span class="nc" id="L2198">        releaseWorkerB.countDown();</span>
-<span class="nc bnc" id="L2199" title="All 2 branches missed.">        waitUntil(() -&gt; orchestrator.snapshot().counts().running() == 0);</span>
-<span class="nc" id="L2200">        orchestrator.stop();</span>
+<span class="nc" id="L2245">        orchestrator.start();</span>
+<span class="nc" id="L2246">        assertThat(workerACompleted.await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L2247">                .as(&quot;target A's same-ID worker should complete within 5 seconds&quot;)</span>
+<span class="nc" id="L2248">                .isTrue();</span>
+<span class="nc bnc" id="L2249" title="All 2 branches missed.">        waitUntil(() -&gt; orchestrator.snapshot().counts().running() == 0);</span>
+<span class="nc" id="L2250">        rewriteWorkflowWithTarget(workflow, endpoint, &quot;board-b&quot;, &quot;token-b&quot;, &quot;same-command&quot;, &quot;work-b&quot;);</span>
+<span class="nc" id="L2251">        orchestrator.tickNowForTests();</span>
+<span class="nc" id="L2252">        assertThat(workerBStarted.await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L2253">                .as(&quot;target B's same-ID worker should start within 5 seconds after reload&quot;)</span>
+<span class="nc" id="L2254">                .isTrue();</span>
+<span class="nc" id="L2255">        CardDebugDetails details = orchestrator.cardDetails(&quot;TRELLO-history-b&quot;).orElseThrow();</span>
+<span class="nc" id="L2256">        releaseWorkerB.countDown();</span>
+<span class="nc bnc" id="L2257" title="All 2 branches missed.">        waitUntil(() -&gt; orchestrator.snapshot().counts().running() == 0);</span>
+<span class="nc" id="L2258">        orchestrator.stop();</span>
 
         // then
-<span class="nc" id="L2203">        assertThat(details.recentEvents())</span>
-<span class="nc" id="L2204">                .extracting(CardDebugDetails.EventInfo::event)</span>
-<span class="nc" id="L2205">                .containsExactly(&quot;b/history&quot;);</span>
-<span class="nc" id="L2206">    }</span>
+<span class="nc" id="L2261">        assertThat(details.recentEvents())</span>
+<span class="nc" id="L2262">                .extracting(CardDebugDetails.EventInfo::event)</span>
+<span class="nc" id="L2263">                .containsExactly(&quot;b/history&quot;);</span>
+<span class="nc" id="L2264">    }</span>
 
     @Test
     void missingLaunchTargetCardAfterReloadCleansOnlyLaunchWorkspaceRoot() throws Exception {
         // given
-<span class="nc" id="L2211">        Path workflow = tempDir.resolve(&quot;WORKFLOW.md&quot;);</span>
-<span class="nc" id="L2212">        String endpoint = &quot;https://api.example.test/1&quot;;</span>
-<span class="nc" id="L2213">        writeWorkflowWithTarget(workflow, endpoint, &quot;board-a&quot;, &quot;token-a&quot;, &quot;command&quot;, &quot;work-a&quot;);</span>
-<span class="nc" id="L2214">        Card cardA = cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-workspace&quot;, &quot;Todo&quot;, &quot;board-a&quot;);</span>
-<span class="nc" id="L2215">        var tracker = new ScopedTracker();</span>
-<span class="nc" id="L2216">        tracker.setCandidates(endpoint, &quot;board-a&quot;, List.of(cardA));</span>
-<span class="nc" id="L2217">        tracker.setCandidates(endpoint, &quot;board-b&quot;, List.of());</span>
-<span class="nc" id="L2218">        var workerStarted = new CountDownLatch(1);</span>
-<span class="nc" id="L2219">        var releaseWorker = new CountDownLatch(1);</span>
-<span class="nc" id="L2220">        AgentRunner runner = mock();</span>
-<span class="nc" id="L2221">        when(runner.run(any())).thenAnswer(invocation -&gt; {</span>
-<span class="nc" id="L2222">            workerStarted.countDown();</span>
+<span class="nc" id="L2269">        Path workflow = tempDir.resolve(&quot;WORKFLOW.md&quot;);</span>
+<span class="nc" id="L2270">        String endpoint = &quot;https://api.example.test/1&quot;;</span>
+<span class="nc" id="L2271">        writeWorkflowWithTarget(workflow, endpoint, &quot;board-a&quot;, &quot;token-a&quot;, &quot;command&quot;, &quot;work-a&quot;);</span>
+<span class="nc" id="L2272">        Card cardA = cardOnBoard(&quot;shared-card&quot;, &quot;TRELLO-workspace&quot;, &quot;Todo&quot;, &quot;board-a&quot;);</span>
+<span class="nc" id="L2273">        var tracker = new ScopedTracker();</span>
+<span class="nc" id="L2274">        tracker.setCandidates(endpoint, &quot;board-a&quot;, List.of(cardA));</span>
+<span class="nc" id="L2275">        tracker.setCandidates(endpoint, &quot;board-b&quot;, List.of());</span>
+<span class="nc" id="L2276">        var workerStarted = new CountDownLatch(1);</span>
+<span class="nc" id="L2277">        var releaseWorker = new CountDownLatch(1);</span>
+<span class="nc" id="L2278">        AgentRunner runner = mock();</span>
+<span class="nc" id="L2279">        when(runner.run(any())).thenAnswer(invocation -&gt; {</span>
+<span class="nc" id="L2280">            workerStarted.countDown();</span>
             try {
-<span class="nc" id="L2224">                releaseWorker.await(5, TimeUnit.SECONDS);</span>
-<span class="nc" id="L2225">            } catch (InterruptedException e) {</span>
-<span class="nc" id="L2226">                Thread.currentThread().interrupt();</span>
-<span class="nc" id="L2227">            }</span>
-<span class="nc" id="L2228">            return AgentRunResult.fail(&quot;cancelled after card disappeared&quot;);</span>
+<span class="nc" id="L2282">                releaseWorker.await(5, TimeUnit.SECONDS);</span>
+<span class="nc" id="L2283">            } catch (InterruptedException e) {</span>
+<span class="nc" id="L2284">                Thread.currentThread().interrupt();</span>
+<span class="nc" id="L2285">            }</span>
+<span class="nc" id="L2286">            return AgentRunResult.fail(&quot;cancelled after card disappeared&quot;);</span>
         });
-<span class="nc" id="L2230">        SymphonyOrchestrator orchestrator = orchestrator(workflow, tracker, runner);</span>
+<span class="nc" id="L2288">        SymphonyOrchestrator orchestrator = orchestrator(workflow, tracker, runner);</span>
 
         // when
-<span class="nc" id="L2233">        orchestrator.start();</span>
-<span class="nc" id="L2234">        assertThat(workerStarted.await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L2235">                .as(&quot;the launch-target worker should start within 5 seconds before workflow reload&quot;)</span>
-<span class="nc" id="L2236">                .isTrue();</span>
-<span class="nc" id="L2237">        Path launchWorkspace = tempDir.resolve(&quot;work-a/TRELLO-workspace&quot;);</span>
-<span class="nc" id="L2238">        Path reloadedWorkspace = tempDir.resolve(&quot;work-b/TRELLO-workspace&quot;);</span>
-<span class="nc" id="L2239">        Files.createDirectories(launchWorkspace);</span>
-<span class="nc" id="L2240">        Files.createDirectories(reloadedWorkspace);</span>
-<span class="nc" id="L2241">        Files.writeString(launchWorkspace.resolve(&quot;launch.txt&quot;), &quot;launch&quot;);</span>
-<span class="nc" id="L2242">        Files.writeString(reloadedWorkspace.resolve(&quot;sentinel.txt&quot;), &quot;must survive&quot;);</span>
-<span class="nc" id="L2243">        tracker.removeCardState(endpoint, &quot;board-a&quot;, &quot;shared-card&quot;);</span>
-<span class="nc" id="L2244">        rewriteWorkflowWithTarget(workflow, endpoint, &quot;board-b&quot;, &quot;token-b&quot;, &quot;command&quot;, &quot;work-b&quot;);</span>
-<span class="nc" id="L2245">        orchestrator.tickNowForTests();</span>
-<span class="nc" id="L2246">        releaseWorker.countDown();</span>
-<span class="nc bnc" id="L2247" title="All 2 branches missed.">        waitUntil(() -&gt; !Files.exists(launchWorkspace));</span>
-<span class="nc" id="L2248">        orchestrator.stop();</span>
+<span class="nc" id="L2291">        orchestrator.start();</span>
+<span class="nc" id="L2292">        assertThat(workerStarted.await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L2293">                .as(&quot;the launch-target worker should start within 5 seconds before workflow reload&quot;)</span>
+<span class="nc" id="L2294">                .isTrue();</span>
+<span class="nc" id="L2295">        Path launchWorkspace = tempDir.resolve(&quot;work-a/TRELLO-workspace&quot;);</span>
+<span class="nc" id="L2296">        Path reloadedWorkspace = tempDir.resolve(&quot;work-b/TRELLO-workspace&quot;);</span>
+<span class="nc" id="L2297">        Files.createDirectories(launchWorkspace);</span>
+<span class="nc" id="L2298">        Files.createDirectories(reloadedWorkspace);</span>
+<span class="nc" id="L2299">        Files.writeString(launchWorkspace.resolve(&quot;launch.txt&quot;), &quot;launch&quot;);</span>
+<span class="nc" id="L2300">        Files.writeString(reloadedWorkspace.resolve(&quot;sentinel.txt&quot;), &quot;must survive&quot;);</span>
+<span class="nc" id="L2301">        tracker.removeCardState(endpoint, &quot;board-a&quot;, &quot;shared-card&quot;);</span>
+<span class="nc" id="L2302">        rewriteWorkflowWithTarget(workflow, endpoint, &quot;board-b&quot;, &quot;token-b&quot;, &quot;command&quot;, &quot;work-b&quot;);</span>
+<span class="nc" id="L2303">        orchestrator.tickNowForTests();</span>
+<span class="nc" id="L2304">        releaseWorker.countDown();</span>
+<span class="nc bnc" id="L2305" title="All 2 branches missed.">        waitUntil(() -&gt; !Files.exists(launchWorkspace));</span>
+<span class="nc" id="L2306">        orchestrator.stop();</span>
 
         // then
-<span class="nc" id="L2251">        assertThat(launchWorkspace).doesNotExist();</span>
-<span class="nc" id="L2252">        assertThat(reloadedWorkspace.resolve(&quot;sentinel.txt&quot;)).exists();</span>
-<span class="nc" id="L2253">    }</span>
+<span class="nc" id="L2309">        assertThat(launchWorkspace).doesNotExist();</span>
+<span class="nc" id="L2310">        assertThat(reloadedWorkspace.resolve(&quot;sentinel.txt&quot;)).exists();</span>
+<span class="nc" id="L2311">    }</span>
 
     @Test
     void reloadedDisabledStallTimeoutDoesNotSuppressLaunchTimeout() throws Exception {
         // given
-<span class="nc" id="L2258">        Path workflow = tempDir.resolve(&quot;WORKFLOW.md&quot;);</span>
-<span class="nc" id="L2259">        writeWorkflowWithStallTimeout(workflow, 1_000);</span>
-<span class="nc" id="L2260">        Instant now = Instant.parse(&quot;2026-07-10T12:00:00Z&quot;);</span>
-<span class="nc" id="L2261">        var clock = new MutableClock(now);</span>
-<span class="nc" id="L2262">        var tracker = new FakeTracker(List.of(TestCards.card(&quot;card-1&quot;, &quot;TRELLO-stall&quot;, &quot;Todo&quot;)));</span>
-<span class="nc" id="L2263">        AgentRunner runner = mock();</span>
-<span class="nc" id="L2264">        BlockingRun blocking = blockRunnerUntilCancelled(runner);</span>
-<span class="nc" id="L2265">        SymphonyOrchestrator orchestrator = orchestrator(workflow, tracker, runner, clock, successfulWorkpadHandler());</span>
+<span class="nc" id="L2316">        Path workflow = tempDir.resolve(&quot;WORKFLOW.md&quot;);</span>
+<span class="nc" id="L2317">        writeWorkflowWithStallTimeout(workflow, 1_000);</span>
+<span class="nc" id="L2318">        Instant now = Instant.parse(&quot;2026-07-10T12:00:00Z&quot;);</span>
+<span class="nc" id="L2319">        var clock = new MutableClock(now);</span>
+<span class="nc" id="L2320">        var tracker = new FakeTracker(List.of(TestCards.card(&quot;card-1&quot;, &quot;TRELLO-stall&quot;, &quot;Todo&quot;)));</span>
+<span class="nc" id="L2321">        AgentRunner runner = mock();</span>
+<span class="nc" id="L2322">        BlockingRun blocking = blockRunnerUntilCancelled(runner);</span>
+<span class="nc" id="L2323">        SymphonyOrchestrator orchestrator = orchestrator(workflow, tracker, runner, clock, successfulWorkpadHandler());</span>
 
         // when
-<span class="nc" id="L2268">        orchestrator.start();</span>
-<span class="nc" id="L2269">        assertThat(blocking.started().await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L2270">                .as(&quot;the launch with an enabled stall timeout should start within 5 seconds&quot;)</span>
-<span class="nc" id="L2271">                .isTrue();</span>
-<span class="nc" id="L2272">        rewriteWorkflowWithStallTimeout(workflow, 0);</span>
-<span class="nc" id="L2273">        clock.advance(Duration.ofSeconds(2));</span>
-<span class="nc" id="L2274">        orchestrator.tickNowForTests();</span>
-<span class="nc" id="L2275">        RuntimeSnapshot snapshot = orchestrator.snapshot();</span>
-<span class="nc" id="L2276">        orchestrator.stop();</span>
+<span class="nc" id="L2326">        orchestrator.start();</span>
+<span class="nc" id="L2327">        assertThat(blocking.started().await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L2328">                .as(&quot;the launch with an enabled stall timeout should start within 5 seconds&quot;)</span>
+<span class="nc" id="L2329">                .isTrue();</span>
+<span class="nc" id="L2330">        rewriteWorkflowWithStallTimeout(workflow, 0);</span>
+<span class="nc" id="L2331">        clock.advance(Duration.ofSeconds(2));</span>
+<span class="nc" id="L2332">        orchestrator.tickNowForTests();</span>
+<span class="nc" id="L2333">        RuntimeSnapshot snapshot = orchestrator.snapshot();</span>
+<span class="nc" id="L2334">        orchestrator.stop();</span>
 
         // then
-<span class="nc" id="L2279">        assertThat(snapshot.running()).isEmpty();</span>
-<span class="nc" id="L2280">        assertThat(blocking.cancelled()).hasValueGreaterThanOrEqualTo(1);</span>
-<span class="nc" id="L2281">    }</span>
+<span class="nc" id="L2337">        assertThat(snapshot.running()).isEmpty();</span>
+<span class="nc" id="L2338">        assertThat(blocking.cancelled()).hasValueGreaterThanOrEqualTo(1);</span>
+<span class="nc" id="L2339">    }</span>
 
     @Test
     void reloadedPositiveStallTimeoutDoesNotApplyToLaunchWithDisabledTimeout() throws Exception {
         // given
-<span class="nc" id="L2286">        Path workflow = tempDir.resolve(&quot;WORKFLOW.md&quot;);</span>
-<span class="nc" id="L2287">        writeWorkflowWithStallTimeout(workflow, 0);</span>
-<span class="nc" id="L2288">        Instant now = Instant.parse(&quot;2026-07-10T12:00:00Z&quot;);</span>
-<span class="nc" id="L2289">        var clock = new MutableClock(now);</span>
-<span class="nc" id="L2290">        var tracker = new FakeTracker(List.of(TestCards.card(&quot;card-1&quot;, &quot;TRELLO-no-stall&quot;, &quot;Todo&quot;)));</span>
-<span class="nc" id="L2291">        AgentRunner runner = mock();</span>
-<span class="nc" id="L2292">        BlockingRun blocking = blockRunnerUntilCancelled(runner);</span>
-<span class="nc" id="L2293">        SymphonyOrchestrator orchestrator = orchestrator(workflow, tracker, runner, clock, successfulWorkpadHandler());</span>
+<span class="nc" id="L2344">        Path workflow = tempDir.resolve(&quot;WORKFLOW.md&quot;);</span>
+<span class="nc" id="L2345">        writeWorkflowWithStallTimeout(workflow, 0);</span>
+<span class="nc" id="L2346">        Instant now = Instant.parse(&quot;2026-07-10T12:00:00Z&quot;);</span>
+<span class="nc" id="L2347">        var clock = new MutableClock(now);</span>
+<span class="nc" id="L2348">        var tracker = new FakeTracker(List.of(TestCards.card(&quot;card-1&quot;, &quot;TRELLO-no-stall&quot;, &quot;Todo&quot;)));</span>
+<span class="nc" id="L2349">        AgentRunner runner = mock();</span>
+<span class="nc" id="L2350">        BlockingRun blocking = blockRunnerUntilCancelled(runner);</span>
+<span class="nc" id="L2351">        SymphonyOrchestrator orchestrator = orchestrator(workflow, tracker, runner, clock, successfulWorkpadHandler());</span>
 
         // when
-<span class="nc" id="L2296">        orchestrator.start();</span>
-<span class="nc" id="L2297">        assertThat(blocking.started().await(5, TimeUnit.SECONDS))</span>
-<span class="nc" id="L2298">                .as(&quot;the launch with a disabled stall timeout should start within 5 seconds&quot;)</span>
-<span class="nc" id="L2299">                .isTrue();</span>
-<span class="nc" id="L2300">        rewriteWorkflowWithStallTimeout(workflow, 1_000);</span>
-<span class="nc" id="L2301">        clock.advance(Duration.ofSeconds(2));</span>
-<span class="nc" id="L2302">        orchestrator.tickNowForTests();</span>
-<span class="nc" id="L2303">        RuntimeSnapshot snapshot = orchestrator.snapshot();</span>
-<span class="nc" id="L2304">        orchestrator.stop();</span>
+<span class="nc" id="L2354">        orchestrator.start();</span>
+<span class="nc" id="L2355">        assertThat(blocking.started().await(5, TimeUnit.SECONDS))</span>
+<span class="nc" id="L2356">                .as(&quot;the launch with a disabled stall timeout should start within 5 seconds&quot;)</span>
+<span class="nc" id="L2357">                .isTrue();</span>
+<span class="nc" id="L2358">        rewriteWorkflowWithStallTimeout(workflow, 1_000);</span>
+<span class="nc" id="L2359">        clock.advance(Duration.ofSeconds(2));</span>
+<span class="nc" id="L2360">        orchestrator.tickNowForTests();</span>
+<span class="nc" id="L2361">        RuntimeSnapshot snapshot = orchestrator.snapshot();</span>
+<span class="nc" id="L2362">        orchestrator.stop();</span>
 
         // then
-<span class="nc" id="L2307">        assertThat(snapshot.running()).hasSize(1);</span>
-<span class="nc" id="L2308">    }</span>
+<span class="nc" id="L2365">        assertThat(snapshot.running()).hasSize(1);</span>
+<span class="nc" id="L2366">    }</span>
 }
 </pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.16.202610240946</span></div></body></html>
